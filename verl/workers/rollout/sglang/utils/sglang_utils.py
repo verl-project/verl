@@ -316,10 +316,14 @@ def extract_sglang_sampling_mask_with_coverage(
         raise ValueError("sampler top-k log-probs must be ordered by rank")
 
     row_idx = np.repeat(np.arange(len(token_ids)), lengths)
-    order = np.lexsort((flat_ids, row_idx))
-    sorted_ids, sorted_rows = flat_ids[order], row_idx[order]
-    if np.any((sorted_rows[:-1] == sorted_rows[1:]) & (sorted_ids[:-1] == sorted_ids[1:])):
+    # IDs were validated as nonnegative int32 above. Pack the row and ID into one
+    # key so even ragged supports need no sort permutation or reordered copies.
+    keys = np.left_shift(row_idx, 32, dtype=np.int64)
+    keys |= flat_ids.astype(np.int64, copy=False)
+    keys.sort()
+    if np.any(keys[:-1] == keys[1:]):
         raise ValueError("sampler top-k ids must be unique within each row")
+    del keys
 
     zero_probabilities = np.isneginf(flat_logprobs)
     if np.any(zero_probabilities):

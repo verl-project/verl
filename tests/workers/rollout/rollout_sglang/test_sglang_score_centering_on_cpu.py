@@ -207,6 +207,40 @@ def test_sampling_mask_records_complete_support_and_ranks_partial_support(wire):
     np.testing.assert_allclose(lps[3], [np.log(0.5), np.log(0.5), -np.inf])
 
 
+@pytest.mark.parametrize("wire", ["nested", "flat", "b64"])
+@pytest.mark.parametrize("middle", [[7, 0, 3], [7]], ids=["uniform", "ragged"])
+def test_sampling_mask_checks_uniqueness_per_row_across_full_support(wire, middle):
+    high = np.iinfo(np.int32).max
+    supports = [[high, 7, 0], middle, [0, 7, high]]
+    logprobs = np.log([0.6, 0.3, 0.1]).tolist()
+    values = [logprobs, logprobs if len(middle) == 3 else [0.0], logprobs]
+    meta = _sampling_mask(wire, supports, values)
+
+    # The sampled token can be outside the recorded head. IDs may repeat across rows.
+    sampled, ids, lps, complete = extract_sglang_sampling_mask_with_coverage(meta, [0, 7, high], k=2)
+
+    np.testing.assert_array_equal(ids[[0, 2]], [[high, 7], [0, 7]])
+    np.testing.assert_allclose(lps[[0, 2]], [logprobs[:2], logprobs[:2]])
+    assert sampled == pytest.approx([logprobs[2], values[1][0], logprobs[2]])
+    assert complete.tolist() == [False, len(middle) == 1, False]
+
+    # Even a duplicate outside the returned head invalidates the provider record.
+    supports[-1] = [high, 7, high]
+    with pytest.raises(ValueError, match="unique within each row"):
+        extract_sglang_sampling_mask_with_coverage(_sampling_mask(wire, supports, values), [0, 7, high], k=2)
+
+
+def test_sampling_mask_flat_unsigned_ids_preserve_row_boundaries():
+    meta = _sampling_mask("flat", [[2, 0], [0, 2]], [np.log([0.75, 0.25]).tolist()] * 2)
+    key = "output_token_sampling_mask_flat"
+    meta[key] = np.asarray(meta[key], dtype=np.uint64)
+
+    _, ids, _, _ = extract_sglang_sampling_mask_with_coverage(meta, [2, 0], k=2)
+
+    np.testing.assert_array_equal(ids, [[2, 0], [0, 2]])
+    np.testing.assert_array_equal(meta[key], [2, 0, 0, 2])
+
+
 def test_sampling_top_k_one_keeps_a_certain_token_and_distinct_padding():
     assert validate_sglang_topk_request({"temperature": 0.8, "top_k": 1}, 3) == "sampling_mask"
     meta = _sampling_mask("nested", [[0]], [[0.0]])
