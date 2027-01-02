@@ -1,6 +1,6 @@
 # Low-Precision Rollout and Quantization-Aware Training
 
-Last updated: 11/2/2026
+Last updated: 12/10/2026
 
 In RL training, rollout usually dominates the step time, and for large MoE models it is bound by memory capacity and bandwidth. Running rollout in low precision:
 
@@ -39,9 +39,20 @@ The trainer always trains in high precision; low-precision checkpoints are dequa
   it were loading that low-precision checkpoint (for example FP8 `weight` +
   `weight_scale_inv`).
 - **Weight refit export**: the training backend first exports weights under canonical
-  HuggingFace names. A trainer-side `WeightQuantizer`, selected from the effective rollout
-  `quantization_config`, converts each sync bucket into exactly the checkpoint tensors
-  expected by the rollout engine. Standard native FP8 is quantized to the `Fp8Config`
+  HuggingFace names. In mixed-precision Megatron training
+  (`actor_rollout_ref.actor.megatron.export_fp32_master_weights: true`, the default, when QAT is disabled),
+  `get_per_tensor_param` exports FP32 weights by default—matching FSDP and VeOmni—with consistent per-tensor
+  `dtype`s across steps: before the first `optimizer.step()` (unless both model and optimizer state were
+  restored from a checkpoint), optimizer-owned `self.module` weights are widened to FP32 (matching Megatron's
+  step-0 forward pass and initial optimizer master weights, while `forward_only` engines without an optimizer
+  overlay any source `"F32"` safetensors slices when initialized from a HuggingFace checkpoint); after
+  `optimizer.step()`
+  (or restoring both model and optimizer state), coalesced FP32 optimizer master weights are streamed directly
+  rather than reading narrowed BF16/FP16 working parameters from `self.module`, avoiding intermediate
+  `FP32 -> BF16 -> Quant` double rounding when both the optimizer and rollout quantizer accept FP32 inputs.
+  A trainer-side `WeightQuantizer`,
+  selected from the effective rollout `quantization_config`, converts each sync bucket into exactly
+  the checkpoint tensors expected by the rollout engine. Standard native FP8 is quantized to the `Fp8Config`
   layout; native and overridden compressed-tensors configs use the same
   compressed-tensors exporter. FP8_BLOCK, MXFP8 and MXFP4 use the same TileLang
   quantize/pack kernels as QAT, while NVFP4 retains its global-scale-aware
@@ -58,7 +69,7 @@ engines `[vLLM, SGLang]`: each trainer exports canonical named tensors, each
 loading/refit for that format. The support matrix below records the combinations currently
 validated; it does not imply that the full target matrix is implemented yet.
 
-For an override-based rollout, the HuggingFace checkpoint stays in BF16; no offline
+For an override-based rollout, the input HuggingFace checkpoint stays in BF16; no offline
 quantization or calibration step is needed. The override format is described using the open
 [compressed-tensors](https://github.com/neuralmagic/compressed-tensors) schema, which can
 express different schemes for linear and routed MoE layers.
@@ -117,6 +128,7 @@ actor_rollout_ref:
 - The following layers are always kept in BF16: `lm_head`, embeddings, MoE routers (`mlp.gate`, `shared_expert_gate`), vision towers and MTP layers.
 - `ignore` adds more layers on top of these, using HuggingFace layer names. Layers incompatible with the selected scheme are not detected automatically: list them explicitly. For example, MXFP8 on Qwen3.5 requires `["re:.*linear_attn\\.in_proj_[ab]$"]` because these projections are too small for the vLLM kernel.
 - For an all-MXFP8 SGLang rollout, regex ignores must have a known SGLang module-name translation. Use an exact SGLang module name for other ignores; unsupported regex patterns are rejected before launch.
+- On Megatron actors, `actor_rollout_ref.actor.megatron.export_fp32_master_weights` (default `true`) exports FP32 weights by default during rollout weight refit (matching FSDP and VeOmni): pre-step training sync widens optimizer-owned `self.module` parameters to FP32 (`forward_only` engines without an optimizer overlay source `"F32"` safetensors slices when initialized from a HuggingFace checkpoint), and post-step / checkpoint-restored sync streams coalesced FP32 master weights from `DistributedOptimizer` or `Float16OptimizerWithFloat16Params`. It feeds FP32 weights directly into supported rollout quantizers and falls back automatically to `self.module` parameters when set to `false` or when using unsupported modes (e.g., QAT `qat.enable=True`, `use_precision_aware_optimizer`—including default `dtype="float16"` unless overridden—`LayerWiseDistributedOptimizer`, Megatron `optimizer_cpu_offload`, LoRA, Megatron-FSDP, FP8/NVFP4 parameters, or BF16/FP16-only rollout quantizers).
 
 From the command line:
 
