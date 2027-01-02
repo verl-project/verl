@@ -203,6 +203,13 @@ class AdaptiveKLController:
         target = self.target
         proportional_error = np.clip(current_kl / target - 1, -0.2, 0.2)
         mult = 1 + proportional_error * n_steps / self.horizon
+        # A large n_steps / horizon ratio can make the multiplier zero
+        # or negative, which disables or reverses the KL penalty.
+        # Clamp it to a small positive floor instead. The clamp is
+        # continuous, so the coefficient stays monotonic in n_steps
+        # with no jump at the point where the original multiplier
+        # crosses zero, and it can still recover on later updates.
+        mult = max(mult, 0.01)
         self.value *= mult
 
 

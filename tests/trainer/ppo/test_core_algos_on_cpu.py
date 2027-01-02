@@ -21,6 +21,7 @@ import torch
 
 import verl.trainer.ppo.core_algos
 from verl.trainer.ppo.core_algos import (
+    AdaptiveKLController,
     compute_gae_advantage_return,
     compute_grpo_outcome_advantage,
     compute_grpo_vectorized_outcome_advantage,
@@ -379,6 +380,65 @@ def test_kl_penalty_k3_plus_uses_k2_gradient():
     (grad_k2,) = torch.autograd.grad(out_k2, logprob_k2)
 
     assert torch.allclose(grad_plus, grad_k2)
+
+
+class TestAdaptiveKLController(unittest.TestCase):
+    def test_large_n_steps_low_kl_stays_positive(self):
+        # Regression test: with n_steps >> horizon and low KL, the
+        # multiplier used to go negative and reverse the KL penalty.
+        ctrl = AdaptiveKLController(init_kl_coef=0.001, target_kl=0.1, horizon=512)
+        ctrl.update(current_kl=0.0, n_steps=4096)
+        self.assertAlmostEqual(ctrl.value, 0.00001)
+
+    def test_large_n_steps_does_not_zero_coefficient(self):
+        # n_steps == 5 * horizon used to zero the coefficient, after
+        # which it could never recover.
+        ctrl = AdaptiveKLController(init_kl_coef=0.001, target_kl=0.1, horizon=512)
+        ctrl.update(current_kl=0.0, n_steps=2560)
+        self.assertAlmostEqual(ctrl.value, 0.00001)
+        ctrl.update(current_kl=0.2, n_steps=2560)
+        self.assertGreater(ctrl.value, 0.00001)
+
+    def test_large_n_steps_high_kl_unchanged(self):
+        # A positive multiplier is preserved exactly, including growth
+        # beyond one horizon worth of adjustment.
+        ctrl = AdaptiveKLController(init_kl_coef=0.001, target_kl=0.1, horizon=512)
+        ctrl.update(current_kl=0.2, n_steps=4096)
+        self.assertAlmostEqual(ctrl.value, 0.0026)
+
+    def test_positive_multiplier_preserved_exactly(self):
+        # n_steps == 4 * horizon with low KL gives a multiplier of 0.2.
+        # It is still positive, so the original update stands.
+        ctrl = AdaptiveKLController(init_kl_coef=0.001, target_kl=0.1, horizon=512)
+        ctrl.update(current_kl=0.0, n_steps=2048)
+        self.assertAlmostEqual(ctrl.value, 0.0002)
+
+    def test_smaller_error_crossing_zero_is_clamped(self):
+        # proportional_error is -0.1 here, so the original multiplier
+        # at n_steps == 12 * horizon is -0.2. It is clamped to the
+        # 0.01 floor.
+        ctrl = AdaptiveKLController(init_kl_coef=0.001, target_kl=0.1, horizon=512)
+        ctrl.update(current_kl=0.09, n_steps=6144)
+        self.assertAlmostEqual(ctrl.value, 0.00001)
+
+    def test_coefficient_monotonic_in_n_steps_at_low_kl(self):
+        # More steps at low KL must not increase the coefficient.
+        # n_steps=2500 gives a multiplier of about 0.023, and
+        # n_steps=2560 would give zero without the clamp, so the
+        # clamped result must be no larger, with no jump back up.
+        before = AdaptiveKLController(init_kl_coef=0.001, target_kl=0.1, horizon=512)
+        before.update(current_kl=0.0, n_steps=2500)
+        after = AdaptiveKLController(init_kl_coef=0.001, target_kl=0.1, horizon=512)
+        after.update(current_kl=0.0, n_steps=2560)
+        self.assertLessEqual(after.value, before.value)
+        self.assertGreater(after.value, 0.0)
+
+    def test_n_steps_within_horizon_unchanged(self):
+        # Behavior is identical to the original formula when
+        # n_steps <= horizon (the default horizon is 10000).
+        ctrl = AdaptiveKLController(init_kl_coef=0.001, target_kl=0.1, horizon=10000)
+        ctrl.update(current_kl=0.0, n_steps=4096)
+        self.assertAlmostEqual(ctrl.value, 0.001 * (1 - 0.2 * 4096 / 10000))
 
 
 if __name__ == "__main__":
