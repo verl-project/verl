@@ -18,9 +18,11 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from tensordict import TensorDict
 
 from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device
 from verl.utils.tensor.torch_functional import (
+    broadcast_dict_tensor,
     calculate_sum_pi_squared_from_logits,
     distributed_masked_mean,
     distributed_mean_max_min_std,
@@ -178,3 +180,17 @@ def test_expand_as_nested():
 
     with pytest.raises(AssertionError):
         expand_as_nested(tensor, nested_tensor.unsqueeze(-1))
+
+
+@pytest.mark.parametrize("as_tensordict", [False, True])
+def test_broadcast_dict_tensor(monkeypatch, as_tensordict):
+    calls = []
+    monkeypatch.setattr(torch.distributed, "broadcast", lambda *args, **kwargs: calls.append(args[0]))
+
+    tensors = {"b": torch.ones(2), "a": torch.zeros(2)}
+    if as_tensordict:
+        tensors = TensorDict(tensors, batch_size=[2])
+
+    broadcast_dict_tensor(tensors, src=0, group=None)
+
+    assert calls == [tensors["a"], tensors["b"]]
