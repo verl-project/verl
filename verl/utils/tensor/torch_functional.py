@@ -311,8 +311,11 @@ def entropy_from_logits(logits: torch.Tensor) -> torch.Tensor:
         torch.Tensor: Entropy values with shape (...,), one per distribution.
     """
     pd = torch.nn.functional.softmax(logits, dim=-1)
-    entropy = torch.logsumexp(logits, dim=-1) - torch.sum(pd * logits, dim=-1)
-    return entropy
+    log_z = torch.logsumexp(logits, dim=-1)
+    # Keep -inf in the normalizer, but give impossible tokens zero contribution
+    # to the expectation. Masking after multiplication still poisons backward.
+    values = logits.masked_fill(torch.isneginf(logits), 0.0)
+    return log_z - torch.sum(pd * values, dim=-1)
 
 
 def entropy_from_logits_with_chunking(logits: torch.Tensor, chunk_size: int = 2048) -> torch.Tensor:
@@ -334,9 +337,7 @@ def entropy_from_logits_with_chunking(logits: torch.Tensor, chunk_size: int = 20
     entropy = torch.zeros(logits.shape[0], device=logits.device)
     for i in range(0, logits.shape[0], chunk_size):
         logits_chunk = logits[i : i + chunk_size].float()
-        pd_chunk = torch.nn.functional.softmax(logits_chunk, dim=-1)
-        entropy_chunk = torch.logsumexp(logits_chunk, dim=-1) - torch.sum(pd_chunk * logits_chunk, dim=-1)
-        entropy[i : i + chunk_size] = entropy_chunk
+        entropy[i : i + chunk_size] = entropy_from_logits(logits_chunk)
     return entropy
 
 
