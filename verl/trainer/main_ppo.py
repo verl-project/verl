@@ -163,6 +163,16 @@ class TaskRunnerV1:
         finally:
             ray.kill(self.streaming_dataloader)
 
+    def _shutdown_rollout_engines(self):
+        """Keep the manager alive until its servers have had a chance to release their child processes."""
+        manager = getattr(self.trainer, "llm_server_manager", None)
+        if manager is None:
+            return
+        try:
+            ray.get(manager.shutdown_rollout_engines.remote(), timeout=60)
+        except Exception:
+            logger.warning("Rollout engine shutdown failed during cleanup", exc_info=True)
+
     def run(self, config: DictConfig):
         """Run the PPO training process."""
         configure_verl_logging()
@@ -189,6 +199,8 @@ class TaskRunnerV1:
 
         with ExitStack() as stack:
             stack.callback(tq.close)
+            # ExitStack is LIFO: stop dispatch before shutting down the engines it targets.
+            stack.callback(self._shutdown_rollout_engines)
             stack.callback(self._shutdown_streaming_dataloader)
             stack.callback(_finish_tracking)
 

@@ -245,6 +245,8 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         self.replica_rank = replica_rank
         self.gpus_per_node = gpus_per_node
         self.nnodes = nnodes
+        self._shutdown_drain_task: asyncio.Task | None = None
+        self._shutdown_task: asyncio.Task | None = None
         self._warned_missing_spec_decode_stats = False
 
         # vLLM's pause stops requests being scheduled but still accepts them, and a request
@@ -1372,6 +1374,52 @@ class vLLMHttpServer(BaseRolloutHttpServer):
     async def wait_for_requests_to_drain(self):
         await self.engine.wait_for_requests_to_drain()
 
+    def _start_shutdown_drain(self) -> asyncio.Task | None:
+        """Fence admission immediately, then drain once for both phases of terminal shutdown."""
+        if self.node_rank != 0 or self.nnodes != 1 or self._disaggregation_role != "null":
+            return None
+        if self.engine.vllm_config.parallel_config.distributed_executor_backend != "mp":
+            return None
+        if self._shutdown_drain_task is None:
+            self._shutdown_drain_task = asyncio.create_task(self._drain_for_shutdown())
+            self._resume_event.set()
+        return self._shutdown_drain_task
+
+    async def prepare_shutdown(self) -> bool:
+        """Keep the engine alive for pool-wide KV disconnect after a successful drain."""
+        if (drain := self._start_shutdown_drain()) is None:
+            return False
+        await asyncio.shield(drain)
+        return True
+
+    async def _drain_for_shutdown(self) -> None:
+        async def drain():
+            while self._admitting:
+                await asyncio.sleep(0.01)
+            # wait_for_requests_to_drain only checks DP activity, which can be false during TP decode.
+            await self.engine.pause_generation(mode="wait", clear_cache=False)
+
+        try:
+            await asyncio.wait_for(drain(), timeout=15)
+        except Exception:
+            logger.warning("Failed to drain vLLM replica %s before shutdown", self.replica_rank, exc_info=True)
+            raise
+
+    async def shutdown_engine(self) -> None:
+        """Stop the local MP engine while its Ray owner and resource tracker are still alive."""
+        if (drain := self._start_shutdown_drain()) is None:
+            return
+        if self._shutdown_task is None:
+            self._shutdown_task = asyncio.create_task(self._drain_and_shutdown(drain))
+        await asyncio.shield(self._shutdown_task)
+
+    async def _drain_and_shutdown(self, drain: asyncio.Task) -> None:
+        try:
+            await drain
+        finally:
+            # AsyncLLM.shutdown synchronously joins the engine processes.
+            await asyncio.to_thread(self.engine.shutdown, timeout=30)
+
     async def abort_all_requests(
         self,
         reset_prefix_cache: bool = True,
@@ -1508,8 +1556,8 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         client to re-route. Rejection is checked before waiting, so a rejecting gate never
         parks anyone and the request never reaches the engine.
         """
-        while self._submission_paused:
-            if self._rejecting:
+        while self._submission_paused or self._shutdown_drain_task is not None:
+            if self._rejecting or self._shutdown_drain_task is not None:
                 logger.debug("rejecting request %s: server left rotation behind a closed gate", request_id)
                 return TokenOutput(
                     token_ids=[],
@@ -2013,15 +2061,28 @@ class vLLMReplica(RolloutReplica):
     def _is_ascend_platform() -> bool:
         return get_device_name() == "npu"
 
+    async def prepare_kv_shutdown(self) -> bool:
+        """Only Ascend Store replicas need a barrier before terminal engine teardown."""
+        if self.nnodes != 1 or self.config.disaggregation.enabled:
+            return False
+        if not self.config.kv_cache_pool.enabled or not self._is_ascend_platform():
+            return False
+        return await self.server_handle.prepare_shutdown.remote()
+
+    async def shutdown_engines(self) -> None:
+        """Shut down the single-node, non-PD server; headless nodes have a different lifecycle."""
+        if self.nnodes == 1 and not self.config.disaggregation.enabled:
+            await self.server_handle.shutdown_engine.remote()
+
     async def drain_requests(self):
         """Drain DP engines for safe sleep or KV-cache release."""
         await self.servers[0].wait_for_requests_to_drain.remote()
 
-    async def disconnect_kv_transfer_peers(self):
+    async def disconnect_kv_transfer_peers(self, *, rpc_timeout: float | None = None):
         """On Ascend with kv_cache_pool, drain Store sends and drop Mooncake peers before unregister."""
         if not self._is_ascend_platform() or not self.config.kv_cache_pool.enabled:
             return
-        await self.servers[0].collective_rpc.remote(method="disconnect_kv_transfer_peers")
+        await self.servers[0].collective_rpc.remote(method="disconnect_kv_transfer_peers", timeout=rpc_timeout)
 
     async def sleep(self):
         """Drain, disconnect Ascend pool peers, then sleep each engine."""

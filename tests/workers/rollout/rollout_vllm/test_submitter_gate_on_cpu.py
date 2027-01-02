@@ -29,7 +29,7 @@ _preprocess_sampling_params before admission, _postprocess_output after release.
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -40,6 +40,7 @@ from vllm.logprobs import Logprob
 from vllm.sampling_params import RequestOutputKind
 
 from verl.workers.config import MtpConfig, PrefixCacheSaltConfig, RolloutConfig
+from verl.workers.rollout.llm_server import LLMServerManager
 from verl.workers.rollout.vllm import vllm_async_server
 
 
@@ -116,6 +117,11 @@ def _make_server(node_rank: int = 0, cls=vllm_async_server.vLLMHttpServer):
     server.node_rank = node_rank
     server.global_steps = 7
     server.engine = _FakeEngine()
+    server.nnodes = 1
+    server.replica_rank = 3
+    server._shutdown_drain_task = None
+    server._shutdown_task = None
+    server.engine.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(distributed_executor_backend="mp"))
     server.engine.server = server
     server._submission_paused = False
     server._admitting = 0
@@ -124,6 +130,131 @@ def _make_server(node_rank: int = 0, cls=vllm_async_server.vLLMHttpServer):
     server._rejecting = False
     server._disaggregation_role = "null"
     return server
+
+
+def test_shutdown_engine_rejects_late_requests_and_closes_once():
+    async def main():
+        server = _make_server()
+        server.engine.shutdown = Mock()
+        server._submission_paused = True
+        server._resume_event.clear()
+        parked = asyncio.create_task(server._park_until_admitted("parked"))
+        await asyncio.sleep(0)
+        server._admitting = 1
+        closing = asyncio.create_task(server.shutdown_engine())
+        assert (await asyncio.wait_for(parked, timeout=2)).stop_reason == "aborted"
+        assert server.engine.pause_calls == 0
+        server._admitting = 0
+        await asyncio.gather(closing, server.shutdown_engine())
+        await server.open_submission_gate()
+        assert (await server._park_until_admitted("late")).stop_reason == "aborted"
+        assert server.engine.pause_kwargs == [{"mode": "wait", "clear_cache": False}]
+        server.engine.shutdown.assert_called_once_with(timeout=30)
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize(
+    "node_rank,nnodes,role,backend", [(1, 2, "null", "mp"), (0, 1, "decode", "mp"), (0, 1, "null", "ray")]
+)
+def test_shutdown_engine_skips_unowned_processes(node_rank, nnodes, role, backend):
+    server = _make_server(node_rank)
+    server.nnodes = nnodes
+    server._disaggregation_role = role
+    server.engine.vllm_config.parallel_config.distributed_executor_backend = backend
+    server.engine.shutdown = Mock()
+    asyncio.run(server.shutdown_engine())
+    server.engine.shutdown.assert_not_called()
+    assert server.engine.pause_calls == 0
+
+
+@pytest.mark.parametrize("shutdown_fails", [False, True])
+def test_shutdown_engine_still_closes_when_drain_fails(shutdown_fails, caplog):
+    server = _make_server()
+    drain_error = TimeoutError("drain timed out")
+    server.engine.pause_generation = AsyncMock(side_effect=drain_error)
+    server.engine.shutdown = Mock(side_effect=RuntimeError("shutdown failed") if shutdown_fails else None)
+    with pytest.raises(RuntimeError if shutdown_fails else TimeoutError) as exc:
+        asyncio.run(server.shutdown_engine())
+    server.engine.shutdown.assert_called_once_with(timeout=30)
+    if shutdown_fails:
+        assert str(exc.value) == "shutdown failed" and exc.value.__context__ is drain_error
+    else:
+        assert exc.value is drain_error
+    assert any("replica 3" in r.message and r.exc_info and r.exc_info[1] is drain_error for r in caplog.records)
+
+
+def test_shutdown_engine_waits_for_live_request_even_when_dp_is_idle():
+    async def main():
+        server = _make_server()
+        done = asyncio.Event()
+        entered = asyncio.Event()
+
+        async def pause(*, mode, clear_cache):
+            assert mode == "wait" and not clear_cache
+            entered.set()
+            await done.wait()
+
+        server.engine.pause_generation = pause
+        server.engine.shutdown = Mock()
+        task = asyncio.create_task(server.shutdown_engine())
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        server.engine.shutdown.assert_not_called()
+        done.set()
+        await asyncio.wait_for(task, timeout=2)
+        server.engine.shutdown.assert_called_once()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize(
+    "ascend,enabled,backend,rpc_fails",
+    [
+        (True, True, "mp", False),
+        (True, True, "mp", True),
+        (False, True, "mp", False),
+        (True, False, "mp", False),
+        (True, True, "ray", False),
+    ],
+)
+def test_shutdown_engine_disconnects_awake_ascend_store_before_close(ascend, enabled, backend, rpc_fails, caplog):
+    server = _make_server()
+    server.engine.vllm_config.parallel_config.distributed_executor_backend = backend
+    server.engine.shutdown = Mock()
+    replica = object.__new__(vllm_async_server.vLLMReplica)
+    replica.replica_rank = server.replica_rank
+    replica._is_ascend_platform = lambda: ascend
+    replica.nnodes = 1
+    replica.config = SimpleNamespace(
+        kv_cache_pool=SimpleNamespace(enabled=enabled), disaggregation=SimpleNamespace(enabled=False)
+    )
+    events = []
+
+    async def rpc(**kwargs):
+        late = await server._park_until_admitted("late")
+        events.append((server.engine.pause_calls, server.engine.shutdown.call_count, late.stop_reason))
+        if rpc_fails:
+            raise RuntimeError("disconnect failed")
+
+    server.engine.collective_rpc = AsyncMock(side_effect=rpc)
+    handle = SimpleNamespace(
+        prepare_shutdown=SimpleNamespace(remote=server.prepare_shutdown),
+        collective_rpc=SimpleNamespace(remote=server.collective_rpc),
+        shutdown_engine=SimpleNamespace(remote=server.shutdown_engine),
+    )
+    replica.servers = [handle]
+    replica._server_handle = handle
+    manager = object.__new__(LLMServerManager)
+    asyncio.run(manager._shutdown_replicas([replica]))
+    if ascend and enabled and backend == "mp":
+        assert events == [(1, 0, "aborted")]
+        kwargs = server.engine.collective_rpc.await_args.kwargs
+        assert kwargs["method"] == "disconnect_kv_transfer_peers" and kwargs["timeout"] > 0
+        if rpc_fails:
+            assert "disconnect failed" in caplog.text
+    else:
+        server.engine.collective_rpc.assert_not_awaited()
+    assert server.engine.pause_calls == server.engine.shutdown.call_count == int(backend == "mp")
 
 
 def test_abort_does_not_pause_until_inflight_admissions_land():
