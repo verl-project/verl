@@ -134,18 +134,19 @@ class Worker(WorkerHelper):
         """Get all registered dispatch and collect information.
 
         Returns:
-            dict[str, DispatchInfo]:
-                A dictionary mapping mesh names to their dispatch information.
-            dict[str, CollectInfo]:
-                A dictionary mapping mesh names to their collect information.
+            dict[str, dict]:
+                A dictionary with ``"dispatch_info"`` mapping mesh names to
+                :class:`DispatchInfo` and ``"collect_info"`` mapping mesh names
+                to :class:`CollectInfo`.
         """
-        return {"dispatch_info": self.__dispatch_info, "collect_info": self.__collect_info}
+        return {"dispatch_info": dict(self.__dispatch_info), "collect_info": dict(self.__collect_info)}
 
     def set_dispatch_collect(
         self,
         mesh_name: str,
         dispatch_info: dict[str, DispatchInfo],
         collect_info: dict[str, CollectInfo],
+        src_mesh_name: str | None = None,
     ):
         """Set the dispatch and collect information for a mesh.
 
@@ -155,15 +156,37 @@ class Worker(WorkerHelper):
                 A dictionary mapping source mesh names to their dispatch information.
             collect_info (dict[str, CollectInfo]):
                 A dictionary mapping source mesh names to their collect information.
+            src_mesh_name (str | None, optional):
+                Source mesh name to select when multiple source meshes are provided.
+                Required if ``dispatch_info`` / ``collect_info`` contain more than one mesh.
         """
         assert mesh_name not in self.__dispatch_info, (
             f"{mesh_name} is already registered, {self.__dispatch_info.keys()}"
         )
         assert mesh_name not in self.__collect_info, f"{mesh_name} is already registered, {self.__collect_info.keys()}"
-        for info in dispatch_info.values():
-            self.__dispatch_info[mesh_name] = info
-        for info in collect_info.values():
-            self.__collect_info[mesh_name] = info
+        if dispatch_info.keys() != collect_info.keys():
+            raise ValueError(
+                f"dispatch_info keys {sorted(dispatch_info.keys(), key=str)} do not match "
+                f"collect_info keys {sorted(collect_info.keys(), key=str)}"
+            )
+        if not dispatch_info:
+            raise ValueError(f"Cannot set dispatch/collect info for {mesh_name!r} from empty tables")
+        if src_mesh_name is not None:
+            if src_mesh_name not in dispatch_info:
+                raise ValueError(
+                    f"src_mesh_name {src_mesh_name!r} not found in source meshes "
+                    f"{sorted(dispatch_info.keys(), key=str)}"
+                )
+            selected_mesh = src_mesh_name
+        elif len(dispatch_info) == 1:
+            (selected_mesh,) = dispatch_info.keys()
+        else:
+            raise ValueError(
+                f"Ambiguous source meshes {sorted(dispatch_info.keys(), key=str)} for {mesh_name!r}; "
+                "specify src_mesh_name explicitly"
+            )
+        self.__dispatch_info[mesh_name] = dispatch_info[selected_mesh]
+        self.__collect_info[mesh_name] = collect_info[selected_mesh]
 
     @classmethod
     def env_keys(cls):
