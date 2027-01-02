@@ -15,6 +15,7 @@
 import asyncio
 import inspect
 import logging
+import math
 
 from omegaconf import DictConfig
 from transformers import AutoTokenizer
@@ -295,30 +296,63 @@ class RateLimitedRewardManager(RewardManagerBase):
                     )
             return
 
-        super().init_class(config, tokenizer)
-
         rm_cfg = config.get("reward") or {}
 
-        # Concurrency limiter
-        cls._max_concurrent = rm_cfg.get("max_concurrent", 1)
-        cls._semaphore = asyncio.Semaphore(cls._max_concurrent)
+        # Validate and construct all limiters before mutating shared class state so a failed
+        # initialization never leaves _class_initialized or partial limiters behind.
+        max_concurrent = rm_cfg.get("max_concurrent", 1)
+        if isinstance(max_concurrent, bool) or not isinstance(max_concurrent, int) or max_concurrent <= 0:
+            raise ValueError(f"reward.max_concurrent must be a positive integer, got {max_concurrent!r}")
+        semaphore = asyncio.Semaphore(max_concurrent)
 
-        # Request rate limiter (RPM)
-        cls._max_rpm = rm_cfg.get("max_rpm", None)
-        if cls._max_rpm is not None:
-            requests_per_second = cls._max_rpm / 60.0
-            cls._rpm_limiter = AsyncTokenBucket(rate_limit=requests_per_second, max_tokens=requests_per_second)
+        max_rpm = rm_cfg.get("max_rpm", None)
+        if max_rpm is not None:
+            if (
+                isinstance(max_rpm, bool)
+                or not isinstance(max_rpm, int | float)
+                or not math.isfinite(max_rpm)
+                or max_rpm <= 0
+            ):
+                raise ValueError(f"reward.max_rpm must be a positive finite number, got {max_rpm!r}")
+            requests_per_second = max_rpm / 60.0
+            rpm_limiter = AsyncTokenBucket(rate_limit=requests_per_second, max_tokens=requests_per_second)
         else:
-            cls._rpm_limiter = None
+            rpm_limiter = None
 
-        # Token rate limiter (TPM)
-        cls._max_tpm = rm_cfg.get("max_tpm", None)
-        cls._estimated_tokens_per_request = rm_cfg.get("estimated_tokens_per_request", 2000)
-        if cls._max_tpm is not None:
-            tokens_per_second = cls._max_tpm / 60.0
-            cls._tpm_limiter = AsyncTokenBucket(rate_limit=tokens_per_second, max_tokens=tokens_per_second)
+        max_tpm = rm_cfg.get("max_tpm", None)
+        estimated_tokens_per_request = rm_cfg.get("estimated_tokens_per_request", 2000)
+        if (max_tpm is not None or estimated_tokens_per_request is not None) and (
+            isinstance(estimated_tokens_per_request, bool)
+            or not isinstance(estimated_tokens_per_request, int | float)
+            or not math.isfinite(estimated_tokens_per_request)
+            or estimated_tokens_per_request <= 0
+        ):
+            raise ValueError(
+                f"reward.estimated_tokens_per_request must be a positive finite number, got "
+                f"{estimated_tokens_per_request!r}"
+            )
+        if max_tpm is not None:
+            if (
+                isinstance(max_tpm, bool)
+                or not isinstance(max_tpm, int | float)
+                or not math.isfinite(max_tpm)
+                or max_tpm <= 0
+            ):
+                raise ValueError(f"reward.max_tpm must be a positive finite number, got {max_tpm!r}")
+            tokens_per_second = max_tpm / 60.0
+            tpm_limiter = AsyncTokenBucket(rate_limit=tokens_per_second, max_tokens=tokens_per_second)
         else:
-            cls._tpm_limiter = None
+            tpm_limiter = None
+
+        super().init_class(config, tokenizer)
+
+        cls._max_concurrent = max_concurrent
+        cls._semaphore = semaphore
+        cls._max_rpm = max_rpm
+        cls._rpm_limiter = rpm_limiter
+        cls._max_tpm = max_tpm
+        cls._estimated_tokens_per_request = estimated_tokens_per_request
+        cls._tpm_limiter = tpm_limiter
 
         log_msg = "Rate limiting configuration:\n"
         log_msg += f"  - Concurrency limit: {cls._max_concurrent}\n"
@@ -355,12 +389,22 @@ class RateLimitedRewardManager(RewardManagerBase):
         if tokenizer is None:
             raise TypeError("RateLimitedRewardManager requires `tokenizer`.")
 
+        rm_cfg = config.get("reward") or {}
+        timeout = rm_cfg.get("timeout", 300.0)
+        if timeout is not None and (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, int | float)
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError(f"reward.timeout must be a positive finite number, got {timeout!r}")
+
         super().__init__(config, tokenizer, compute_score)
         self.compute_score = compute_score or default_compute_score
         self.is_async_reward_score = inspect.iscoroutinefunction(self.compute_score)
         self.reward_router_address = reward_router_address
         self.reward_model_tokenizer = reward_model_tokenizer
-        self.timeout = config.reward.get("timeout", 300.0)
+        self.timeout = timeout
 
     async def _compute_reward(
         self, data_source: str, solution_str: str, ground_truth: str, extra_info: dict
@@ -399,7 +443,9 @@ class RateLimitedRewardManager(RewardManagerBase):
 
         response_ids = data_item.batch["responses"]
         response_length = response_ids.shape[-1]
-        valid_response_length = data_item.batch["attention_mask"][-response_length:].sum()
+        valid_response_length = (
+            int(data_item.batch["attention_mask"][-response_length:].sum().item()) if response_length > 0 else 0
+        )
         valid_response_ids = response_ids[:valid_response_length]
 
         data_source = data_item.non_tensor_batch["data_source"]
@@ -488,7 +534,7 @@ class RateLimitedRewardManager(RewardManagerBase):
         import torch
 
         # If there are pre-computed rm_scores, return them directly
-        if "rm_scores" in data.batch.keys():
+        if data.batch is not None and "rm_scores" in data.batch.keys():
             if return_dict:
                 reward_extra_keys = data.meta_info.get("reward_extra_keys", [])
                 reward_extra_info = {key: data.non_tensor_batch[key] for key in reward_extra_keys}
@@ -519,10 +565,13 @@ class RateLimitedRewardManager(RewardManagerBase):
             data_item = data[i]
             response_ids = data_item.batch["responses"]
             response_length = response_ids.shape[-1]
-            valid_response_length = data_item.batch["attention_mask"][-response_length:].sum()
+            valid_response_length = (
+                int(data_item.batch["attention_mask"][-response_length:].sum().item()) if response_length > 0 else 0
+            )
 
             reward = result["reward_score"]
-            reward_tensor[i, valid_response_length - 1] = reward
+            if valid_response_length > 0:
+                reward_tensor[i, valid_response_length - 1] = reward
 
             # Collect extra info
             if "reward_extra_info" in result:
