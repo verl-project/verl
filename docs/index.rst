@@ -125,6 +125,7 @@ verl is fast with:
    advance/megatron_extension
    advance/deepseek_v4_integration
    advance/rl_kernel_zero_mismatch
+   advance/step5_integration
    advance/megatron_lite_backend
 
 .. toctree::

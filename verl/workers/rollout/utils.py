@@ -160,6 +160,12 @@ def dedup_image_tokens(
                         "separating tokens cannot be collapsed by run-length deduplication)"
                     )
             return tokens
+        case "Step5Processor" if image_count:
+            tokens = processor.collapse_image_tokens(prompt_ids)
+            count = tokens.count(get_processor_token_id(processor, "image"))
+            if count != image_count:
+                raise ValueError(f"Prompt has {count} image placeholders but received {image_count} images")
+            return tokens
         case _:
             if image_count:
                 raise NotImplementedError(
