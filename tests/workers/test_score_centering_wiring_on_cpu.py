@@ -27,10 +27,13 @@ from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
 from verl.workers.engine.megatron.transformer_impl import MegatronEngineWithLMHead
 
 
-@pytest.mark.parametrize("score_centering", [True, False])
-def test_prepare_model_outputs_keeps_logits_intact_for_score_centering(score_centering):
-    """The score centering hook saves the logits and re-reads them in its backward, so the engine
-    must not run the flash-attn cross-entropy backward that writes the gradient into the logits."""
+@pytest.mark.parametrize(
+    ("score_centering", "distillation_use_topk"),
+    [(True, False), (False, True), (True, True), (False, False)],
+)
+def test_prepare_model_outputs_keeps_logits_intact_for_score_centering(score_centering, distillation_use_topk):
+    """The score centering and top-k distillation hooks save the logits and re-read them in their backward,
+    so the engine must not run the flash-attn cross-entropy backward that writes the gradient into the logits."""
     seq_lengths = torch.tensor([3, 2])
     total_nnz, vocab_size = int(seq_lengths.sum()), 8
     cu_seqlens = torch.cat([torch.tensor([0]), seq_lengths.cumsum(0)])
@@ -49,6 +52,7 @@ def test_prepare_model_outputs_keeps_logits_intact_for_score_centering(score_cen
         use_remove_padding=True,
         pad_mode=DatasetPadMode.NO_PADDING,
         score_centering=score_centering,
+        distillation_use_topk=distillation_use_topk,
     )
     engine = object.__new__(FSDPEngineWithLMHead)
     engine.use_ulysses_sp = False
@@ -63,7 +67,8 @@ def test_prepare_model_outputs_keeps_logits_intact_for_score_centering(score_cen
     ) as mock_logprobs:
         FSDPEngineWithLMHead.prepare_model_outputs(engine, output, output_args, micro_batch, logits_processor)
 
-    assert mock_logprobs.call_args.kwargs.get("inplace_backward", True) is not score_centering
+    expected_inplace_backward = not (score_centering or distillation_use_topk)
+    assert mock_logprobs.call_args.kwargs.get("inplace_backward", True) is expected_inplace_backward
 
 
 def test_fused_score_centering_receives_static_padding_bucket():
