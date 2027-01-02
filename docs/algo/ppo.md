@@ -65,7 +65,7 @@ Options to use KL penalty in the reward:
 
 - `algorithm.use_kl_in_reward`: Whether to enable in-reward kl penalty. Default is False.
 
-- `algorithm.kl_penalty`: Support kl(k1), abs, mse(k2), low_var_kl(k3) and full. This defines the way to calculate the kl divergence between actor and reference policy. For specific options, refer to `kl_penalty` in core_algos.py. See this blog post for detailed analysis: http://joschu.net/blog/kl-approx.html
+- `algorithm.kl_penalty`: How to estimate the in-reward kl divergence between actor and reference policy. Default is kl. With `algorithm.use_kl_in_reward=True`, only kl (k1) is accepted: the penalty is detached and reaches the policy only through the policy gradient, and only k1 gives the reverse-KL gradient in expectation. abs, mse (k2), low_var_kl (k3) and their `+` variants raise an error; use `actor_rollout_ref.actor.use_kl_loss` with `kl_loss_type` for those estimators. See this blog post for detailed analysis: http://joschu.net/blog/kl-approx.html
 
 - `algorithm.kl_ctrl.kl_coef`: The (initial) coefficient of in-reward kl_penalty. Default is 0.001.
 - `algorithm.kl_ctrl.type`: 'fixed' for FixedKLController and 'adaptive' for AdaptiveKLController.
