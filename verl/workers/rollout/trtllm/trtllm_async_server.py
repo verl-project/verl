@@ -316,10 +316,17 @@ class TRTLLMHttpServer:
     ) -> TokenOutput:
         from tensorrt_llm.llmapi import SamplingParams
 
-        max_tokens = min(
-            self.config.response_length,
-            self.config.prompt_length + self.config.response_length - len(prompt_ids),
-        )
+        # Copy caller dict before normalizing so reused dicts are never mutated in place.
+        sampling_params = dict(sampling_params)
+        max_tokens = sampling_params.pop("max_tokens", None)
+        max_new_tokens = sampling_params.pop("max_new_tokens", None)
+        if max_tokens is None:
+            max_tokens = max_new_tokens
+        if max_tokens is None:
+            max_tokens = min(
+                self.config.response_length,
+                self.config.prompt_length + self.config.response_length - len(prompt_ids),
+            )
         max_tokens = max(0, min(max_tokens, self.config.max_model_len - len(prompt_ids)))
         sampling_params["max_tokens"] = max_tokens
         # TorchSampler: logprobs=0 means sampled-token logprob; TRTLLMSampler: logprobs=1
@@ -328,7 +335,7 @@ class TRTLLMHttpServer:
             sampling_params["logprobs"] = 0 if _want_logprobs else None
         else:
             sampling_params["logprobs"] = 1 if _want_logprobs else None
-        if sampling_params["top_k"] == -1:
+        if sampling_params.get("top_k") == -1:
             sampling_params["top_k"] = 0
         sampling_params.update(self.sampling_args)
 
