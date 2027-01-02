@@ -94,3 +94,21 @@ def test_fake_quant_passes_empty_inputs_through():
     x = torch.empty(0, 64, device="cuda", dtype=torch.bfloat16)
     assert fake_quantize_nvfp4_per_token(x).shape == (0, 64)
     assert fake_quantize_nvfp4(x, torch.ones(1, device="cuda")).shape == (0, 64)
+
+
+def test_nvfp4_large_tensor_int64_offsets():
+    # M * N > 2^31 exercises 64-bit pointer offset arithmetic without int32 overflow.
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 12 * 1024**3:
+        pytest.skip("Need at least 12 GiB free GPU memory to test M * N > 2^31 NVFP4 offsets")
+
+    m, n = 131073, 16384  # 2,147,500,032 > 2^31 elements (~4.0 GiB in BF16)
+    x = torch.ones((m, n), device="cuda", dtype=torch.bfloat16)
+    out = fake_quantize_nvfp4_per_token(x)
+    assert torch.equal(out[-1], x[-1])
+    del out
+
+    packed, block_scale = quantize_nvfp4(x, torch.ones(1, device="cuda"))
+    assert packed.shape == (m, n // 2)
+    assert block_scale.shape == (m, n // 16)
+    torch.cuda.synchronize()
