@@ -52,6 +52,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
     # replicas are enabled unless hybrid_rollout.enable_switch=False.
     _enable_hybrid_replicas = True
     _standalone_pool_ref = None
+    _elasticity_enabled = False
 
     def __init__(self, config: DictConfig):
         train_batch_size = config.data.train_batch_size
@@ -100,6 +101,19 @@ class PPOTrainerSeparateAsync(PPOTrainer):
                     "step-boundary redistribution relies on paused replicas queueing new requests"
                 )
             self._init_hybrid_rollout_state()
+
+        raw = config.trainer.v1.separate_async.get("elasticity")
+        if raw is None or raw.get("mode", "off") == "off":
+            return
+        self._init_elasticity(raw)
+
+    def _init_elasticity(self, raw):
+        from verl.trainer.config import ElasticityConfig
+        from verl.trainer.ppo.v1.elasticity import validate_elasticity_config
+
+        self.elasticity_config = ElasticityConfig(**OmegaConf.to_container(raw, resolve=True))
+        validate_elasticity_config(self.config, self.elasticity_config, self.hybrid_rollout_config)
+        self._elasticity_enabled = True
 
     def _init_resource_pool_mgr(self):
         super()._init_resource_pool_mgr()

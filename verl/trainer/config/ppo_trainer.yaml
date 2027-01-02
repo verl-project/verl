@@ -339,6 +339,42 @@ trainer:
         # Window size for calculating average switch cost.
         switch_cost_window_size: 3
 
+      # Optional elasticity decisions for separate async training.
+      elasticity:
+
+        # Target dataclass for elasticity settings.
+        _target_: verl.trainer.config.ElasticityConfig
+
+        # Off disables observation. Shadow, manual and auto are read-only.
+        mode: "off"
+
+        # Minimum number of complete trainer shard groups.
+        min_train_replicas: 1
+
+        # Upper bound on trainer replicas, or null for the physical limit.
+        max_train_replicas: null
+
+        # Minimum number of active rollout replicas to retain.
+        min_rollout_replicas: 1
+
+        # Upper bound on rollout replicas, or null for the physical limit.
+        max_rollout_replicas: null
+
+        # Job-wide device IDs eligible to move, or null for all.
+        eligible_devices: null
+
+        # Job-wide device IDs excluded even if eligible.
+        protected_devices: []
+
+        # Reject observations older than this many seconds.
+        max_observation_age_seconds: 30.0
+
+        # Log read-only decisions when enabled.
+        shadow_log_decisions: true
+
+        # Optional JSON Lines file for shadow decisions.
+        shadow_log_path: null
+
     # Replay buffer sampling strategy
     sampler:
 

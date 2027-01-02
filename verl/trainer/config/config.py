@@ -12,13 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field
 from typing import Optional
 
 from verl.base_config import BaseConfig
 from verl.workers.config import BaseModelConfig, CheckpointConfig, ModuleConfig  # noqa: F401
 
-__all__ = ["CheckpointConfig", "ProfileConfig", "HybridRolloutSwitchConfig", "BaseModelConfig"]
+__all__ = [
+    "CheckpointConfig",
+    "ProfileConfig",
+    "HybridRolloutSwitchConfig",
+    "ElasticityConfig",
+    "ELASTICITY_MODES",
+    "BaseModelConfig",
+]
 
 
 @dataclass
@@ -57,3 +65,45 @@ class HybridRolloutSwitchConfig(BaseConfig):
             raise ValueError(f"switch_threshold_ratio must be in (0, 1], got {self.switch_threshold_ratio}")
         if self.switch_cost_window_size <= 0:
             raise ValueError("switch_cost_window_size must be positive")
+
+
+ELASTICITY_MODES = ("off", "shadow", "manual", "auto")
+
+
+@dataclass
+class ElasticityConfig(BaseConfig):
+    """Configuration for opt-in V1 separate_async Auto elasticity policy and shadow logging."""
+
+    mode: str = "off"
+    min_train_replicas: int = 1
+    max_train_replicas: Optional[int] = None
+    min_rollout_replicas: int = 1
+    max_rollout_replicas: Optional[int] = None
+    eligible_devices: Optional[list[int]] = None
+    protected_devices: list[int] = field(default_factory=list)
+    max_observation_age_seconds: float = 30.0
+    shadow_log_decisions: bool = True
+    shadow_log_path: Optional[str] = None
+
+    def __post_init__(self):
+        if self.mode not in ELASTICITY_MODES:
+            raise ValueError(f"elasticity.mode must be one of {ELASTICITY_MODES}")
+        for role in ("train", "rollout"):
+            low, high = self[f"min_{role}_replicas"], self[f"max_{role}_replicas"]
+            if type(low) is not int or low < 1 or (high is not None and (type(high) is not int or high < low)):
+                raise ValueError(f"Invalid {role} replica bounds: {low}, {high}")
+        for key in ("eligible_devices", "protected_devices"):
+            ids = self[key]
+            if key == "eligible_devices" and ids is None:
+                continue
+            if not isinstance(ids, list) or any(type(i) is not int or i < 0 for i in ids) or len(set(ids)) != len(ids):
+                raise ValueError(f"{key} must be a list of unique non-negative integers")
+        age = self.max_observation_age_seconds
+        if type(age) not in (int, float) or not math.isfinite(age) or age <= 0:
+            raise ValueError("max_observation_age_seconds must be finite and positive")
+        if (
+            type(self.shadow_log_decisions) is not bool
+            or self.shadow_log_path is not None
+            and not isinstance(self.shadow_log_path, str)
+        ):
+            raise ValueError("Expected a boolean shadow_log_decisions and optional string shadow_log_path")
