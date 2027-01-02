@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
@@ -288,6 +288,121 @@ def test_receiver_lifecycle(monkeypatch):
     rx.close()
     assert created[0].closed == 1
     assert rx.engine is None
+
+
+@pytest.fixture
+def prepared_receiver(monkeypatch):
+    factory = Mock()
+    factory.return_value.prepare.return_value = _make_meta("rx-0")
+    monkeypatch.setattr("verl.checkpoint_engine.sharded_p2p_receiver.ShardedP2PCheckpointEngine", factory)
+    rx = ShardedP2PWeightReceiver()
+    rx.prepare(bucket_size=4096)
+    return rx, factory
+
+
+def test_receiver_rebuilds_after_constructor_failure(prepared_receiver):
+    rx, factory = prepared_receiver
+    old = rx.engine
+    fresh = Mock()
+    fresh.prepare.return_value = _make_meta("rx-1")
+    factory.side_effect = [OSError("constructor failed"), fresh]
+
+    with pytest.raises(OSError, match="constructor failed"):
+        rx.prepare(bucket_size=8192)
+    old.close.assert_called_once_with()
+    assert rx.prepare(bucket_size=4096)["peer_id"] == "rx-1"
+    assert rx.engine is fresh
+    old.prepare.assert_called_once_with()
+
+
+@pytest.mark.parametrize("stage", ["prepare", "to_wire_dict"])
+@pytest.mark.parametrize("cleanup_error", [OSError, BaseException])
+def test_receiver_discards_failed_replacement(prepared_receiver, stage, cleanup_error):
+    rx, factory = prepared_receiver
+    replacement = factory.return_value = Mock()
+    operation = replacement.prepare if stage == "prepare" else replacement.prepare.return_value.to_wire_dict
+    operation.side_effect = ValueError("metadata failed")
+    replacement.close.side_effect = cleanup_error("cleanup failed")
+
+    with pytest.raises(ValueError, match="metadata failed") as exc:
+        rx.prepare(bucket_size=8192)
+    assert exc.value.__cause__ is replacement.close.side_effect
+    replacement.close.assert_called_once_with()
+    assert rx.engine is None
+    assert rx._peer_id is None
+    with pytest.raises(RuntimeError, match="before prepare"):
+        rx.init(world_size=2, num_trainers=1, peer_metas=[], peer_rank_map={"rx-0": 1})
+
+
+def test_receiver_invalidates_peer_on_reuse_failure(prepared_receiver):
+    rx, _ = prepared_receiver
+    engine = rx.engine
+    engine.prepare.side_effect = OSError("prepare failed")
+    with pytest.raises(OSError, match="prepare failed"):
+        rx.prepare(bucket_size=4096)
+    assert rx._peer_id is None
+    with pytest.raises(KeyError, match="missing from peer_rank_map"):
+        rx.init(world_size=2, num_trainers=1, peer_metas=[], peer_rank_map={"rx-0": 1})
+    engine.prepare.side_effect = None
+    assert rx.prepare(bucket_size=4096)["peer_id"] == "rx-0"
+    assert rx.engine is engine
+
+
+def test_receiver_retries_missing_layout(prepared_receiver):
+    rx, _ = prepared_receiver
+    rx.engine.needs_rollout_layout = True
+    layout = {"owned": ["w.weight"]}
+    get_layout = Mock(side_effect=[None, layout])
+    rx.bind_layout(get_layout)
+    rx.engine.set_rollout_layout.assert_not_called()
+    rx.bind_layout(get_layout)
+    rx.bind_layout(get_layout)
+    rx.engine.set_rollout_layout.assert_called_once_with(layout)
+    assert get_layout.call_count == 2
+
+
+def test_receiver_clears_state_on_reconfiguration_close_failure(prepared_receiver):
+    rx, factory = prepared_receiver
+    rx.bind_layout(lambda: {"owned": ["w.weight"]})
+    rx.engine.close.side_effect = OSError("close failed")
+    with pytest.raises(OSError, match="close failed"):
+        rx.prepare(bucket_size=8192)
+    factory.assert_called_once_with(bucket_size=4096, is_master=False)
+    assert rx.engine is None
+    assert rx._cfg_key is None
+    assert rx._peer_id is None
+    assert not rx._layout_bound
+
+
+def test_receiver_closes_loop_on_engine_close_failure(prepared_receiver):
+    rx, _ = prepared_receiver
+    loop = rx._event_loop()
+    rx.engine.close.side_effect = OSError("close failed")
+    with pytest.raises(OSError, match="close failed"):
+        rx.close()
+    assert loop.is_closed()
+    assert rx._loop is None
+
+
+class LoopCleanupError(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("loop_method", ("close", "is_closed"))
+@pytest.mark.parametrize("loop_error", [RuntimeError, LoopCleanupError])
+def test_receiver_preserves_engine_error_when_loop_close_also_fails(prepared_receiver, loop_method, loop_error):
+    rx, _ = prepared_receiver
+    rx._loop = Mock()
+    rx._loop.is_closed.return_value = False
+    failure = loop_error("loop failed")
+    getattr(rx._loop, loop_method).side_effect = failure
+    engine_error = OSError("engine failed")
+    rx.engine.close.side_effect = engine_error
+    with pytest.raises(OSError, match="engine failed") as exc:
+        rx.close()
+    assert exc.value is engine_error
+    assert exc.value.__cause__ is failure
+    assert rx._loop is None
 
 
 def test_direct_sharded_p2p_colocated_flow():

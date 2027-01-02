@@ -66,15 +66,30 @@ class ShardedP2PWeightReceiver:
         """Lazily initialize (or rebuild on config change) the receiver engine and return wire metadata."""
         kwargs = dict(engine_kwargs or {})
         cfg_key = (int(bucket_size), json.dumps(kwargs, sort_keys=True, default=str))
-        if self._engine is None or self._cfg_key != cfg_key:
-            if self._engine is not None:
-                self._engine.close()
-            self._engine = ShardedP2PCheckpointEngine(bucket_size=int(bucket_size), is_master=False, **kwargs)
-            self._cfg_key = cfg_key
-            self._layout_bound = False
-        meta = self._engine.prepare()
-        self._peer_id = meta.peer_id
-        return meta.to_wire_dict()
+        engine = self._engine
+        if engine is not None and self._cfg_key == cfg_key:
+            self._peer_id = None
+        else:
+            self._close_engine()
+            engine = ShardedP2PCheckpointEngine(bucket_size=int(bucket_size), is_master=False, **kwargs)
+
+        try:
+            meta = engine.prepare()
+            wire = meta.to_wire_dict()
+            peer_id = meta.peer_id
+        except BaseException as error:
+            if engine is self._engine:
+                raise
+            try:
+                engine.close()
+            except BaseException as cleanup_error:
+                raise error from cleanup_error
+            raise
+
+        self._engine = engine
+        self._cfg_key = cfg_key
+        self._peer_id = peer_id
+        return wire
 
     def init(
         self,
@@ -109,7 +124,7 @@ class ShardedP2PWeightReceiver:
             layout = get_layout()
             if layout is not None:
                 ce.set_rollout_layout(layout)
-            self._layout_bound = True
+                self._layout_bound = True
 
     def dispatch_control_op(self, op: str, payload: dict[str, Any]) -> Any:
         """Dispatch framework-agnostic receiver control ops (``prepare``/``init``/``finalize``/``close``)."""
@@ -162,19 +177,31 @@ class ShardedP2PWeightReceiver:
         if self._engine is not None:
             self._engine.finalize()
 
+    def _close_engine(self) -> None:
+        try:
+            if self._engine is not None:
+                self._engine.close()
+        finally:
+            self._engine = None
+            self._cfg_key = None
+            self._peer_id = None
+            self._layout_bound = False
+
     def close(self) -> None:
         """Release the receiver engine and persistent asyncio event loop."""
-        if self._engine is not None:
-            try:
-                self._engine.close()
-            finally:
-                self._engine = None
-                self._cfg_key = None
-                self._peer_id = None
-                self._layout_bound = False
-        if self._loop is not None:
-            try:
-                if not self._loop.is_closed():
-                    self._loop.close()
-            finally:
-                self._loop = None
+        engine_error = None
+        try:
+            self._close_engine()
+        except BaseException as error:
+            engine_error = error
+            raise
+        finally:
+            loop, self._loop = self._loop, None
+            if loop is not None:
+                try:
+                    if not loop.is_closed():
+                        loop.close()
+                except BaseException as loop_error:
+                    if engine_error is not None:
+                        raise engine_error from loop_error
+                    raise
