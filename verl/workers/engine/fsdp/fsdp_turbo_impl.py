@@ -234,6 +234,67 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
         return module
 
+    def _quantization_enabled(self) -> bool:
+        """Return whether turbo_config enables FSDP-Turbo weight quantization."""
+        configs = (
+            getattr(self, "fsdp_turbo_config", None),
+            getattr(getattr(self, "engine_config", None), "turbo_config", None),
+        )
+        for config in configs:
+            if config is None:
+                continue
+            if isinstance(config, dict):
+                quant = config.get("quantization")
+                plan = quant.get("quantization_plan") if isinstance(quant, dict) else None
+                recipe = plan.get("quant_recipe") if isinstance(plan, dict) else None
+            else:
+                quant = getattr(config, "quantization", None)
+                plan = getattr(quant, "quantization_plan", None)
+                recipe = getattr(plan, "quant_recipe", None) if plan is not None else None
+            if recipe:
+                return True
+        return False
+
+    def _build_optimizer(self, module):
+        optimizer = super()._build_optimizer(module)
+        # FSDPTurbo's trainer clears the quantized-weight cache before each
+        # optimizer step; verl builds the optimizer itself, so attach the same hook.
+        # Only quantized runs use cached_weight_quant, and older FSDP-Turbo
+        # releases may not provide the cache hook at all.
+        if self._quantization_enabled():
+            self._attach_quant_cache_hook(module, optimizer)
+        return optimizer
+
+    @staticmethod
+    def _attach_quant_cache_hook(module, optimizer):
+        if not isinstance(getattr(optimizer, "__dict__", None), dict):
+            return
+        if optimizer.__dict__.get("_verl_quant_cache_hook"):
+            return
+        try:
+            from fsdp_turbo.quantization import cache as quant_cache
+        except ImportError:
+            return
+        hook = getattr(quant_cache, "hook_optimizer_step", None)
+        clear_cache = getattr(quant_cache, "clear_weight_cache", None)
+        step_key = "step"
+        before = optimizer.__dict__.get(step_key)
+        if callable(hook):
+            hook(module, optimizer)
+        if optimizer.__dict__.get(step_key) is before and callable(clear_cache):
+            # hook_optimizer_step guards itself with a module-global flag, so a
+            # second optimizer in the same process would otherwise be skipped.
+            original_step = optimizer.step
+
+            def step_with_cache_clear(*args, **kwargs):
+                clear_cache()
+                return original_step(*args, **kwargs)
+
+            optimizer.__dict__[step_key] = step_with_cache_clear
+        if optimizer.__dict__.get(step_key) is before:
+            return
+        optimizer._verl_quant_cache_hook = True
+
     def prepare_model_inputs(self, micro_batch):
         model_inputs, output_args = super().prepare_model_inputs(micro_batch)
         if not tu.get_non_tensor_data(micro_batch, "enable_routing_replay", default=False):
