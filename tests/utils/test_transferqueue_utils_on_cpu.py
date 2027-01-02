@@ -16,8 +16,10 @@ import gc
 import os
 
 import pytest
+from tensordict import TensorDict
 
 from verl.utils.misc import transferqueue_utils as tqu
+from verl.utils.tensor import tensordict_utils as tu
 
 
 async def _noop():
@@ -67,3 +69,19 @@ def test_async_bridge_loop_reused_between_calls():
         assert tqu._ASYNC_BRIDGE_LOOP is first_loop
     finally:
         tqu._shutdown_async_bridge_runtime()
+
+
+def test_async_update_meta_with_output_without_tensor_fields():
+    output = TensorDict({}, batch_size=(2,))
+    tu.assign_non_tensor_data(tensor_dict=output, key="meta", val={"x": 1})
+
+    meta = tqu.BatchMeta()
+    meta.extra_info = {"old": 0}
+
+    tqu._shutdown_async_bridge_runtime()
+    try:
+        updated = tqu._run_async_in_temp_loop(tqu._async_update_meta_with_output, output, meta, "f")
+    finally:
+        tqu._shutdown_async_bridge_runtime()
+
+    assert updated.extra_info == {"meta": {"x": 1}}
