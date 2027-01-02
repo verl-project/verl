@@ -40,7 +40,11 @@ from verl.utils.tensor.model import convert_weight_keys
 from verl.workers.config import CheckpointConfig, HFModelConfig, VeOmniEngineConfig, VeOmniOptimizerConfig
 from verl.workers.config.model import resolve_fused_kernel_backend
 from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
-from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp_version
+from verl.workers.engine.fsdp.utils.fsdp_utils import (
+    fsdp1_sharded_load_from_cpu,
+    fsdp1_sharded_save_to_cpu,
+    fsdp_version,
+)
 from verl.workers.engine.fsdp.utils.ulysses import (
     get_ulysses_sequence_parallel_group,
     set_ulysses_sequence_parallel_group,
@@ -210,8 +214,12 @@ class VeOmniEngine(FSDPEngine):
             raise ValueError("VeOmniEngine only supports `use_remove_padding=True`.")
         self.use_remove_padding = True
 
-        # VeOmniEngine only supports fsdp2.
-        self.data_parallel_mode = "fsdp2"
+        # VeOmniEngine uses fsdp2, except in one process with accelerator init: VeOmni then applies no FSDP2
+        # wrapper and its FSDP2 config only accepts meta init, so no fsdp2 setting can start (rule from verl#8307).
+        one_device = dist.get_world_size() == 1 and self.engine_config.init_device == get_device_name()
+        self.data_parallel_mode = "ddp" if one_device else "fsdp2"
+        if one_device and (self.engine_config.param_offload or self.engine_config.enable_fsdp_offload):
+            raise ValueError("VeOmni single-device accelerator initialization does not support model offload.")
         self.rank = dist.get_rank()
 
         fsdp_size = self.engine_config.fsdp_size
@@ -719,6 +727,18 @@ class VeOmniEngine(FSDPEngine):
                 offload_veomni_optimizer(self.optimizer)
         else:
             raise ValueError(f"Invalid device type: {device}")
+
+    def save_model_to_cpu(self) -> Any:
+        # Single-device mode has no FSDP2 wrapper, so no DTensors: copy the plain parameters, as for FSDP1.
+        if self.data_parallel_mode == "ddp":
+            return fsdp1_sharded_save_to_cpu(self.module)
+        return super().save_model_to_cpu()
+
+    def restore_model_from_cpu(self, saved_state: Any) -> None:
+        if self.data_parallel_mode == "ddp":
+            fsdp1_sharded_load_from_cpu(self.module, saved_state)
+        else:
+            super().restore_model_from_cpu(saved_state)
 
     def save_checkpoint(
         self,
