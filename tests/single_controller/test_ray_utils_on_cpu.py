@@ -15,7 +15,7 @@
 import pytest
 import ray
 
-from verl.utils.distributed.ray_utils import parallel_put
+from verl.utils.distributed.ray_utils import parallel_put, ray_noset_visible_devices
 
 
 # Initialize Ray for testing if not already done globally
@@ -52,3 +52,19 @@ def test_parallel_put_workers(init_ray):
     assert len(refs_default) == len(data)
     retrieved_data_default = [ray.get(ref) for ref in refs_default]
     assert retrieved_data_default == data
+
+
+@pytest.mark.parametrize(
+    "env_vars, expected",
+    [
+        ({}, False),
+        ({"RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1"}, True),
+        ({"RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "0"}, False),
+        ({"RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": "1"}, True),
+        ({"RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": "0"}, False),
+        ({"RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "false"}, False),
+        ({"RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": ""}, False),
+    ],
+)
+def test_ray_noset_visible_devices(env_vars, expected):
+    assert ray_noset_visible_devices(env_vars) is expected
