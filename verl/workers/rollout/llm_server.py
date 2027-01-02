@@ -19,9 +19,13 @@ Utility classes for manage and request LLM servers:
 """
 
 import asyncio
+import inspect
 import logging
 import os
+from collections import OrderedDict, deque
+from collections.abc import Mapping
 from dataclasses import dataclass
+from dataclasses import replace as _dc_replace
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -44,6 +48,15 @@ from verl.workers.rollout.replica import (
     get_rollout_replica_class,
 )
 from verl.workers.rollout.router import GlobalRequestLoadBalancer, load_router_config  # noqa: F401
+from verl.workers.rollout.service_contracts import (
+    EndpointDescriptor,
+    EndpointState,
+    PoolSnapshot,
+    ReservationLease,
+    RoutingDecision,
+    RoutingRequest,
+    ServerRole,
+)
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -104,6 +117,195 @@ def _apply_kv_cache_pool_address(rollout_config, source_config) -> None:
             "mooncake_master.address or mooncake_store.config_path."
         )
     OmegaConf.update(rollout_config, "kv_cache_pool.mooncake_master.address", address, force_add=True)
+
+
+_MAX_PENDING_RELEASE_ATTEMPTS = 5
+_MAX_PENDING_RELEASE_QUEUE = 1024
+_RAW_NAMED_EXCESS_SLACK = 64
+_MISSING_HANDLE = object()
+_UNKNOWN_HANDLE = object()
+
+
+def _ray_actor_id_bytes(handle: Any) -> bytes | str | None:
+    """Extract stable Ray actor ID from a genuine ``ray.actor.ActorHandle``."""
+    actor_handle_cls = getattr(getattr(ray, "actor", None), "ActorHandle", None)
+    if not isinstance(actor_handle_cls, type) or not isinstance(handle, actor_handle_cls):
+        return None
+    actor_id = getattr(handle, "_ray_actor_id", None)
+    if actor_id is None:
+        return None
+    for method_name in ("binary", "hex"):
+        extractor = getattr(actor_id, method_name, None)
+        if callable(extractor):
+            try:
+                value = extractor()
+            except Exception:
+                continue
+            if type(value) in (bytes, str) and value:
+                return value
+    return None
+
+
+def _same_endpoint_handle(left: Any, right: Any) -> bool:
+    """Compare endpoint handles by identity, with Ray actor-ID stability across RPC."""
+    if left is _MISSING_HANDLE or right is _MISSING_HANDLE or left is _UNKNOWN_HANDLE or right is _UNKNOWN_HANDLE:
+        return False
+    if left is right:
+        return True
+    if left is None or right is None:
+        return False
+    left_id = _ray_actor_id_bytes(left)
+    if left_id is None:
+        return False
+    right_id = _ray_actor_id_bytes(right)
+    return right_id is not None and type(left_id) is type(right_id) and left_id == right_id
+
+
+def _get_balancer_per_server_inflight(
+    balancer: Any,
+    server_id: str,
+    *,
+    status_servers: Mapping[str, Any] | None = None,
+) -> int | None:
+    """Best-effort per-server inflight observation (never falls back to total)."""
+    for method_name in ("get_inflight_count", "get_server_inflight"):
+        get_inflight = getattr(balancer, method_name, None)
+        if callable(get_inflight):
+            try:
+                count = get_inflight(server_id)
+                if type(count) is int:
+                    return count
+            except Exception:
+                pass
+    inflight_map = getattr(balancer, "_inflight_requests", None)
+    if isinstance(inflight_map, Mapping) and server_id in inflight_map:
+        count = inflight_map[server_id]
+        if type(count) is int:
+            return count
+    if isinstance(status_servers, Mapping) and server_id in status_servers:
+        entry = status_servers[server_id]
+        if isinstance(entry, Mapping) and "inflight" in entry:
+            count = entry["inflight"]
+            if type(count) is int:
+                return count
+        elif (
+            type(entry) is int
+            and isinstance(balancer, GlobalRequestLoadBalancer)
+            and type(balancer).get_status is GlobalRequestLoadBalancer.get_status
+        ):
+            return entry
+    return None
+
+
+def _get_status_servers(balancer: Any) -> Mapping[str, Any] | None:
+    get_status = getattr(balancer, "get_status", None)
+    if not callable(get_status):
+        return None
+    try:
+        status = get_status()
+    except Exception:
+        return None
+    if isinstance(status, Mapping):
+        servers = status.get("servers")
+        if isinstance(servers, Mapping):
+            return servers
+    return None
+
+
+def _balancer_needs_status_for_inflight(balancer: Any) -> bool:
+    return (
+        not callable(getattr(balancer, "get_inflight_count", None))
+        and not callable(getattr(balancer, "get_server_inflight", None))
+        and not isinstance(getattr(balancer, "_inflight_requests", None), Mapping)
+    )
+
+
+def _snapshot_balancer_server_state(
+    balancer: Any,
+    server_ids: Any,
+) -> tuple[dict[str, tuple[bool, Any, int | None, Any]], int | None]:
+    """Capture per-ID membership, handle, inflight count, epoch, and total inflight."""
+    total_inflight: int | None = None
+    get_total = getattr(balancer, "get_total_inflight", None)
+    if callable(get_total):
+        try:
+            total = get_total()
+            if type(total) is int:
+                total_inflight = total
+        except Exception:
+            pass
+    get_all = getattr(balancer, "get_all_servers", None)
+    if not callable(get_all):
+        return {}, total_inflight
+    try:
+        present = set(get_all())
+    except Exception:
+        return {}, total_inflight
+    servers_map = getattr(balancer, "_servers", None)
+    if not isinstance(servers_map, Mapping):
+        servers_map = getattr(balancer, "servers", None)
+    has_handle_map = isinstance(servers_map, Mapping)
+    status_servers = _get_status_servers(balancer) if _balancer_needs_status_for_inflight(balancer) else None
+    get_epoch = getattr(balancer, "get_server_epoch", None)
+    if not callable(get_epoch):
+        get_epoch = getattr(balancer, "get_registration_epoch", None)
+    state: dict[str, tuple[bool, Any, int | None, Any]] = {}
+    for sid in dict.fromkeys(server_ids):
+        is_present = sid in present
+        if has_handle_map and is_present == (sid in servers_map):
+            handle = servers_map.get(sid, _MISSING_HANDLE)
+        else:
+            handle = _UNKNOWN_HANDLE
+        inflight = (
+            _get_balancer_per_server_inflight(balancer, sid, status_servers=status_servers) if is_present else None
+        )
+        epoch: Any = None
+        if callable(get_epoch):
+            try:
+                epoch = get_epoch(sid)
+            except Exception:
+                epoch = None
+        state[sid] = (is_present, handle, inflight, epoch)
+    return state, total_inflight
+
+
+def _normalize_legacy_endpoint_state(state: Any) -> EndpointState:
+    if type(state) not in (EndpointState, str):
+        raise TypeError(f"state must be EndpointState or plain str, got {type(state).__name__}")
+    return EndpointState(state)
+
+
+def _observe_total_inflight(balancer: Any) -> int | None:
+    get_total = getattr(balancer, "get_total_inflight", None)
+    if callable(get_total):
+        try:
+            raw_total = get_total()
+            if type(raw_total) is int:
+                return raw_total
+        except Exception:
+            pass
+    return None
+
+
+def _observe_legacy_inflight(balancer: Any, server_id: str) -> tuple[int | None, int | None]:
+    """Capture independent ``(per_server, total)`` inflight counts for like-scoped comparison."""
+    status_servers = _get_status_servers(balancer) if _balancer_needs_status_for_inflight(balancer) else None
+    per_server = _get_balancer_per_server_inflight(balancer, server_id, status_servers=status_servers)
+    return per_server, _observe_total_inflight(balancer)
+
+
+def _observe_orphan_inflight(balancer: Any, server_id: str) -> tuple[int | None, int | None]:
+    """Capture independent ``(per_server_orphan, total)`` counts for like-scoped comparison."""
+    orphan_count: int | None = None
+    orphan_map = getattr(balancer, "_orphaned_legacy_inflight", None)
+    if not isinstance(orphan_map, Mapping):
+        local_router = getattr(balancer, "_local_router", None)
+        orphan_map = getattr(local_router, "_orphaned_legacy_inflight", None)
+    if isinstance(orphan_map, Mapping):
+        raw_orphan = orphan_map.get(server_id, 0)
+        if type(raw_orphan) is int:
+            orphan_count = raw_orphan
+    return orphan_count, _observe_total_inflight(balancer)
 
 
 @dataclass
@@ -547,6 +749,7 @@ class LLMServerManager:
         # not the pool lock, so a pool that finishes while another one is registered
         # is recorded, enabled and disabled right away.
         self._metrics_lock = asyncio.Lock()
+        self._ensure_service_state()
 
         # for recipe to change
         if not hasattr(self, "rollout_replica_class"):
@@ -644,6 +847,7 @@ class LLMServerManager:
             load_balancer_cls=self._load_balancer_cls,
         )
         self._release_takes_request_id = "request_id" in self.global_load_balancer.require_release_fields()
+        self._ensure_service_state()
 
     # ── pools: replica lifecycle ────────────────────────────────────────────
 
@@ -736,13 +940,90 @@ class LLMServerManager:
             server_addresses=[address for address, _ in request_endpoints],
             server_handles=[handle for _, handle in request_endpoints],
         )
+        preflight_handles: dict[str, Any] = {}
+        preflight_descriptors: list[EndpointDescriptor] = []
+        ensure_fn = getattr(self, "_ensure_service_state", None)
+        if ensure_fn is not None:
+            ensure_fn()
+            seen_req: set[str] = set()
+            for addr in pool.server_addresses:
+                if addr in seen_req:
+                    raise ValueError(f"Duplicate request server_id {addr!r} in pool {name!r}")
+                seen_req.add(addr)
+            own_existing_ids: set[str] = set()
+            if name in self._pools:
+                own_existing_ids.update(self._pools[name].server_addresses)
+            if name in self._pool_descriptors:
+                own_existing_ids.update(desc.server_id for desc in self._pool_descriptors[name])
+            existing_ids: set[str] = set()
+            for existing_name, existing_pool in self._pools.items():
+                if existing_name != name:
+                    existing_ids.update(existing_pool.server_addresses)
+            for existing_name, descriptors in self._pool_descriptors.items():
+                if existing_name != name:
+                    existing_ids.update(desc.server_id for desc in descriptors)
+            get_all = getattr(self.global_load_balancer, "get_all_servers", None)
+            if callable(get_all):
+                existing_ids.update(get_all())
+            existing_ids.update(self._endpoint_handles.keys())
+            existing_ids -= own_existing_ids
+            req_collisions = sorted(seen_req & existing_ids)
+            if req_collisions:
+                raise ValueError(f"Pool {name!r} duplicates existing server_id(s): {req_collisions}")
+            seen_desc: set[str] = set()
+            batch_owners: dict[str, int] = {}
+            for replica_idx, replica in enumerate(replicas):
+                r_req_ids = {addr for addr, _ in replica.get_request_server_endpoints()}
+                r_descs = self._collect_replica_descriptors(replica, pool_name=name)
+                r_desc_ids = {desc.server_id for desc in r_descs}
+                owned_by_replica = r_req_ids | r_desc_ids
+                r_handles = self._collect_replica_endpoint_handles(replica)
+                foreign_handle_keys = sorted(set(r_handles) - owned_by_replica)
+                if foreign_handle_keys:
+                    raise ValueError(
+                        f"Pool {name!r} returned foreign handle key(s) not matching its descriptors: "
+                        f"{foreign_handle_keys}"
+                    )
+                for sid in sorted(owned_by_replica | set(r_handles)):
+                    prev_owner = batch_owners.get(sid)
+                    if prev_owner is not None and prev_owner != replica_idx:
+                        raise ValueError(
+                            f"Pool {name!r} has conflicting ownership for server_id {sid!r} "
+                            f"across replicas {prev_owner} and {replica_idx}"
+                        )
+                    batch_owners[sid] = replica_idx
+                for desc in r_descs:
+                    if desc.server_id in seen_desc:
+                        raise ValueError(f"Duplicate descriptor server_id {desc.server_id!r} in pool {name!r}")
+                    seen_desc.add(desc.server_id)
+                preflight_handles.update(r_handles)
+                preflight_descriptors.extend(r_descs)
+            desc_collisions = sorted(seen_desc & existing_ids)
+            if desc_collisions:
+                raise ValueError(f"Pool {name!r} duplicates existing descriptor server_id(s): {desc_collisions}")
+            handle_collisions = sorted(set(preflight_handles) & existing_ids)
+            if handle_collisions:
+                raise ValueError(f"Pool {name!r} duplicates existing handle key(s): {handle_collisions}")
         try:
             self.global_load_balancer.add_servers(dict(zip(pool.server_addresses, pool.server_handles, strict=True)))
+            if ensure_fn is not None:
+                self._bump_legacy_generation(pool.server_addresses)
+            record_fn = getattr(self, "_record_pool_descriptors", None)
+            if record_fn is not None:
+                record_fn(
+                    name,
+                    replicas,
+                    precollected_handles=preflight_handles if ensure_fn is not None else None,
+                    precollected_descriptors=preflight_descriptors if ensure_fn is not None else None,
+                )
         except BaseException:
             # The balancer, typically a plugin, may have routed part of the servers before
             # raising. The balancer's error is the one the caller sees.
             try:
                 self.global_load_balancer.remove_servers(pool.server_addresses)
+                if ensure_fn is not None:
+                    self._bump_legacy_generation(pool.server_addresses, allowed_ids=self._known_server_ids())
+                    self._prune_legacy_generations()
             except Exception as unwind_error:
                 logger.warning(
                     "Failed to take the servers of pool %r back out of the load balancer: %s", name, unwind_error
@@ -1047,16 +1328,43 @@ class LLMServerManager:
         """
         async with self._pool_lock:
             pool = self._pool(name)
+            ensure_fn = getattr(self, "_ensure_service_state", None)
+            if ensure_fn is not None:
+                ensure_fn()
+                self._reconcile_unresolved_removals()
             routed = set(self.global_load_balancer.get_all_servers())
+            decode_ids = self._decode_server_ids() if ensure_fn is not None else set()
             missing = {
                 address: handle
                 for address, handle in zip(pool.server_addresses, pool.server_handles, strict=True)
-                if address not in routed
+                if address not in routed and address not in decode_ids
             }
             if missing:
                 self.global_load_balancer.add_servers(missing)
+                if ensure_fn is not None:
+                    self._bump_legacy_generation(missing)
+            if ensure_fn is not None:
+                request_handles = dict(zip(pool.server_addresses, pool.server_handles, strict=True))
+                pool_descriptors = self._pool_descriptors.get(name, ())
+                desc_roles = {desc.server_id: desc.role for desc in pool_descriptors}
+                all_pool_ids = list(dict.fromkeys([*pool.server_addresses, *desc_roles]))
+                for sid in all_pool_ids:
+                    if sid not in self._unattested_endpoints:
+                        if desc_roles.get(sid) is ServerRole.DECODE:
+                            if sid in self._attested_endpoint_handles:
+                                self._endpoint_handles[sid] = self._attested_endpoint_handles[sid]
+                        elif sid in request_handles:
+                            self._endpoint_handles[sid] = request_handles[sid]
+                        elif sid in self._attested_endpoint_handles:
+                            self._endpoint_handles[sid] = self._attested_endpoint_handles[sid]
+                    self._quarantined_dynamic_endpoints.discard(sid)
+                    self._removed_endpoints.discard(sid)
+                self._sync_excluded_servers()
             if clear_sticky_cache:
                 self.global_load_balancer.clear_sticky_cache()
+            set_enabled = getattr(self, "_set_pool_enabled_state", None)
+            if set_enabled is not None:
+                set_enabled(name, True)
 
     async def disable_pool(self, name: str) -> None:
         """Stop routing to a pool and release the memory its engines hold.
@@ -1070,9 +1378,38 @@ class LLMServerManager:
         """
         async with self._pool_lock:
             pool = self._pool(name)
-            self.global_load_balancer.remove_servers(pool.server_addresses)
-            await asyncio.gather(*[replica.abort_all_requests(reject_request=True) for replica in pool.replicas])
-            await finish_replicas_after_drain(pool.replicas, "sleep_engines")
+            ensure_fn = getattr(self, "_ensure_service_state", None)
+            if ensure_fn is not None:
+                ensure_fn()
+                self._remove_balancer_servers_with_reconciliation(
+                    pool.server_addresses,
+                    mark_removed_if_pool=False,
+                    disable_pool_name=name,
+                )
+                self._record_orphan_retire_generations(pool.server_addresses)
+                self._bump_legacy_generation(pool.server_addresses)
+            else:
+                self.global_load_balancer.remove_servers(pool.server_addresses)
+            sync_error: Exception | asyncio.CancelledError | None = None
+            set_enabled = getattr(self, "_set_pool_enabled_state", None)
+            if set_enabled is not None:
+                try:
+                    set_enabled(name, False)
+                except (Exception, asyncio.CancelledError) as exc:
+                    sync_error = exc
+            try:
+                await asyncio.gather(*[replica.abort_all_requests(reject_request=True) for replica in pool.replicas])
+                await finish_replicas_after_drain(pool.replicas, "sleep_engines")
+            except BaseException:
+                if sync_error is not None:
+                    logger.warning(
+                        "Snapshot sync also failed while disabling pool %r: %s",
+                        name,
+                        sync_error,
+                    )
+                raise
+            if sync_error is not None:
+                raise sync_error
 
     async def _call_pool(self, name: str, method: str, **kwargs) -> None:
         """Run an async replica method on every replica of a pool."""
@@ -1120,31 +1457,415 @@ class LLMServerManager:
 
     async def acquire_server(self, request_id: str, **extra) -> tuple[str, "ray.actor.ActorHandle"]:
         """Sticky-session + least-inflight acquire: returns ``(server_id, handle)``."""
+        ensure_fn = getattr(self, "_ensure_service_state", None)
+        if ensure_fn is not None:
+            ensure_fn()
+            self._drain_pending_cleanups()
+            server_id, handle = self._acquire_server_excluding_quarantined(request_id, **extra)
+            legacy_gen = self._legacy_server_generation.get(server_id, 0)
+            self._record_raw_acquire(server_id, request_id, legacy_gen)
+            return server_id, handle
         return self.global_load_balancer.acquire_server(request_id, **extra)
 
     async def release_server(self, server_id: str, request_id: str | None = None) -> None:
-        """Release a server after a request completes."""
-        # Forward request_id only when the strategy declares it: legacy
-        # release_server(self, server_id) signatures must keep working.
-        if self._release_takes_request_id:
-            return self.global_load_balancer.release_server(server_id, request_id=request_id)
-        return self.global_load_balancer.release_server(server_id)
+        """Release a server after a request completes.
+
+        Anonymous (``request_id=None``) releases prefer the oldest live
+        generation to protect replacement counts. Within each
+        ``(server_id, generation)``, mixed anonymous completions retain up to
+        ``live + 64`` named entries (preserving the oldest live names and
+        evicting newest excess entries beyond that slack). Callers requiring
+        exact cross-generation mixed-order attribution or idempotent retry
+        after post-debit failures must pass ``request_id`` consistently (or use
+        ``acquire_decision()`` / ``release_lease()``); ``LLMServerManager``
+        tracks ``request_id`` for positive ownership even when the downstream
+        balancer's ``require_release_fields()`` is empty.
+        """
+        ensure_fn = getattr(self, "_ensure_service_state", None)
+        if ensure_fn is None:
+            # Forward request_id only when the strategy declares it: legacy
+            # release_server(self, server_id) signatures must keep working.
+            if self._release_takes_request_id:
+                return self.global_load_balancer.release_server(server_id, request_id=request_id)
+            return self.global_load_balancer.release_server(server_id)
+        ensure_fn()
+        self._reconcile_unresolved_removals()
+        has_record, legacy_gen, matched_named = self._peek_raw_acquire(server_id, request_id)
+        if not has_record and self._manager_acquisition_seen:
+            return None
+        balancer = self.global_load_balancer
+        err: Exception | None = None
+        if has_record:
+            finalized, err = self._try_legacy_release_once(server_id, request_id, legacy_gen)
+            if finalized:
+                self._consume_raw_acquire(server_id, request_id, legacy_gen, matched_named=matched_named)
+            result = None
+        else:
+            if self._release_takes_request_id:
+                result = balancer.release_server(server_id, request_id=request_id)
+            else:
+                result = balancer.release_server(server_id)
+        if server_id in self._quarantined_dynamic_endpoints and self._is_dynamic_server_idle(server_id):
+            try:
+                self._detach_quarantined_dynamic_servers([server_id])
+            except Exception as detach_err:
+                logger.warning("Best-effort quarantine detach failed for server_id=%r: %s", server_id, detach_err)
+        self._prune_legacy_generations()
+        if err is not None:
+            raise err
+        return result
 
     async def require_acquire_fields(self) -> list[str]:
         """Acquire-time ``generate()`` kwargs this router consumes."""
         return self.global_load_balancer.require_acquire_fields()
 
     async def require_release_fields(self) -> list[str]:
-        """Release-time identity fields this router consumes."""
-        return self.global_load_balancer.require_release_fields()
+        """Release-time identity fields this manager and its router consume."""
+        fields = list(self.global_load_balancer.require_release_fields())
+        if "request_id" not in fields:
+            fields.append("request_id")
+        return fields
 
-    async def add_servers(self, servers: dict[str, "ray.actor.ActorHandle"]) -> None:
-        """Bulk-add servers to the embedded load balancer pool."""
-        return self.global_load_balancer.add_servers(servers)
+    async def add_servers(
+        self,
+        servers: dict[str, "ray.actor.ActorHandle"],
+        descriptors: Mapping[str, EndpointDescriptor] | None = None,
+    ) -> None:
+        """Bulk-add servers to the embedded load balancer pool and handle registry.
+
+        When replacing a pool-owned endpoint with a different actor handle,
+        callers targeting typed admission must supply a matching validated
+        ``EndpointDescriptor`` in ``descriptors``; unattested replacements stay
+        routable on the legacy path but are published as ``PAUSED`` until
+        attested.
+        """
+        ensure_fn = getattr(self, "_ensure_service_state", None)
+        if ensure_fn is None:
+            self.global_load_balancer.add_servers(servers)
+            return
+        ensure_fn()
+        self._reconcile_unresolved_removals()
+        pool_desc_index: dict[str, tuple[str, int, EndpointDescriptor]] = {
+            desc.server_id: (pool_name, idx, desc)
+            for pool_name, pool_descs in self._pool_descriptors.items()
+            for idx, desc in enumerate(pool_descs)
+        }
+        validated_descriptors: dict[str, EndpointDescriptor] = {}
+        if descriptors is not None:
+            if not isinstance(descriptors, Mapping):
+                raise TypeError(
+                    "descriptors must be a Mapping of server_id to EndpointDescriptor, "
+                    f"got {type(descriptors).__name__}"
+                )
+            for sid, desc in descriptors.items():
+                if sid not in servers:
+                    raise ValueError(f"Descriptor key {sid!r} is missing from servers")
+                if type(desc) is not EndpointDescriptor:
+                    raise TypeError(
+                        f"Descriptor for server_id={sid!r} must be an EndpointDescriptor, got {type(desc).__name__}"
+                    )
+                if desc.server_id != sid:
+                    raise ValueError(f"Descriptor server_id={desc.server_id!r} does not match key {sid!r}")
+                if sid not in pool_desc_index:
+                    raise ValueError(f"Cannot attest descriptor for non-pool endpoint server_id={sid!r}")
+                owner_pool = pool_desc_index[sid][0]
+                if desc.pool_name != owner_pool:
+                    raise ValueError(
+                        f"Descriptor pool_name={desc.pool_name!r} for server_id={sid!r} "
+                        f"does not match owning pool {owner_pool!r}"
+                    )
+                validated_descriptors[sid] = desc
+        decode_ids = {
+            desc.server_id
+            for descriptors_list in self._pool_descriptors.values()
+            for desc in descriptors_list
+            if desc.role is ServerRole.DECODE
+        }
+        effective_decode_ids = set(decode_ids)
+        transitioning_to_decode: list[str] = []
+        for sid, desc in validated_descriptors.items():
+            if desc.role is ServerRole.DECODE:
+                effective_decode_ids.add(sid)
+                if sid not in decode_ids:
+                    transitioning_to_decode.append(sid)
+            else:
+                effective_decode_ids.discard(sid)
+        pool_ids = set(pool_desc_index)
+        routed_servers = {sid: handle for sid, handle in servers.items() if sid not in effective_decode_ids}
+        removed_for_transition: list[str] = []
+        saved_remove_handles: dict[str, Any] = {}
+        if transitioning_to_decode:
+            get_all_before = getattr(self.global_load_balancer, "get_all_servers", None)
+            present_before: set[str] | None = None
+            if callable(get_all_before):
+                try:
+                    present_before = set(get_all_before())
+                except Exception:
+                    present_before = None
+            to_remove = [
+                sid for sid in dict.fromkeys(transitioning_to_decode) if present_before is None or sid in present_before
+            ]
+            for sid in to_remove:
+                if sid in self._endpoint_handles:
+                    saved_remove_handles[sid] = self._endpoint_handles[sid]
+                else:
+                    for pool in self._pools.values():
+                        if sid in pool.server_addresses:
+                            saved_remove_handles[sid] = pool.server_handles[pool.server_addresses.index(sid)]
+                            break
+            if to_remove:
+                pre_remove_gens = {sid: self._legacy_server_generation.get(sid, 0) for sid in to_remove}
+                previously_known, _ = self._remove_balancer_servers_with_reconciliation(
+                    to_remove,
+                    mark_removed_if_pool=True,
+                )
+                self._record_orphan_retire_generations(to_remove, pre_remove_gens=pre_remove_gens)
+                self._bump_legacy_generation(to_remove, allowed_ids=previously_known)
+                removed_for_transition = list(to_remove)
+        if routed_servers:
+            pre_state, pre_total = _snapshot_balancer_server_state(self.global_load_balancer, routed_servers)
+            try:
+                self.global_load_balancer.add_servers(routed_servers)
+            except BaseException:
+                post_state, post_total = _snapshot_balancer_server_state(self.global_load_balancer, routed_servers)
+                total_dropped = pre_total is not None and post_total is not None and post_total < pre_total
+                direct_mutated: set[str] = set()
+                for sid in routed_servers:
+                    pre = pre_state.get(sid)
+                    post = post_state.get(sid)
+                    if pre is None or post is None:
+                        direct_mutated.add(sid)
+                        continue
+                    pre_present, pre_handle, pre_inf, pre_epoch = pre
+                    post_present, post_handle, post_inf, post_epoch = post
+                    if (
+                        pre_present != post_present
+                        or pre_epoch != post_epoch
+                        or (
+                            pre_handle is not _UNKNOWN_HANDLE
+                            and post_handle is not _UNKNOWN_HANDLE
+                            and pre_handle is not post_handle
+                        )
+                        or (pre_inf is not None and post_inf is not None and post_inf != pre_inf)
+                    ):
+                        direct_mutated.add(sid)
+                mutated_set = set(direct_mutated)
+                if total_dropped and not direct_mutated:
+                    unknown_present = [
+                        sid
+                        for sid in routed_servers
+                        if sid in pre_state
+                        and sid in post_state
+                        and pre_state[sid][0]
+                        and post_state[sid][0]
+                        and (pre_state[sid][2] is None or post_state[sid][2] is None)
+                    ]
+                    active_unknown = [sid for sid in unknown_present if not self._is_dynamic_server_idle(sid)]
+                    candidates = active_unknown if active_unknown else unknown_present
+                    if len(candidates) == 1:
+                        mutated_set.add(candidates[0])
+                uncertain_ids: list[str] = []
+                for sid in routed_servers:
+                    if sid in mutated_set:
+                        continue
+                    pre_present, pre_handle, pre_inf, _ = pre_state[sid]
+                    post_present, post_handle, post_inf, _ = post_state[sid]
+                    if not pre_present and not post_present:
+                        continue
+                    if pre_handle is _UNKNOWN_HANDLE or post_handle is _UNKNOWN_HANDLE:
+                        uncertain_ids.append(sid)
+                    elif routed_servers[sid] is not pre_handle:
+                        # Distinct replacement was requested, yet pre_handle stayed visibly intact.
+                        continue
+                    elif total_dropped and (pre_inf is None or post_inf is None):
+                        # Ambiguous multi-ID total drop during same-handle reinstall: block admission
+                        # without bumping generation so preserved lease debits stay owned.
+                        uncertain_ids.append(sid)
+                mutated_ids = [sid for sid in routed_servers if sid in mutated_set]
+                if mutated_ids:
+                    self._bump_legacy_generation(mutated_ids)
+                marked_removed = False
+                mutated_dynamic_ids: list[str] = []
+                for sid in mutated_ids:
+                    if sid in pool_ids:
+                        if sid not in self._removed_endpoints:
+                            self._removed_endpoints.add(sid)
+                            marked_removed = True
+                        attested = self._attested_endpoint_handles.get(sid, _MISSING_HANDLE)
+                        post_handle = post_state[sid][1] if sid in post_state else _UNKNOWN_HANDLE
+                        if not _same_endpoint_handle(routed_servers[sid], attested) or (
+                            post_handle is not _UNKNOWN_HANDLE
+                            and post_handle is not _MISSING_HANDLE
+                            and not _same_endpoint_handle(post_handle, attested)
+                        ):
+                            if sid not in self._unattested_endpoints:
+                                self._unattested_endpoints.add(sid)
+                                marked_removed = True
+                        replica_handle = self._replica_owned_handles.get(sid, _MISSING_HANDLE)
+                        if not _same_endpoint_handle(routed_servers[sid], replica_handle) or (
+                            post_handle is not _UNKNOWN_HANDLE
+                            and post_handle is not _MISSING_HANDLE
+                            and not _same_endpoint_handle(post_handle, replica_handle)
+                        ):
+                            self._externally_replaced_endpoints.add(sid)
+                    else:
+                        self._quarantined_dynamic_endpoints.add(sid)
+                        self._endpoint_handles.pop(sid, None)
+                        mutated_dynamic_ids.append(sid)
+                for sid in mutated_ids:
+                    if sid in decode_ids:
+                        try:
+                            self.global_load_balancer.remove_servers([sid])
+                        except Exception as detach_err:
+                            logger.warning(
+                                "Best-effort removal of failed decode promotion server_id=%r failed: %s",
+                                sid,
+                                detach_err,
+                            )
+                self._sync_excluded_servers()
+                if mutated_dynamic_ids:
+                    self._detach_quarantined_dynamic_servers(mutated_dynamic_ids)
+                for sid in uncertain_ids:
+                    if sid in pool_ids:
+                        if sid not in self._removed_endpoints:
+                            self._removed_endpoints.add(sid)
+                            marked_removed = True
+                        attested = self._attested_endpoint_handles.get(sid, _MISSING_HANDLE)
+                        post_handle = post_state[sid][1] if sid in post_state else _UNKNOWN_HANDLE
+                        if not _same_endpoint_handle(routed_servers[sid], attested) or (
+                            post_handle is not _UNKNOWN_HANDLE
+                            and post_handle is not _MISSING_HANDLE
+                            and not _same_endpoint_handle(post_handle, attested)
+                        ):
+                            if sid not in self._unattested_endpoints:
+                                self._unattested_endpoints.add(sid)
+                                marked_removed = True
+                        replica_handle = self._replica_owned_handles.get(sid, _MISSING_HANDLE)
+                        if not _same_endpoint_handle(routed_servers[sid], replica_handle) or (
+                            post_handle is not _UNKNOWN_HANDLE
+                            and post_handle is not _MISSING_HANDLE
+                            and not _same_endpoint_handle(post_handle, replica_handle)
+                        ):
+                            self._externally_replaced_endpoints.add(sid)
+                    else:
+                        self._quarantined_dynamic_endpoints.add(sid)
+                        self._endpoint_handles.pop(sid, None)
+                        if self._is_dynamic_server_idle(sid):
+                            self._detach_quarantined_dynamic_servers([sid])
+                for sid in removed_for_transition:
+                    restore_handle = saved_remove_handles.get(sid, _MISSING_HANDLE)
+                    restored = False
+                    if restore_handle is not _MISSING_HANDLE:
+                        try:
+                            self.global_load_balancer.add_servers({sid: restore_handle})
+                            self._bump_legacy_generation([sid])
+                            restored = True
+                        except Exception as restore_error:
+                            logger.warning(
+                                "Failed to restore server_id=%r after partial add_servers failure: %s",
+                                sid,
+                                restore_error,
+                            )
+                    if not restored and sid in pool_ids:
+                        if sid not in self._removed_endpoints:
+                            self._removed_endpoints.add(sid)
+                            marked_removed = True
+                        if not _same_endpoint_handle(
+                            restore_handle, self._attested_endpoint_handles.get(sid, _MISSING_HANDLE)
+                        ):
+                            if sid not in self._unattested_endpoints:
+                                self._unattested_endpoints.add(sid)
+                                marked_removed = True
+                        if not _same_endpoint_handle(
+                            restore_handle, self._replica_owned_handles.get(sid, _MISSING_HANDLE)
+                        ):
+                            self._externally_replaced_endpoints.add(sid)
+                self._sync_excluded_servers()
+                if marked_removed or self._snapshot_sync_dirty:
+                    self._refresh_pool_descriptor_states()
+                    try:
+                        self._rebuild_and_sync_pool_snapshot()
+                    except Exception as sync_error:
+                        logger.warning(
+                            "Failed to publish reconciled snapshot after partial add_servers: %s", sync_error
+                        )
+                self._prune_legacy_generations()
+                raise
+            self._bump_legacy_generation(routed_servers)
+        self._endpoint_handles.update(servers)
+        snapshot_changed = False
+        for sid, new_handle in servers.items():
+            self._quarantined_dynamic_endpoints.discard(sid)
+            if sid in pool_desc_index:
+                owner_pool, idx, existing_desc = pool_desc_index[sid]
+                if _same_endpoint_handle(new_handle, self._replica_owned_handles.get(sid, _MISSING_HANDLE)):
+                    self._externally_replaced_endpoints.discard(sid)
+                else:
+                    self._externally_replaced_endpoints.add(sid)
+                if sid in validated_descriptors:
+                    new_desc = validated_descriptors[sid]
+                    self._sync_pool_request_endpoint(
+                        owner_pool,
+                        sid,
+                        new_handle,
+                        is_decode=(new_desc.role is ServerRole.DECODE),
+                    )
+                    self._pool_descriptors[owner_pool][idx] = new_desc
+                    self._attested_endpoint_handles[sid] = new_handle
+                    self._unattested_endpoints.discard(sid)
+                    self._removed_endpoints.discard(sid)
+                    if new_desc.state is EndpointState.READY:
+                        self._endpoint_state_overrides.pop(sid, None)
+                    else:
+                        self._endpoint_state_overrides[sid] = new_desc.state
+                    snapshot_changed = True
+                else:
+                    if existing_desc.role is not ServerRole.DECODE:
+                        self._sync_pool_request_endpoint(owner_pool, sid, new_handle, is_decode=False)
+                    if sid in self._attested_endpoint_handles and _same_endpoint_handle(
+                        new_handle, self._attested_endpoint_handles[sid]
+                    ):
+                        if sid in self._unattested_endpoints or sid in self._removed_endpoints:
+                            snapshot_changed = True
+                        self._unattested_endpoints.discard(sid)
+                        self._removed_endpoints.discard(sid)
+                    else:
+                        if sid in self._removed_endpoints:
+                            self._removed_endpoints.discard(sid)
+                            snapshot_changed = True
+                        if sid not in self._unattested_endpoints:
+                            self._unattested_endpoints.add(sid)
+                            snapshot_changed = True
+            else:
+                if sid in routed_servers:
+                    for pool in self._pools.values():
+                        for idx, addr in enumerate(pool.server_addresses):
+                            if addr == sid:
+                                pool.server_handles[idx] = routed_servers[sid]
+                self._removed_endpoints.discard(sid)
+        self._sync_excluded_servers()
+        if snapshot_changed or self._snapshot_sync_dirty:
+            self._refresh_pool_descriptor_states()
+            self._rebuild_and_sync_pool_snapshot()
+        self._prune_legacy_generations()
 
     async def remove_servers(self, server_ids: list[str]) -> None:
-        """Bulk-remove servers from the embedded load balancer pool."""
-        return self.global_load_balancer.remove_servers(server_ids)
+        """Bulk-remove servers from the embedded load balancer pool and dynamic handles."""
+        ensure_fn = getattr(self, "_ensure_service_state", None)
+        if ensure_fn is None:
+            self.global_load_balancer.remove_servers(server_ids)
+            return
+        ensure_fn()
+        previously_known, _ = self._remove_balancer_servers_with_reconciliation(
+            server_ids,
+            mark_removed_if_pool=True,
+        )
+        self._apply_confirmed_removals(
+            list(dict.fromkeys(server_ids)),
+            previously_known=previously_known,
+            mark_removed_if_pool=True,
+            swallow_sync_error=False,
+        )
 
     async def clear_sticky_cache(self) -> dict:
         """Clear sticky-session state to force request redistribution."""
@@ -1152,6 +1873,10 @@ class LLMServerManager:
 
     async def get_total_inflight(self) -> int:
         """Total in-flight requests across registered servers."""
+        ensure_fn = getattr(self, "_ensure_service_state", None)
+        if ensure_fn is not None:
+            ensure_fn()
+            self._drain_pending_cleanups()
         return self.global_load_balancer.get_total_inflight()
 
     async def get_all_servers(self) -> list[str]:
@@ -1160,6 +1885,10 @@ class LLMServerManager:
 
     async def get_status(self) -> dict:
         """Current load balancer state for debugging."""
+        ensure_fn = getattr(self, "_ensure_service_state", None)
+        if ensure_fn is not None:
+            ensure_fn()
+            self._drain_pending_cleanups()
         return self.global_load_balancer.get_status()
 
     async def get_addresses(self) -> list[str]:
@@ -1183,3 +1912,1285 @@ class LLMServerManager:
     async def stop_profile(self):
         """Stop profiling on the rollout replicas of every pool."""
         await asyncio.gather(*[replica.stop_profile() for pool in self._pools.values() for replica in pool.replicas])
+
+    # ── typed service control-plane & decision routing ──────────────────────
+
+    def _ensure_service_state(self) -> None:
+        """Lazily initialize descriptor snapshot and lease tracking state.
+
+        Keeps ``object.__new__(LLMServerManager)`` unit tests safe.
+        """
+        if not hasattr(self, "_endpoint_handles"):
+            self._endpoint_handles: dict[str, Any] = {}
+        if not hasattr(self, "_attested_endpoint_handles"):
+            self._attested_endpoint_handles: dict[str, Any] = {}
+        if not hasattr(self, "_unattested_endpoints"):
+            self._unattested_endpoints: set[str] = set()
+        if not hasattr(self, "_replica_owned_handles"):
+            self._replica_owned_handles: dict[str, Any] = {}
+        if not hasattr(self, "_externally_replaced_endpoints"):
+            self._externally_replaced_endpoints: set[str] = set()
+        if not hasattr(self, "_pool_descriptors"):
+            self._pool_descriptors: dict[str, list[EndpointDescriptor]] = {}
+        if not hasattr(self, "_pool_enabled"):
+            self._pool_enabled: dict[str, bool] = {}
+        if not hasattr(self, "_endpoint_state_overrides"):
+            self._endpoint_state_overrides: dict[str, EndpointState] = {}
+        if not hasattr(self, "_removed_endpoints"):
+            self._removed_endpoints: set[str] = set()
+        if not hasattr(self, "_quarantined_dynamic_endpoints"):
+            self._quarantined_dynamic_endpoints: set[str] = set()
+        if not hasattr(self, "_raw_server_inflight"):
+            self._raw_server_inflight: dict[str, int] = {}
+        if not hasattr(self, "_manager_acquisition_seen"):
+            self._manager_acquisition_seen: bool = False
+        if not hasattr(self, "_raw_anon_live"):
+            self._raw_anon_live: dict[tuple[str, int], int] = {}
+        if not hasattr(self, "_raw_gen_live"):
+            self._raw_gen_live: dict[tuple[str, int], int] = {}
+        if not hasattr(self, "_raw_server_gens"):
+            self._raw_server_gens: dict[str, set[int]] = {}
+        if not hasattr(self, "_raw_tracked_requests"):
+            self._raw_tracked_requests: dict[tuple[str, str], deque[int]] = {}
+        if not hasattr(self, "_raw_named_by_server_gen"):
+            self._raw_named_by_server_gen: dict[tuple[str, int], OrderedDict[str, int]] = {}
+        if not hasattr(self, "_raw_named_total"):
+            self._raw_named_total: dict[tuple[str, int], int] = {}
+        if not hasattr(self, "_orphan_retire_generations"):
+            self._orphan_retire_generations: dict[str, set[int]] = {}
+        if not hasattr(self, "_unresolved_removal_candidates"):
+            self._unresolved_removal_candidates: dict[str, tuple[int, bool, str | None]] = {}
+        if not hasattr(self, "_snapshot_version"):
+            self._snapshot_version: int = 0
+        if not hasattr(self, "_snapshot_sync_dirty"):
+            self._snapshot_sync_dirty: bool = False
+        if not hasattr(self, "_active_leases"):
+            self._active_leases: dict[str, ReservationLease] = {}
+        if not hasattr(self, "_legacy_leases"):
+            self._legacy_leases: dict[str, tuple[ReservationLease, str, int]] = {}
+        if not hasattr(self, "_legacy_server_generation"):
+            self._legacy_server_generation: dict[str, int] = {}
+        if not hasattr(self, "_next_legacy_generation"):
+            self._next_legacy_generation: int = 1
+        if not hasattr(self, "_pending_legacy_releases"):
+            self._pending_legacy_releases: list[tuple[tuple[str, str | None, int], int]] = []
+        if not hasattr(self, "_exhausted_legacy_releases"):
+            self._exhausted_legacy_releases: list[tuple[str, str | None, int]] = []
+        if not hasattr(self, "_pending_service_lease_releases"):
+            self._pending_service_lease_releases: list[tuple[str, int]] = []
+        if not hasattr(self, "_exhausted_service_lease_releases"):
+            self._exhausted_service_lease_releases: list[str] = []
+        if not hasattr(self, "_cleanup_queue_overflows"):
+            self._cleanup_queue_overflows: int = 0
+
+    def _known_server_ids(self) -> set[str]:
+        known: set[str] = set(self._endpoint_handles)
+        for pool in self._pools.values():
+            known.update(pool.server_addresses)
+        for descriptors in self._pool_descriptors.values():
+            known.update(desc.server_id for desc in descriptors)
+        balancer = getattr(self, "global_load_balancer", None)
+        get_all = getattr(balancer, "get_all_servers", None)
+        if callable(get_all):
+            known.update(get_all())
+        for _, server_id, _ in self._legacy_leases.values():
+            known.add(server_id)
+        for (server_id, _, _), _ in self._pending_legacy_releases:
+            known.add(server_id)
+        for server_id, _, _ in self._exhausted_legacy_releases:
+            known.add(server_id)
+        for server_id, _ in self._raw_gen_live:
+            known.add(server_id)
+        known.update(self._unresolved_removal_candidates)
+        return known
+
+    def _bump_legacy_generation(self, server_ids: Any, *, allowed_ids: set[str] | None = None) -> None:
+        for sid in dict.fromkeys(server_ids):
+            if allowed_ids is not None and sid not in allowed_ids and sid not in self._legacy_server_generation:
+                continue
+            self._legacy_server_generation[sid] = self._next_legacy_generation
+            self._next_legacy_generation += 1
+
+    def _prune_legacy_generations(self) -> None:
+        if not self._legacy_server_generation:
+            return
+        try:
+            known = self._known_server_ids()
+        except Exception as exc:
+            logger.warning("Skipping legacy generation pruning due to balancer inspection failure: %s", exc)
+            return
+        for sid in list(self._legacy_server_generation):
+            if sid not in known:
+                del self._legacy_server_generation[sid]
+
+    def _balancer_requires_request_id(self) -> bool:
+        if getattr(self, "_release_takes_request_id", False):
+            return True
+        balancer = getattr(self, "global_load_balancer", None)
+        req_fields = getattr(balancer, "require_release_fields", None)
+        if callable(req_fields):
+            try:
+                return "request_id" in req_fields()
+            except Exception:
+                return False
+        return False
+
+    def _release_legacy_server(self, server_id: str, request_id: str | None) -> None:
+        balancer = self.global_load_balancer
+        if self._balancer_requires_request_id():
+            balancer.release_server(server_id, request_id=request_id)
+        else:
+            balancer.release_server(server_id)
+
+    def _has_live_generation_records(self, server_id: str, legacy_gen: int) -> bool:
+        if self._raw_gen_live.get((server_id, legacy_gen), 0) > 0:
+            return True
+        if any(sid == server_id and gen == legacy_gen for _, sid, gen in self._legacy_leases.values()):
+            return True
+        if any((sid, gen) == (server_id, legacy_gen) for (sid, _, gen), _ in self._pending_legacy_releases):
+            return True
+        return any((sid, gen) == (server_id, legacy_gen) for sid, _, gen in self._exhausted_legacy_releases)
+
+    def _decode_server_ids(self) -> set[str]:
+        return {
+            desc.server_id
+            for descriptors in self._pool_descriptors.values()
+            for desc in descriptors
+            if desc.role is ServerRole.DECODE
+        }
+
+    def _record_orphan_retire_generations(
+        self,
+        server_ids: Any,
+        *,
+        pre_remove_gens: Mapping[str, int] | None = None,
+    ) -> None:
+        for sid in dict.fromkeys(server_ids):
+            old_gen = (
+                pre_remove_gens[sid]
+                if pre_remove_gens is not None and sid in pre_remove_gens
+                else self._legacy_server_generation.get(sid, 0)
+            )
+            if self._has_live_generation_records(sid, old_gen):
+                self._orphan_retire_generations.setdefault(sid, set()).add(old_gen)
+
+    def _apply_confirmed_removals(
+        self,
+        actually_removed: list[str],
+        *,
+        previously_known: set[str] | None,
+        mark_removed_if_pool: bool,
+        disable_pool_name: str | None = None,
+        pre_remove_gens: Mapping[str, int] | None = None,
+        swallow_sync_error: bool = True,
+    ) -> None:
+        self._record_orphan_retire_generations(actually_removed, pre_remove_gens=pre_remove_gens)
+        self._bump_legacy_generation(actually_removed, allowed_ids=previously_known)
+        pool_ids = {desc.server_id for descriptors in self._pool_descriptors.values() for desc in descriptors}
+        present_after: set[str] | None = None
+        if not swallow_sync_error:
+            get_all = getattr(self.global_load_balancer, "get_all_servers", None)
+            if callable(get_all):
+                try:
+                    present_after = set(get_all())
+                except Exception:
+                    present_after = None
+        needs_snapshot = False
+        for sid in actually_removed:
+            if present_after is None or sid not in present_after:
+                self._quarantined_dynamic_endpoints.discard(sid)
+                if not self._has_live_raw_request(sid):
+                    self._raw_server_inflight.pop(sid, None)
+            if mark_removed_if_pool:
+                if sid in pool_ids:
+                    if sid not in self._removed_endpoints:
+                        self._removed_endpoints.add(sid)
+                        needs_snapshot = True
+                else:
+                    self._endpoint_handles.pop(sid, None)
+        if not mark_removed_if_pool and disable_pool_name is not None and disable_pool_name in self._pool_descriptors:
+            if self._pool_enabled.get(disable_pool_name, True):
+                self._pool_enabled[disable_pool_name] = False
+                needs_snapshot = True
+        self._sync_excluded_servers()
+        if needs_snapshot or self._snapshot_sync_dirty:
+            self._refresh_pool_descriptor_states()
+            if swallow_sync_error:
+                try:
+                    self._rebuild_and_sync_pool_snapshot()
+                except Exception as sync_error:
+                    logger.warning(
+                        "Failed to publish reconciled snapshot after partial removal: %s",
+                        sync_error,
+                    )
+            else:
+                self._rebuild_and_sync_pool_snapshot()
+        self._prune_legacy_generations()
+
+    def _reconcile_unresolved_removals(self) -> None:
+        if not self._unresolved_removal_candidates:
+            return
+        get_all = getattr(self.global_load_balancer, "get_all_servers", None)
+        if not callable(get_all):
+            return
+        try:
+            present = set(get_all())
+        except Exception:
+            return
+        candidates = dict(self._unresolved_removal_candidates)
+        self._unresolved_removal_candidates.clear()
+        removed_explicit: list[str] = []
+        removed_by_pool: dict[str | None, list[str]] = {}
+        pre_gens: dict[str, int] = {}
+        for sid, (pre_gen, mark_removed_if_pool, pool_name) in candidates.items():
+            if sid in present:
+                continue
+            pre_gens[sid] = pre_gen
+            if mark_removed_if_pool:
+                removed_explicit.append(sid)
+            else:
+                removed_by_pool.setdefault(pool_name, []).append(sid)
+        if removed_explicit:
+            self._apply_confirmed_removals(
+                removed_explicit,
+                previously_known=None,
+                mark_removed_if_pool=True,
+                pre_remove_gens=pre_gens,
+            )
+        for pool_name, sids in removed_by_pool.items():
+            self._apply_confirmed_removals(
+                sids,
+                previously_known=None,
+                mark_removed_if_pool=False,
+                disable_pool_name=pool_name,
+                pre_remove_gens=pre_gens,
+            )
+
+    def _remove_balancer_servers_with_reconciliation(
+        self,
+        server_ids: list[str],
+        *,
+        mark_removed_if_pool: bool,
+        disable_pool_name: str | None = None,
+    ) -> tuple[set[str], set[str] | None]:
+        self._reconcile_unresolved_removals()
+        previously_known = self._known_server_ids()
+        decode_ids = self._decode_server_ids()
+        unique_ids = list(dict.fromkeys(server_ids))
+        pre_gens = {sid: self._legacy_server_generation.get(sid, 0) for sid in unique_ids}
+        get_all = getattr(self.global_load_balancer, "get_all_servers", None)
+        before_present: set[str] | None = None
+        if callable(get_all):
+            try:
+                before_present = set(get_all())
+            except Exception:
+                before_present = None
+        try:
+            self.global_load_balancer.remove_servers(server_ids)
+        except BaseException:
+            after_present: set[str] | None = None
+            if callable(get_all):
+                try:
+                    after_present = set(get_all())
+                except Exception:
+                    after_present = None
+            if before_present is not None and after_present is not None:
+                actually_removed = [sid for sid in unique_ids if sid in before_present and sid not in after_present]
+                if actually_removed:
+                    self._apply_confirmed_removals(
+                        actually_removed,
+                        previously_known=previously_known,
+                        mark_removed_if_pool=mark_removed_if_pool,
+                        disable_pool_name=disable_pool_name,
+                        pre_remove_gens=pre_gens,
+                    )
+            else:
+                for sid in unique_ids:
+                    if sid in decode_ids:
+                        continue
+                    was_candidate = sid in before_present if before_present is not None else sid in previously_known
+                    if was_candidate:
+                        self._unresolved_removal_candidates.setdefault(
+                            sid,
+                            (pre_gens[sid], mark_removed_if_pool, disable_pool_name),
+                        )
+            raise
+        return previously_known, before_present
+
+    def _prune_orphan_retire_generation(self, server_id: str, legacy_gen: int) -> None:
+        gens = self._orphan_retire_generations.get(server_id)
+        if not gens or legacy_gen not in gens:
+            return
+        if not self._has_live_generation_records(server_id, legacy_gen):
+            gens.discard(legacy_gen)
+            if not gens:
+                del self._orphan_retire_generations[server_id]
+
+    def _try_legacy_release_once(
+        self,
+        server_id: str,
+        request_id: str | None,
+        legacy_gen: int,
+    ) -> tuple[bool, Exception | None]:
+        """Attempt one legacy release with generation fencing and like-scoped debit observation."""
+        balancer = self.global_load_balancer
+        generation_safe = bool(getattr(balancer, "generation_safe_release", False))
+        idempotent = bool(getattr(balancer, "idempotent_release", False))
+        if not generation_safe and self._legacy_server_generation.get(server_id, 0) != legacy_gen:
+            if request_id is not None:
+                retire_stale = getattr(balancer, "retire_stale_request", None)
+                if callable(retire_stale):
+                    try:
+                        retire_stale(server_id, request_id=request_id)
+                    except Exception as exc:
+                        return False, exc
+            if legacy_gen in self._orphan_retire_generations.get(server_id, ()):
+                retire_orphan = getattr(balancer, "retire_orphaned_legacy", None)
+                if callable(retire_orphan):
+                    before_orphan, before_total = _observe_orphan_inflight(balancer, server_id)
+                    try:
+                        retire_orphan(server_id)
+                    except Exception as exc:
+                        after_orphan, after_total = _observe_orphan_inflight(balancer, server_id)
+                        if before_orphan is not None and after_orphan is not None:
+                            obs_before, obs_after = before_orphan, after_orphan
+                        elif before_total is not None and after_total is not None:
+                            obs_before, obs_after = before_total, after_total
+                        else:
+                            obs_before, obs_after = None, None
+                        if obs_before is not None and obs_after is not None and obs_after < obs_before:
+                            logger.warning(
+                                "Orphan retirement raised after decrementing server_id=%r (%d -> %d); not retrying: %s",
+                                server_id,
+                                obs_before,
+                                obs_after,
+                                exc,
+                            )
+                            return True, exc
+                        return False, exc
+            return True, None
+        before_per, before_total = (None, None) if idempotent else _observe_legacy_inflight(balancer, server_id)
+        try:
+            self._release_legacy_server(server_id, request_id)
+        except Exception as exc:
+            if not idempotent:
+                after_per, after_total = _observe_legacy_inflight(balancer, server_id)
+                if before_per is not None and after_per is not None:
+                    observed_before, observed_after = before_per, after_per
+                elif before_total is not None and after_total is not None:
+                    observed_before, observed_after = before_total, after_total
+                else:
+                    observed_before, observed_after = None, None
+                if observed_before is not None and observed_after is not None and observed_after < observed_before:
+                    logger.warning(
+                        "Legacy release raised after decrementing server_id=%r (%d -> %d); not retrying: %s",
+                        server_id,
+                        observed_before,
+                        observed_after,
+                        exc,
+                    )
+                    return True, exc
+            return False, exc
+        return True, None
+
+    def _enqueue_cleanup(
+        self,
+        pending: list[tuple[Any, int]],
+        exhausted: list[Any],
+        payload: Any,
+        *,
+        kind: str,
+        dedupe: bool = False,
+    ) -> None:
+        if dedupe and (any(item == payload for item, _ in pending) or any(item == payload for item in exhausted)):
+            return
+        if len(pending) >= _MAX_PENDING_RELEASE_QUEUE:
+            evicted, _ = pending.pop(0)
+            exhausted.append(evicted)
+            self._cleanup_queue_overflows += 1
+            logger.error(
+                "Pending %s release queue full (%d); retained oldest entry %r in exhausted cleanups (overflows=%d)",
+                kind,
+                _MAX_PENDING_RELEASE_QUEUE,
+                evicted,
+                self._cleanup_queue_overflows,
+            )
+        pending.append((payload, 1))
+
+    def _drain_cleanup_queue(
+        self,
+        pending: list[tuple[Any, int]],
+        exhausted: list[Any],
+        attempt_fn: Any,
+        *,
+        kind: str,
+    ) -> list[Any]:
+        if not pending:
+            return []
+        remaining: list[tuple[Any, int]] = []
+        finalized: list[Any] = []
+        for payload, attempts in pending:
+            done, exc = attempt_fn(payload)
+            if done:
+                finalized.append(payload)
+                continue
+            next_attempts = attempts + 1
+            if next_attempts > _MAX_PENDING_RELEASE_ATTEMPTS:
+                exhausted.append(payload)
+                logger.error(
+                    "Pending %s release %r exhausted %d retries; retained in exhausted cleanups: %s",
+                    kind,
+                    payload,
+                    attempts,
+                    exc,
+                )
+                continue
+            logger.warning(
+                "Deferred %s release failed for %r (attempt %d/%d): %s",
+                kind,
+                payload,
+                attempts,
+                _MAX_PENDING_RELEASE_ATTEMPTS,
+                exc,
+            )
+            remaining.append((payload, next_attempts))
+        pending[:] = remaining
+        return finalized
+
+    def _finalize_legacy_cleanup_gens(self, finalized_gens: list[tuple[str, int]]) -> None:
+        if not finalized_gens:
+            return
+        for server_id, legacy_gen in finalized_gens:
+            self._prune_orphan_retire_generation(server_id, legacy_gen)
+        if self._quarantined_dynamic_endpoints:
+            idle_q = [sid for sid in list(self._quarantined_dynamic_endpoints) if self._is_dynamic_server_idle(sid)]
+            if idle_q:
+                self._detach_quarantined_dynamic_servers(idle_q)
+        self._prune_legacy_generations()
+
+    def _enqueue_pending_legacy_release(self, server_id: str, request_id: str | None, legacy_gen: int) -> None:
+        self._enqueue_cleanup(
+            self._pending_legacy_releases,
+            self._exhausted_legacy_releases,
+            (server_id, request_id, legacy_gen),
+            kind="legacy",
+        )
+
+    def _drain_pending_legacy_releases(self) -> None:
+        finalized = self._drain_cleanup_queue(
+            self._pending_legacy_releases,
+            self._exhausted_legacy_releases,
+            lambda item: self._try_legacy_release_once(item[0], item[1], item[2]),
+            kind="legacy",
+        )
+        self._finalize_legacy_cleanup_gens([(sid, gen) for sid, _, gen in finalized])
+
+    def _drain_pending_cleanups(self) -> None:
+        self._drain_pending_legacy_releases()
+        self._drain_pending_service_lease_releases()
+
+    async def retry_exhausted_cleanups(self) -> dict[str, int]:
+        """Retry cleanup records retained after automatic retry exhaustion or queue overflow."""
+        self._ensure_service_state()
+        self._reconcile_unresolved_removals()
+        recovered_legacy = 0
+        if self._exhausted_legacy_releases:
+            remaining_legacy: list[tuple[str, str | None, int]] = []
+            finalized_gens: list[tuple[str, int]] = []
+            for server_id, request_id, legacy_gen in self._exhausted_legacy_releases:
+                finalized, _ = self._try_legacy_release_once(server_id, request_id, legacy_gen)
+                if finalized:
+                    recovered_legacy += 1
+                    finalized_gens.append((server_id, legacy_gen))
+                else:
+                    remaining_legacy.append((server_id, request_id, legacy_gen))
+            self._exhausted_legacy_releases = remaining_legacy
+            self._finalize_legacy_cleanup_gens(finalized_gens)
+
+        recovered_service = 0
+        balancer = self.global_load_balancer
+        if self._exhausted_service_lease_releases and hasattr(balancer, "release_lease"):
+            remaining_service: list[str] = []
+            for lease_id in self._exhausted_service_lease_releases:
+                try:
+                    balancer.release_lease(lease_id)
+                except Exception as exc:
+                    logger.warning("Explicit retry failed for exhausted service lease_id=%r: %s", lease_id, exc)
+                    remaining_service.append(lease_id)
+                else:
+                    recovered_service += 1
+            self._exhausted_service_lease_releases = remaining_service
+
+        return {
+            "recovered_legacy": recovered_legacy,
+            "recovered_service_leases": recovered_service,
+            "remaining_legacy": len(self._exhausted_legacy_releases),
+            "remaining_service_leases": len(self._exhausted_service_lease_releases),
+            "queue_overflows": self._cleanup_queue_overflows,
+        }
+
+    def _sync_excluded_servers(self) -> None:
+        balancer = getattr(self, "global_load_balancer", None)
+        setter = getattr(balancer, "set_excluded_servers", None)
+        if callable(setter):
+            setter(tuple(sorted(self._quarantined_dynamic_endpoints)))
+
+    def _record_raw_acquire(self, server_id: str, request_id: str | None, legacy_gen: int) -> None:
+        self._manager_acquisition_seen = True
+        self._raw_server_inflight[server_id] = self._raw_server_inflight.get(server_id, 0) + 1
+        gen_key = (server_id, legacy_gen)
+        self._raw_gen_live[gen_key] = self._raw_gen_live.get(gen_key, 0) + 1
+        self._raw_server_gens.setdefault(server_id, set()).add(legacy_gen)
+        if request_id is None:
+            self._raw_anon_live[gen_key] = self._raw_anon_live.get(gen_key, 0) + 1
+            return
+        req_key = (server_id, request_id)
+        q = self._raw_tracked_requests.get(req_key)
+        if q is None:
+            self._raw_tracked_requests[req_key] = deque([legacy_gen])
+        else:
+            q.append(legacy_gen)
+        named = self._raw_named_by_server_gen.get(gen_key)
+        if named is None:
+            named = OrderedDict()
+            self._raw_named_by_server_gen[gen_key] = named
+        named[request_id] = named.get(request_id, 0) + 1
+        named.move_to_end(request_id)
+        self._raw_named_total[gen_key] = self._raw_named_total.get(gen_key, 0) + 1
+
+    def _remove_tracked_request_gen(
+        self,
+        server_id: str,
+        request_id: str,
+        legacy_gen: int,
+        *,
+        count: int = 1,
+    ) -> None:
+        req_key = (server_id, request_id)
+        q = self._raw_tracked_requests.get(req_key)
+        if not q:
+            return
+        for _ in range(count):
+            if not q:
+                break
+            if q[0] == legacy_gen:
+                q.popleft()
+            else:
+                try:
+                    q.remove(legacy_gen)
+                except ValueError:
+                    break
+        if not q:
+            del self._raw_tracked_requests[req_key]
+
+    def _peek_raw_acquire(self, server_id: str, request_id: str | None) -> tuple[bool, int, bool]:
+        if request_id is not None:
+            q = self._raw_tracked_requests.get((server_id, request_id))
+            if q:
+                return True, q[0], True
+            return False, 0, False
+        gens = self._raw_server_gens.get(server_id)
+        if not gens:
+            return False, 0, False
+        return True, min(gens), False
+
+    def _consume_raw_acquire(
+        self,
+        server_id: str,
+        request_id: str | None,
+        legacy_gen: int,
+        *,
+        matched_named: bool,
+    ) -> None:
+        gen_key = (server_id, legacy_gen)
+        if matched_named and request_id is not None:
+            self._remove_tracked_request_gen(server_id, request_id, legacy_gen, count=1)
+            named = self._raw_named_by_server_gen.get(gen_key)
+            if named is not None and request_id in named:
+                next_named = named[request_id] - 1
+                if next_named <= 0:
+                    del named[request_id]
+                    if not named:
+                        del self._raw_named_by_server_gen[gen_key]
+                else:
+                    named[request_id] = next_named
+                named_total = self._raw_named_total.get(gen_key, 0) - 1
+                if named_total <= 0:
+                    self._raw_named_total.pop(gen_key, None)
+                else:
+                    self._raw_named_total[gen_key] = named_total
+        else:
+            anon_count = self._raw_anon_live.get(gen_key, 0)
+            if anon_count > 0:
+                if anon_count == 1:
+                    del self._raw_anon_live[gen_key]
+                else:
+                    self._raw_anon_live[gen_key] = anon_count - 1
+        if gen_key in self._raw_gen_live:
+            next_gen = self._raw_gen_live[gen_key] - 1
+            if next_gen <= 0:
+                del self._raw_gen_live[gen_key]
+                self._raw_anon_live.pop(gen_key, None)
+                self._raw_named_total.pop(gen_key, None)
+                remaining_named = self._raw_named_by_server_gen.pop(gen_key, None)
+                if remaining_named:
+                    for stale_rid, stale_cnt in remaining_named.items():
+                        self._remove_tracked_request_gen(server_id, stale_rid, legacy_gen, count=stale_cnt)
+                gens = self._raw_server_gens.get(server_id)
+                if gens is not None:
+                    gens.discard(legacy_gen)
+                    if not gens:
+                        del self._raw_server_gens[server_id]
+                self._prune_orphan_retire_generation(server_id, legacy_gen)
+            else:
+                self._raw_gen_live[gen_key] = next_gen
+                max_named = next_gen + _RAW_NAMED_EXCESS_SLACK
+                named = self._raw_named_by_server_gen.get(gen_key)
+                named_total = self._raw_named_total.get(gen_key, 0)
+                # Contract A: mixed anonymous completions lack completion identity; cap retained
+                # names at live + 64 (evicting newest excess). Pass request_id consistently for O(1) exact retirement.
+                while named and named_total > max_named:
+                    evicted_rid, evicted_cnt = named.popitem(last=True)
+                    excess = named_total - max_named
+                    if evicted_cnt > excess:
+                        named[evicted_rid] = evicted_cnt - excess
+                        self._remove_tracked_request_gen(server_id, evicted_rid, legacy_gen, count=excess)
+                        named_total -= excess
+                    else:
+                        self._remove_tracked_request_gen(server_id, evicted_rid, legacy_gen, count=evicted_cnt)
+                        named_total -= evicted_cnt
+                if named_total <= 0 or not named:
+                    self._raw_named_total.pop(gen_key, None)
+                    self._raw_named_by_server_gen.pop(gen_key, None)
+                else:
+                    self._raw_named_total[gen_key] = named_total
+        if server_id in self._raw_server_inflight:
+            next_count = self._raw_server_inflight[server_id] - 1
+            if next_count <= 0:
+                del self._raw_server_inflight[server_id]
+            else:
+                self._raw_server_inflight[server_id] = next_count
+
+    def _has_live_raw_request(self, server_id: str) -> bool:
+        return bool(self._raw_server_gens.get(server_id))
+
+    def _has_live_legacy_lease(self, server_id: str) -> bool:
+        return (
+            any(sid == server_id for _, sid, _ in self._legacy_leases.values())
+            or any(sid == server_id for (sid, _, _), _ in self._pending_legacy_releases)
+            or any(sid == server_id for sid, _, _ in self._exhausted_legacy_releases)
+        )
+
+    def _is_dynamic_server_idle(self, server_id: str) -> bool:
+        return not self._has_live_legacy_lease(server_id) and not self._has_live_raw_request(server_id)
+
+    def _detach_quarantined_dynamic_servers(self, server_ids: Any) -> None:
+        targets = list(dict.fromkeys(server_ids))
+        if not targets:
+            return
+        balancer = self.global_load_balancer
+        try:
+            balancer.remove_servers(targets)
+        except Exception as cleanup_error:
+            logger.warning(
+                "Failed to remove quarantined dynamic server(s) %s: %s",
+                targets,
+                cleanup_error,
+            )
+        get_all = getattr(balancer, "get_all_servers", None)
+        if not callable(get_all):
+            return
+        try:
+            present = set(get_all())
+        except Exception:
+            return
+        for sid in targets:
+            if sid not in present:
+                self._quarantined_dynamic_endpoints.discard(sid)
+                self._raw_server_inflight.pop(sid, None)
+        self._sync_excluded_servers()
+
+    def _acquire_server_excluding_quarantined(self, request_id: str, **extra) -> tuple[str, Any]:
+        balancer = self.global_load_balancer
+        quarantined = self._quarantined_dynamic_endpoints
+        if quarantined:
+            idle_q = [sid for sid in list(quarantined) if self._is_dynamic_server_idle(sid)]
+            if idle_q:
+                self._detach_quarantined_dynamic_servers(idle_q)
+        self._sync_excluded_servers()
+        if quarantined:
+            get_all = getattr(balancer, "get_all_servers", None)
+            if callable(get_all):
+                healthy = [sid for sid in get_all() if sid not in quarantined]
+                if not healthy:
+                    raise RuntimeError(
+                        f"All dynamic servers are quarantined pending re-registration: {sorted(quarantined)}"
+                    )
+        sid, handle = balancer.acquire_server(request_id, **extra)
+        if sid in quarantined:
+            legacy_gen = self._legacy_server_generation.get(sid, 0)
+            finalized, cleanup_error = self._try_legacy_release_once(sid, request_id, legacy_gen)
+            if not finalized and cleanup_error is not None:
+                logger.warning(
+                    "Failed to release quarantined acquisition for server_id=%r; queuing retry: %s",
+                    sid,
+                    cleanup_error,
+                )
+                self._enqueue_pending_legacy_release(sid, request_id, legacy_gen)
+            raise RuntimeError(f"Dynamic server_id={sid!r} is quarantined pending re-registration")
+        return sid, handle
+
+    def _enqueue_pending_service_lease_release(self, lease_id: str) -> None:
+        self._enqueue_cleanup(
+            self._pending_service_lease_releases,
+            self._exhausted_service_lease_releases,
+            lease_id,
+            kind="service lease",
+            dedupe=True,
+        )
+
+    def _drain_pending_service_lease_releases(self) -> None:
+        balancer = self.global_load_balancer
+        if not self._pending_service_lease_releases or not hasattr(balancer, "release_lease"):
+            return
+
+        def _attempt(lease_id: str) -> tuple[bool, Exception | None]:
+            try:
+                balancer.release_lease(lease_id)
+            except Exception as exc:
+                return False, exc
+            return True, None
+
+        self._drain_cleanup_queue(
+            self._pending_service_lease_releases,
+            self._exhausted_service_lease_releases,
+            _attempt,
+            kind="service lease",
+        )
+
+    @staticmethod
+    def _collect_replica_endpoint_handles(replica: Any) -> dict[str, Any]:
+        """Collect ``{server_id: actor_handle}`` including PD decode actors."""
+        handles: dict[str, Any] = {}
+        get_service_handles = getattr(replica, "get_service_endpoint_handles", None)
+        if callable(get_service_handles):
+            handles.update(get_service_handles())
+        for address, handle in replica.get_request_server_endpoints():
+            handles[address] = handle
+        prefill_addresses = getattr(replica, "_prefill_server_addresses", None)
+        prefill_servers = getattr(replica, "_prefill_servers", None)
+        if prefill_addresses and prefill_servers and len(prefill_addresses) == len(prefill_servers):
+            for address, handle in zip(prefill_addresses, prefill_servers, strict=True):
+                handles[address] = handle
+        else:
+            single_prefill = getattr(replica, "_prefill_server_address", None)
+            if single_prefill and prefill_servers and len(prefill_servers) == 1:
+                handles[single_prefill] = prefill_servers[0]
+        decode_addresses = getattr(replica, "_decode_server_addresses", None)
+        decode_servers = getattr(replica, "_decode_servers", None)
+        if decode_addresses and decode_servers and len(decode_addresses) == len(decode_servers):
+            for address, handle in zip(decode_addresses, decode_servers, strict=True):
+                handles[address] = handle
+        return handles
+
+    @staticmethod
+    def _collect_replica_descriptors(replica: Any, pool_name: str) -> list[EndpointDescriptor]:
+        """Collect typed handle-free descriptors from ``replica``."""
+        get_descriptors = getattr(replica, "get_endpoint_descriptors", None)
+        if callable(get_descriptors):
+            return list(get_descriptors(pool_name=pool_name))
+        rank = int(getattr(replica, "replica_rank", 0))
+        return [
+            EndpointDescriptor(
+                server_id=address,
+                role=ServerRole.UNIFIED,
+                pool_name=pool_name,
+                replica_rank=rank,
+                state=EndpointState.READY,
+                http_address=address,
+                metadata={"replica": rank},
+            )
+            for address, _ in replica.get_request_server_endpoints()
+        ]
+
+    def _sync_pool_request_endpoint(
+        self,
+        pool_name: str,
+        server_id: str,
+        handle: Any,
+        *,
+        is_decode: bool,
+    ) -> None:
+        """Keep ``pool.server_addresses`` and ``pool.server_handles`` aligned with endpoint role."""
+        pool = self._pools.get(pool_name)
+        if pool is None:
+            return
+        if is_decode:
+            if server_id in pool.server_addresses:
+                idx = pool.server_addresses.index(server_id)
+                pool.server_addresses.pop(idx)
+                pool.server_handles.pop(idx)
+            return
+        if server_id in pool.server_addresses:
+            pool.server_handles[pool.server_addresses.index(server_id)] = handle
+        else:
+            pool.server_addresses.append(server_id)
+            pool.server_handles.append(handle)
+
+    def _effective_endpoint_state(self, pool_name: str, server_id: str) -> EndpointState:
+        """Compute effective scheduling state from removal, attestation, override, and pool enable flags."""
+        if server_id in self._removed_endpoints or server_id in self._unattested_endpoints:
+            return EndpointState.PAUSED
+        override = self._endpoint_state_overrides.get(server_id)
+        if override is not None:
+            return override
+        if not self._pool_enabled.get(pool_name, True):
+            return EndpointState.PAUSED
+        return EndpointState.READY
+
+    def _refresh_pool_descriptor_states(self, pool_name: str | None = None) -> None:
+        """Refresh stored descriptor states to match effective scheduling state."""
+        names = (
+            list(self._pool_descriptors)
+            if pool_name is None
+            else ([pool_name] if pool_name in self._pool_descriptors else [])
+        )
+        for name in names:
+            updated = [
+                _dc_replace(desc, state=effective)
+                if desc.state is not (effective := self._effective_endpoint_state(name, desc.server_id))
+                else desc
+                for desc in self._pool_descriptors[name]
+            ]
+            self._pool_descriptors[name] = updated
+
+    def _record_pool_descriptors(
+        self,
+        name: str,
+        replicas: list[RolloutReplica],
+        *,
+        precollected_handles: dict[str, Any] | None = None,
+        precollected_descriptors: list[EndpointDescriptor] | None = None,
+    ) -> PoolSnapshot:
+        """Atomically record handles/descriptors for a pool and publish the snapshot."""
+        self._ensure_service_state()
+        prev_descriptors = {k: list(v) for k, v in self._pool_descriptors.items()}
+        prev_enabled = dict(self._pool_enabled)
+        prev_handles = dict(self._endpoint_handles)
+        prev_attested_handles = dict(self._attested_endpoint_handles)
+        prev_unattested = set(self._unattested_endpoints)
+        prev_replica_handles = dict(self._replica_owned_handles)
+        prev_externally_replaced = set(self._externally_replaced_endpoints)
+        prev_overrides = dict(self._endpoint_state_overrides)
+        prev_removed = set(self._removed_endpoints)
+        prev_version = self._snapshot_version
+        prev_dirty = self._snapshot_sync_dirty
+        sync_attempted = False
+
+        new_handles: dict[str, Any] = dict(precollected_handles or {})
+        new_descriptors: list[EndpointDescriptor] = list(precollected_descriptors or [])
+        try:
+            if precollected_handles is None or precollected_descriptors is None:
+                new_handles = {}
+                new_descriptors = []
+                for replica in replicas:
+                    new_handles.update(self._collect_replica_endpoint_handles(replica))
+                    new_descriptors.extend(self._collect_replica_descriptors(replica, pool_name=name))
+            self._endpoint_handles.update(new_handles)
+            self._pool_descriptors[name] = new_descriptors
+            self._pool_enabled[name] = True
+            new_desc_ids = {desc.server_id for desc in new_descriptors}
+            for old_desc in prev_descriptors.get(name, ()):
+                if old_desc.server_id not in new_desc_ids:
+                    self._attested_endpoint_handles.pop(old_desc.server_id, None)
+                    self._unattested_endpoints.discard(old_desc.server_id)
+                    self._replica_owned_handles.pop(old_desc.server_id, None)
+                    self._externally_replaced_endpoints.discard(old_desc.server_id)
+            for desc in new_descriptors:
+                if desc.server_id in new_handles:
+                    self._attested_endpoint_handles[desc.server_id] = new_handles[desc.server_id]
+                    self._replica_owned_handles[desc.server_id] = new_handles[desc.server_id]
+                self._unattested_endpoints.discard(desc.server_id)
+                self._externally_replaced_endpoints.discard(desc.server_id)
+                self._removed_endpoints.discard(desc.server_id)
+                if desc.state is EndpointState.READY:
+                    self._endpoint_state_overrides.pop(desc.server_id, None)
+                else:
+                    self._endpoint_state_overrides[desc.server_id] = desc.state
+            self._refresh_pool_descriptor_states(name)
+            self._snapshot_version += 1
+            snapshot = self._build_pool_snapshot()
+            balancer = getattr(self, "global_load_balancer", None)
+            if balancer is not None and hasattr(balancer, "sync_pool_snapshot"):
+                sync_attempted = True
+                self._snapshot_sync_dirty = True
+                balancer.sync_pool_snapshot(snapshot)
+                self._snapshot_sync_dirty = False
+            return snapshot
+        except BaseException:
+            self._pool_descriptors = prev_descriptors
+            self._pool_enabled = prev_enabled
+            self._endpoint_handles = prev_handles
+            self._attested_endpoint_handles = prev_attested_handles
+            self._unattested_endpoints = prev_unattested
+            self._replica_owned_handles = prev_replica_handles
+            self._externally_replaced_endpoints = prev_externally_replaced
+            self._endpoint_state_overrides = prev_overrides
+            self._removed_endpoints = prev_removed
+            if not sync_attempted:
+                self._snapshot_version = prev_version
+                self._snapshot_sync_dirty = prev_dirty
+            else:
+                self._snapshot_version = max(self._snapshot_version, prev_version) + 1
+                balancer = getattr(self, "global_load_balancer", None)
+                if balancer is not None and hasattr(balancer, "sync_pool_snapshot"):
+                    try:
+                        balancer.sync_pool_snapshot(self._build_pool_snapshot())
+                        self._snapshot_sync_dirty = False
+                    except Exception as unwind_error:
+                        self._snapshot_sync_dirty = True
+                        logger.warning(
+                            "Failed to publish rollback PoolSnapshot version=%d on pool %r unwind: %s",
+                            self._snapshot_version,
+                            name,
+                            unwind_error,
+                        )
+            raise
+
+    def _set_pool_enabled_state(self, name: str, enabled: bool) -> PoolSnapshot:
+        """Reflect pool enable/disable transitions while preserving explicit overrides."""
+        self._ensure_service_state()
+        self._pool_enabled[name] = bool(enabled)
+        self._refresh_pool_descriptor_states(name)
+        return self._rebuild_and_sync_pool_snapshot()
+
+    def _build_pool_snapshot(self) -> PoolSnapshot:
+        """Build a handle-free ``PoolSnapshot`` without advancing ``_snapshot_version``."""
+        self._ensure_service_state()
+        endpoints: list[EndpointDescriptor] = []
+        for pool_name, descriptors in self._pool_descriptors.items():
+            for desc in descriptors:
+                effective = self._effective_endpoint_state(pool_name, desc.server_id)
+                endpoints.append(_dc_replace(desc, state=effective) if desc.state is not effective else desc)
+        return PoolSnapshot(
+            snapshot_version=self._snapshot_version,
+            endpoints=tuple(endpoints),
+            has_registered_pools=bool(self._pool_descriptors),
+        )
+
+    def _rebuild_and_sync_pool_snapshot(self) -> PoolSnapshot:
+        """Advance ``_snapshot_version`` and publish the snapshot to the router."""
+        self._ensure_service_state()
+        self._snapshot_version += 1
+        snapshot = self._build_pool_snapshot()
+        balancer = getattr(self, "global_load_balancer", None)
+        if balancer is not None and hasattr(balancer, "sync_pool_snapshot"):
+            self._snapshot_sync_dirty = True
+            balancer.sync_pool_snapshot(snapshot)
+            self._snapshot_sync_dirty = False
+        return snapshot
+
+    async def get_pool_snapshot(self) -> PoolSnapshot:
+        """Return the current versioned, handle-free ``PoolSnapshot``."""
+        return self._build_pool_snapshot()
+
+    async def set_pool_policy_version(
+        self,
+        pool_name: str,
+        global_steps: int,
+        state: EndpointState | str | None = None,
+    ) -> PoolSnapshot:
+        """Update ``policy_version`` (and optional state override) for ``pool_name``."""
+        self._ensure_service_state()
+        if type(global_steps) is not int:
+            raise TypeError(
+                f"global_steps must be an exact int (not bool or subclass), got {type(global_steps).__name__}"
+            )
+        if pool_name not in self._pool_descriptors:
+            raise ValueError(f"Unknown rollout pool {pool_name!r}. Created pools: {sorted(self._pool_descriptors)}.")
+        coerced_state = None if state is None else _normalize_legacy_endpoint_state(state)
+        staged_overrides = dict(self._endpoint_state_overrides)
+        updated: list[EndpointDescriptor] = []
+        for desc in self._pool_descriptors[pool_name]:
+            if coerced_state is not None:
+                if coerced_state is EndpointState.READY:
+                    staged_overrides.pop(desc.server_id, None)
+                else:
+                    staged_overrides[desc.server_id] = coerced_state
+            if desc.server_id in self._removed_endpoints or desc.server_id in self._unattested_endpoints:
+                effective = EndpointState.PAUSED
+            elif desc.server_id in staged_overrides:
+                effective = staged_overrides[desc.server_id]
+            elif not self._pool_enabled.get(pool_name, True):
+                effective = EndpointState.PAUSED
+            else:
+                effective = EndpointState.READY
+            target_version = (
+                desc.policy_version if desc.server_id in self._externally_replaced_endpoints else global_steps
+            )
+            updated.append(_dc_replace(desc, policy_version=target_version, state=effective))
+        self._endpoint_state_overrides = staged_overrides
+        self._pool_descriptors[pool_name] = updated
+        return self._rebuild_and_sync_pool_snapshot()
+
+    async def set_endpoint_state(self, server_id: str, state: EndpointState | str) -> PoolSnapshot:
+        """Update the explicit scheduling state of a single endpoint and sync the snapshot."""
+        self._ensure_service_state()
+        coerced_state = _normalize_legacy_endpoint_state(state)
+        for pool_name, descriptors in self._pool_descriptors.items():
+            for idx, desc in enumerate(descriptors):
+                if desc.server_id == server_id:
+                    staged_overrides = dict(self._endpoint_state_overrides)
+                    if coerced_state is EndpointState.READY:
+                        staged_overrides.pop(server_id, None)
+                    else:
+                        staged_overrides[server_id] = coerced_state
+                    if server_id in self._removed_endpoints or server_id in self._unattested_endpoints:
+                        effective = EndpointState.PAUSED
+                    elif server_id in staged_overrides:
+                        effective = staged_overrides[server_id]
+                    elif not self._pool_enabled.get(pool_name, True):
+                        effective = EndpointState.PAUSED
+                    else:
+                        effective = EndpointState.READY
+                    updated = list(descriptors)
+                    updated[idx] = _dc_replace(desc, state=effective)
+                    self._endpoint_state_overrides = staged_overrides
+                    self._pool_descriptors[pool_name] = updated
+                    return self._rebuild_and_sync_pool_snapshot()
+        raise ValueError(f"Unknown endpoint server_id={server_id!r}")
+
+    def _validate_decision_against_snapshot(
+        self,
+        request: RoutingRequest,
+        decision: RoutingDecision,
+    ) -> tuple[Any, Any | None]:
+        snapshot = self._build_pool_snapshot()
+        target_ep = snapshot.get(decision.target_id)
+        if target_ep is None:
+            raise RuntimeError(f"Decision target_id={decision.target_id!r} not in PoolSnapshot")
+        if target_ep.state is not EndpointState.READY:
+            raise RuntimeError(
+                f"Decision target_id={decision.target_id!r} is not READY (state={target_ep.state.value})"
+            )
+        if decision.decode_id is not None and decision.target_id == decision.decode_id:
+            raise RuntimeError(f"Decision target_id and decode_id must differ: {decision.target_id!r}")
+        if request.require_pd_pair or decision.decode_id is not None:
+            allowed_roles: tuple[ServerRole, ...] = (ServerRole.PREFILL,)
+        else:
+            allowed_roles = (ServerRole.UNIFIED, ServerRole.PREFILL)
+        if target_ep.role not in allowed_roles:
+            raise RuntimeError(f"Decision target_id={decision.target_id!r} has invalid role={target_ep.role.value!r}")
+        if request.required_policy_version is not None and target_ep.policy_version != request.required_policy_version:
+            raise RuntimeError(
+                f"Decision target_id={decision.target_id!r} has policy_version={target_ep.policy_version!r}, "
+                f"expected {request.required_policy_version!r}"
+            )
+        if decision.target_id not in self._endpoint_handles:
+            raise RuntimeError(f"No actor handle registered for target_id={decision.target_id!r}")
+        target_handle = self._endpoint_handles[decision.target_id]
+
+        decode_handle = None
+        if request.require_pd_pair and decision.decode_id is None:
+            raise RuntimeError("Decision missing required decode_id for PD pair request")
+        if decision.decode_id is not None:
+            decode_ep = snapshot.get(decision.decode_id)
+            if decode_ep is None:
+                raise RuntimeError(f"Decision decode_id={decision.decode_id!r} not in PoolSnapshot")
+            if decode_ep.state is not EndpointState.READY:
+                raise RuntimeError(
+                    f"Decision decode_id={decision.decode_id!r} is not READY (state={decode_ep.state.value})"
+                )
+            if decode_ep.role is not ServerRole.DECODE:
+                raise RuntimeError(
+                    f"Decision decode_id={decision.decode_id!r} has invalid role={decode_ep.role.value!r}"
+                )
+            if (
+                request.required_policy_version is not None
+                and decode_ep.policy_version != request.required_policy_version
+            ):
+                raise RuntimeError(
+                    f"Decision decode_id={decision.decode_id!r} has policy_version={decode_ep.policy_version!r}, "
+                    f"expected {request.required_policy_version!r}"
+                )
+            if decision.decode_id not in self._endpoint_handles:
+                raise RuntimeError(f"No actor handle registered for decode_id={decision.decode_id!r}")
+            decode_handle = self._endpoint_handles[decision.decode_id]
+
+        return target_handle, decode_handle
+
+    async def acquire_decision(self, request: RoutingRequest) -> tuple[RoutingDecision, Any, Any | None]:
+        """Acquire a routing decision and resolve local actor handle(s).
+
+        Supports both ``ServiceAwareRouter`` strategies (sync or async
+        ``select_decision``) and legacy ``RequestLoadBalancer`` plugins for
+        non-PD requests.
+        """
+        self._ensure_service_state()
+        self._reconcile_unresolved_removals()
+        self._drain_pending_cleanups()
+        balancer = self.global_load_balancer
+        if hasattr(balancer, "select_decision"):
+            if not self._pool_descriptors and self._quarantined_dynamic_endpoints:
+                idle_q = [sid for sid in list(self._quarantined_dynamic_endpoints) if self._is_dynamic_server_idle(sid)]
+                if idle_q:
+                    self._detach_quarantined_dynamic_servers(idle_q)
+            self._sync_excluded_servers()
+            if not self._pool_descriptors and self._quarantined_dynamic_endpoints:
+                get_all = getattr(balancer, "get_all_servers", None)
+                if callable(get_all):
+                    all_servers = list(get_all())
+                    if not [sid for sid in all_servers if sid not in self._quarantined_dynamic_endpoints]:
+                        raise RuntimeError(
+                            "All dynamic servers are quarantined pending re-registration: "
+                            f"{sorted(self._quarantined_dynamic_endpoints)}"
+                        )
+            decision = balancer.select_decision(request)
+            if inspect.isawaitable(decision):
+                decision = await decision
+            try:
+                if self._pool_descriptors:
+                    target_handle, decode_handle = self._validate_decision_against_snapshot(request, decision)
+                else:
+                    if request.required_policy_version is not None:
+                        raise RuntimeError("Cannot enforce required_policy_version without a PoolSnapshot")
+                    if request.require_pd_pair and decision.decode_id is None:
+                        raise RuntimeError("Decision missing required decode_id for PD pair request")
+                    if decision.decode_id is not None and decision.target_id == decision.decode_id:
+                        raise RuntimeError(f"Decision target_id and decode_id must differ: {decision.target_id!r}")
+                    if decision.target_id not in self._endpoint_handles:
+                        raise RuntimeError(f"No actor handle registered for target_id={decision.target_id!r}")
+                    target_handle = self._endpoint_handles[decision.target_id]
+                    decode_handle = None
+                    if decision.decode_id is not None:
+                        if decision.decode_id not in self._endpoint_handles:
+                            raise RuntimeError(f"No actor handle registered for decode_id={decision.decode_id!r}")
+                        decode_handle = self._endpoint_handles[decision.decode_id]
+            except BaseException:
+                if decision.lease is not None and hasattr(balancer, "release_lease"):
+                    try:
+                        balancer.release_lease(decision.lease.lease_id)
+                    except Exception as cleanup_error:
+                        logger.warning(
+                            "Failed to release rejected service lease_id=%r; queuing retry: %s",
+                            decision.lease.lease_id,
+                            cleanup_error,
+                        )
+                        self._enqueue_pending_service_lease_release(decision.lease.lease_id)
+                raise
+            if decision.lease is not None:
+                self._active_leases[decision.lease.lease_id] = decision.lease
+            self._manager_acquisition_seen = True
+            return decision, target_handle, decode_handle
+
+        if request.require_pd_pair:
+            raise RuntimeError(
+                "Embedded load balancer does not implement ServiceAwareRouter required for PD-pair decisions."
+            )
+        if request.required_policy_version is not None:
+            raise RuntimeError(
+                "Embedded load balancer does not implement ServiceAwareRouter required for required_policy_version."
+            )
+        require_fields = getattr(balancer, "require_acquire_fields", None)
+        declared = list(require_fields()) if callable(require_fields) else []
+        forwarded = {field: request.extra[field] for field in declared if field in request.extra}
+        server_id, handle = self._acquire_server_excluding_quarantined(request.request_id, **forwarded)
+        legacy_gen = self._legacy_server_generation.get(server_id, 0)
+        try:
+            if self._pool_descriptors:
+                snapshot = self._build_pool_snapshot()
+                ep = snapshot.get(server_id)
+                if ep is None:
+                    raise RuntimeError(f"Legacy balancer selected server_id={server_id!r} not in PoolSnapshot")
+                if ep.state is not EndpointState.READY:
+                    raise RuntimeError(
+                        f"Legacy balancer selected server_id={server_id!r} which is not READY (state={ep.state.value})"
+                    )
+                if ep.role not in (ServerRole.UNIFIED, ServerRole.PREFILL):
+                    raise RuntimeError(
+                        f"Legacy balancer selected server_id={server_id!r} with invalid role={ep.role.value!r}"
+                    )
+            if server_id in self._quarantined_dynamic_endpoints:
+                raise RuntimeError(f"Dynamic server_id={server_id!r} is quarantined pending re-registration")
+            lease = ReservationLease(
+                lease_id=uuid4().hex,
+                request_id=request.request_id,
+                target_id=server_id,
+                policy_version=None,
+            )
+            self._active_leases[lease.lease_id] = lease
+            self._legacy_leases[lease.lease_id] = (lease, server_id, legacy_gen)
+            self._manager_acquisition_seen = True
+            decision = RoutingDecision(target_id=server_id, decode_id=None, lease=lease)
+            return decision, handle, None
+        except BaseException:
+            finalized, cleanup_error = self._try_legacy_release_once(server_id, request.request_id, legacy_gen)
+            if not finalized and cleanup_error is not None:
+                logger.warning(
+                    "Failed to release rejected legacy acquisition for server_id=%r; queuing retry: %s",
+                    server_id,
+                    cleanup_error,
+                )
+                self._enqueue_pending_legacy_release(server_id, request.request_id, legacy_gen)
+            raise
+
+    async def release_lease(self, lease_id: str, leg: str = "all") -> None:
+        """Idempotently release ``prefill``, ``decode``, or ``all`` legs of ``lease_id``."""
+        if leg not in ("all", "prefill", "decode"):
+            raise ValueError(f"leg must be one of 'all', 'prefill', 'decode'; got {leg!r}")
+        self._ensure_service_state()
+        self._reconcile_unresolved_removals()
+        self._drain_pending_cleanups()
+        balancer = self.global_load_balancer
+
+        legacy_entry = self._legacy_leases.get(lease_id)
+        if legacy_entry is not None:
+            lease, server_id, legacy_gen = legacy_entry
+            if leg == "decode" or lease.prefill_released:
+                return
+            finalized, err = self._try_legacy_release_once(server_id, lease.request_id, legacy_gen)
+            if finalized:
+                lease.prefill_released = True
+                self._legacy_leases.pop(lease_id, None)
+                self._active_leases.pop(lease_id, None)
+                self._prune_orphan_retire_generation(server_id, legacy_gen)
+                if server_id in self._quarantined_dynamic_endpoints and self._is_dynamic_server_idle(server_id):
+                    try:
+                        self._detach_quarantined_dynamic_servers([server_id])
+                    except Exception as detach_err:
+                        logger.warning(
+                            "Best-effort quarantine detach failed for server_id=%r: %s", server_id, detach_err
+                        )
+                self._prune_legacy_generations()
+            if err is not None:
+                raise err
+            return
+
+        lease = self._active_leases.get(lease_id)
+        if lease is None:
+            in_pending = any(existing_id == lease_id for existing_id, _ in self._pending_service_lease_releases)
+            in_exhausted = lease_id in self._exhausted_service_lease_releases
+            if in_pending or in_exhausted:
+                if hasattr(balancer, "release_lease"):
+                    balancer.release_lease(lease_id)
+                self._pending_service_lease_releases = [
+                    item for item in self._pending_service_lease_releases if item[0] != lease_id
+                ]
+                self._exhausted_service_lease_releases = [
+                    existing_id for existing_id in self._exhausted_service_lease_releases if existing_id != lease_id
+                ]
+            return
+        if leg == "prefill":
+            balancer.release_prefill(lease_id)
+            lease.prefill_released = True
+        elif leg == "decode":
+            balancer.release_decode(lease_id)
+            if lease.decode_id is not None:
+                lease.decode_released = True
+        else:
+            balancer.release_lease(lease_id)
+            lease.prefill_released = True
+            if lease.decode_id is not None:
+                lease.decode_released = True
+        if lease.is_fully_released:
+            self._active_leases.pop(lease_id, None)

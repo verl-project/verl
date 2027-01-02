@@ -523,6 +523,24 @@ class RolloutReplica(ABC):
         """
         return [(self._server_address, {"replica": self.replica_rank})]
 
+    def get_endpoint_descriptors(self, pool_name: str = "default") -> list[Any]:
+        """Return typed handle-free ``EndpointDescriptor`` entries for this replica."""
+        from verl.workers.rollout.service_contracts import EndpointDescriptor, EndpointState, ServerRole
+
+        if not self._server_address:
+            return []
+        return [
+            EndpointDescriptor(
+                server_id=self._server_address,
+                role=ServerRole.UNIFIED,
+                pool_name=pool_name,
+                replica_rank=self.replica_rank,
+                state=EndpointState.READY,
+                http_address=self._server_address,
+                metadata={"replica": self.replica_rank},
+            )
+        ]
+
     def rollout_worker_use_gpu(self) -> bool:
         return True
 
