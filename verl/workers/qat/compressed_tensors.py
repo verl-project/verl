@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from compressed_tensors.quantization import QuantizationArgs, QuantizationScheme
 
 from verl.workers.qat.quant_config import (
+    _MXFP4_VARIANTS,
     DEFAULT_IGNORE,
     MOE_ACTIVATIONS,
     MOE_TARGET,
@@ -264,7 +265,7 @@ def _compress_weight(
         )
         return {"weight_scale": scale.view(torch.uint8), "weight": quantized}
 
-    if is_supported_device and preset == ("MXFP4", None):
+    if is_supported_device and preset in _MXFP4_VARIANTS:
         from verl.workers.qat.kernel.fp4 import fp4_quant
         from verl.workers.qat.sharded_quant import resolve_fp4_scale_divisor
 
@@ -339,7 +340,7 @@ class CompressedTensorsWeightQuantizer:
     ) -> Iterator[tuple[str, torch.Tensor]]:
         """Quantize a fused expert tensor once, then emit per-expert parameters."""
         preset = _preset_of(scheme)
-        if preset not in {("FP8_BLOCK", None), ("MXFP8", None), ("MXFP4", None)}:
+        if preset not in {("FP8_BLOCK", None), ("MXFP8", None), *_MXFP4_VARIANTS}:
             raise NotImplementedError(f"Packed expert export does not support scheme {preset}")
         if tensor.device.type not in ("cuda", "npu") or tensor.dtype not in _HIGH_PRECISION_DTYPES:
             raise ValueError("Packed expert export requires a high-precision CUDA or NPU tensor")
@@ -749,6 +750,7 @@ def dispatch_rollout_weight_quantizer(
     rollout_config: Any,
     qat_config: Any = None,
     real_nvfp4_bf16_layers: Optional[tuple[int, int]] = None,
+    real_mxfp4: bool = False,
 ) -> Optional[Any]:
     """Select the trainer-side exporter for native or overridden rollout quantization.
 
@@ -760,7 +762,8 @@ def dispatch_rollout_weight_quantizer(
     FP8/FP4 layout already produced by Megatron-Bridge.
     Per-token NVFP4 routed experts use :class:`NVFP4PerTokenWeightQuantizer`. NVFP4 training
     (``real_nvfp4_bf16_layers`` set) and NVFP4 QAT require them; NVFP4 training also requires the
-    same BF16 layers.
+    same BF16 layers. W4A4 MXFP4 training (``real_mxfp4``) requires every routed expert in W4A4 MXFP4
+    (``moe=MXFP4, moe_activation=mxfp4``).
     """
     rollout_quantization = getattr(rollout_config, "quantization", None)
     linear = getattr(rollout_quantization, "linear", None)
@@ -798,6 +801,12 @@ def dispatch_rollout_weight_quantizer(
 
     qat_mode = qat_config.mode if qat_config is not None and qat_config.enable else None
     real_nvfp4 = real_nvfp4_bf16_layers is not None
+    w4a4_mxfp4_rollout = (moe or "").upper() == "MXFP4" and moe_activation == "mxfp4" and not config_file
+    if real_mxfp4 and not (w4a4_mxfp4_rollout and not ignore):
+        raise ValueError(
+            "override_transformer_config.fp4_recipe=mxfp4 trains every routed expert in W4A4 MXFP4; set "
+            "rollout.quantization.moe=MXFP4 and moe_activation=mxfp4, with no extra ignore patterns"
+        )
     if quantization_config is None:
         if real_nvfp4:
             raise ValueError("override_transformer_config.fp4 needs rollout.quantization.moe=NVFP4")
@@ -864,4 +873,10 @@ def dispatch_rollout_weight_quantizer(
 
     if qat_mode is not None and qat_modes != {qat_mode}:
         raise ValueError(f"QAT mode {qat_mode!r} does not match rollout quantization (QAT modes {qat_modes})")
+    if qat_mode == "mxfp4_w4a16" and not has_override:
+        # The rollout keeps the expert inputs in BF16 only for an override, not for the checkpoint's own config.
+        raise ValueError(
+            "QAT mode 'mxfp4_w4a16' needs rollout.quantization.moe=MXFP4 with moe_activation=bf16, or an equivalent "
+            "rollout.quantization.config_file"
+        )
     return quantizer

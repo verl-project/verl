@@ -24,6 +24,7 @@ from typing import Any
 from unittest.mock import patch
 
 import torch
+from packaging.version import Version
 
 from verl.utils.distributed.device import is_torch_npu_available
 from verl.workers.qat.quant_config import (
@@ -112,6 +113,29 @@ def set_default_vllm_quantization_backends(
         and _uses_fp32_block_scales(quantization_config)
     ):
         os.environ["VLLM_USE_DEEP_GEMM_E8M0"] = "0"
+
+
+# Older vLLM versions ignore the request for BF16 expert inputs and may silently quantize them.
+_MIN_VLLM_FOR_W4A16 = Version("0.36.0rc0")
+
+
+def request_bf16_moe_activations(
+    moe_activation: str | None, engine_kwargs: dict[str, Any], vllm_version: Version
+) -> None:
+    """Ask vLLM to keep BF16 inputs for weight-only MXFP4 experts (W4A16), which it may otherwise quantize.
+
+    Raises for vLLM versions that ignore the request. A ``quantization_config`` set by the user is kept.
+    """
+    if moe_activation != "bf16":
+        return
+    if vllm_version < _MIN_VLLM_FOR_W4A16:
+        raise ValueError(
+            "rollout.quantization asks for BF16 inputs of the MXFP4 experts (W4A16), which needs vLLM "
+            f"{_MIN_VLLM_FOR_W4A16} or later: older versions may silently quantize them. Found vLLM {vllm_version}."
+        )
+    if "quantization_config" in engine_kwargs or "quantization-config" in engine_kwargs:
+        return
+    engine_kwargs["quantization_config"] = {"moe": {"activation": None}}
 
 
 def is_quantized_model(vllm_config):
