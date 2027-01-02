@@ -46,3 +46,15 @@ def test_tags_are_plain_and_classified():
     assert tq_schema.is_session_tag(session) and not tq_schema.is_prompt_tag(session)
     trajectory_tag = {"status": "success", "global_steps": 3}
     assert not tq_schema.is_prompt_tag(trajectory_tag) and not tq_schema.is_session_tag(trajectory_tag)
+
+
+def test_prompt_tag_persists_optional_rollout_n_with_legacy_fallback():
+    legacy = tq_schema.prompt_tag(tq_schema.PROMPT_PENDING, global_steps=3)
+    explicit = tq_schema.prompt_tag(tq_schema.PROMPT_PENDING, global_steps=3, rollout_n=6)
+
+    assert "rollout_n" not in legacy
+    assert tq_schema.prompt_tag(tq_schema.PROMPT_PENDING, global_steps=3, rollout_n=None) == legacy
+    assert explicit == {"is_prompt": True, "status": "pending", "global_steps": 3, "rollout_n": 6}
+    assert tq_schema.prompt_rollout_n(legacy) is None
+    assert tq_schema.prompt_rollout_n(legacy, default=4) == 4
+    assert tq_schema.prompt_rollout_n(explicit, default=4) == 6
