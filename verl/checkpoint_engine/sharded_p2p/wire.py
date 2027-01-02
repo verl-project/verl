@@ -140,9 +140,10 @@ class ShardedP2PTargetMeta:
     num_buffers: int
     publish_mode: str = "stream"
     cached_plan_id: Optional[str] = None
+    locality: Optional[dict[str, Any]] = None
 
     def to_wire_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "rank": int(self.rank),
             "peer_id": self.peer_id,
             "p2p_info": bytes(self.p2p_info),
@@ -162,10 +163,14 @@ class ShardedP2PTargetMeta:
             "publish_mode": self.publish_mode,
             "cached_plan_id": self.cached_plan_id,
         }
+        if self.locality is not None:
+            out["locality"] = dict(self.locality)
+        return out
 
     @classmethod
     def from_wire_dict(cls, data: dict[str, Any]) -> ShardedP2PTargetMeta:
         raw_plan_id = data.get("cached_plan_id")
+        raw_locality = data.get("locality")
         return cls(
             rank=int(data["rank"]),
             peer_id=str(data["peer_id"]),
@@ -185,4 +190,5 @@ class ShardedP2PTargetMeta:
             num_buffers=int(data["num_buffers"]),
             publish_mode=str(data.get("publish_mode", "stream")),
             cached_plan_id=None if raw_plan_id is None else str(raw_plan_id),
+            locality=dict(raw_locality) if isinstance(raw_locality, dict) else None,
         )
