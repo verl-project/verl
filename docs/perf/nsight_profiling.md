@@ -111,10 +111,6 @@ To enable profiling for specific components and steps, modify your ppo_trainer.y
             profiler:
                 enable: True
                 all_ranks: True
-    reward_model:
-            profiler:
-                enable: True
-                all_ranks: True
 ```
 
 ### Enable profiler and multiple databases for one training step

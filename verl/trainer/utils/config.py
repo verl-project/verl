@@ -13,6 +13,7 @@
 # limitations under the License.
 """PPO trainer configuration validation helpers."""
 
+from collections.abc import Mapping
 from typing import Any, Literal, get_args
 
 from omegaconf import DictConfig, OmegaConf
@@ -20,6 +21,98 @@ from omegaconf import DictConfig, OmegaConf
 from verl.utils.misc.config import omega_conf_to_dataclass
 
 __all__ = ["validate_config"]
+
+_LEGACY_REWARD_ROOT_KEYS = ("reward_model", "custom_reward_function", "sandbox_fusion")
+
+_LEGACY_REWARD_EXACT_REPLACEMENTS = {
+    "reward_model.num_workers": "reward.num_workers",
+    "reward_model.reward_manager": "reward.reward_manager.name",
+    "reward_model.reward_loop_source": "reward.reward_manager.source",
+    "reward_model.reward_loop_module_path": "reward.reward_manager.module.path",
+    "reward_model.reward_loop_class_name": "reward.reward_manager.name",
+    "reward_model.model.path": "reward.reward_model.model_path",
+}
+
+_LEGACY_REWARD_UNSUPPORTED_KEYS = {
+    "reward_model.model.external_lib": "no V1 equivalent in 'reward.reward_model'; remove this legacy override",
+    "reward_model.model.trust_remote_code": "no V1 equivalent in 'reward.reward_model'; remove this legacy override",
+}
+
+_V1_REWARD_MODEL_FIELDS = frozenset(
+    {
+        "enable",
+        "enable_resource_pool",
+        "n_gpus_per_node",
+        "nnodes",
+        "model_path",
+    }
+)
+
+_DEFAULT_LEGACY_REWARD_UNSUPPORTED_MSG = "no known V1 equivalent in 'reward.*'; remove or migrate this legacy override"
+
+
+def _legacy_reward_replacement(key_path: str) -> str | None:
+    """Return the V1 ``reward.*`` replacement key, or ``None`` if unsupported in V1."""
+    if key_path in _LEGACY_REWARD_UNSUPPORTED_KEYS:
+        return None
+    if key_path in _LEGACY_REWARD_EXACT_REPLACEMENTS:
+        return _LEGACY_REWARD_EXACT_REPLACEMENTS[key_path]
+    if key_path == "reward_model.overlong_buffer":
+        return "reward.reward_kwargs.overlong_buffer_cfg"
+    if key_path.startswith("reward_model.overlong_buffer."):
+        return "reward.reward_kwargs.overlong_buffer_cfg." + key_path[len("reward_model.overlong_buffer.") :]
+    if key_path == "reward_model.reward_kwargs" or key_path.startswith("reward_model.reward_kwargs."):
+        return "reward." + key_path[len("reward_model.") :]
+    if key_path == "reward_model.sandbox_fusion" or key_path.startswith("reward_model.sandbox_fusion."):
+        return "reward." + key_path[len("reward_model.") :]
+    if key_path.startswith("reward_model."):
+        suffix = key_path[len("reward_model.") :]
+        if suffix in _V1_REWARD_MODEL_FIELDS or suffix == "rollout" or suffix.startswith("rollout."):
+            return f"reward.{key_path}"
+        return None
+    if key_path == "custom_reward_function" or key_path.startswith("custom_reward_function."):
+        return f"reward.{key_path}"
+    if key_path == "sandbox_fusion" or key_path.startswith("sandbox_fusion."):
+        return f"reward.{key_path}"
+    return None
+
+
+def _collect_non_null_leaf_paths(value: Any, prefix: str) -> list[str]:
+    """Collect dotted paths for all non-null values inside a legacy config section."""
+    if value is None:
+        return []
+    if isinstance(value, DictConfig):
+        value = OmegaConf.to_container(value, resolve=False)
+    if isinstance(value, Mapping):
+        paths: list[str] = []
+        for key, child in value.items():
+            child_prefix = f"{prefix}.{key}"
+            paths.extend(_collect_non_null_leaf_paths(child, child_prefix))
+        return paths
+    return [prefix]
+
+
+def _validate_no_legacy_reward_config(config: DictConfig) -> None:
+    """Fail fast when deprecated top-level reward keys are set in V1 PPO config."""
+    violations: list[str] = []
+    for root_key in _LEGACY_REWARD_ROOT_KEYS:
+        if root_key not in config:
+            continue
+        section = config.get(root_key)
+        for key_path in _collect_non_null_leaf_paths(section, root_key):
+            replacement = _legacy_reward_replacement(key_path)
+            if replacement is None:
+                reason = _LEGACY_REWARD_UNSUPPORTED_KEYS.get(key_path, _DEFAULT_LEGACY_REWARD_UNSUPPORTED_MSG)
+                violations.append(f"  - '{key_path}' -> {reason}")
+            else:
+                violations.append(f"  - '{key_path}' -> use '{replacement}'")
+    if violations:
+        details = "\n".join(violations)
+        raise ValueError(
+            "Legacy top-level reward config overrides are no longer read by V1 PPO and would be silently ignored:\n"
+            f"{details}\n"
+            "Please migrate these overrides under the 'reward.*' config group."
+        )
 
 
 def _validate_vllm_lora_rank(lora_rank: int) -> None:
@@ -133,6 +226,7 @@ def validate_config(
     """
     from verl.trainer.ppo.utils import validate_minibatching_config
 
+    _validate_no_legacy_reward_config(config)
     validate_minibatching_config(config)
     n_gpus = config.trainer.n_gpus_per_node * config.trainer.nnodes
 
