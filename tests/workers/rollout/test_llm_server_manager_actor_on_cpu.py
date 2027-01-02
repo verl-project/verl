@@ -529,6 +529,44 @@ def test_rejected_pool_registration_destroys_what_it_launched(in_process_manager
     assert manager._reserved_ranks == {}
 
 
+@pytest.mark.parametrize("failure", ["launch", "router", "cancel", "timeout", "kill"])
+def test_failed_hybrid_creation_rolls_back_engines_before_killing_actors(in_process_manager, monkeypatch, failure):
+    events = []
+    manager = in_process_manager
+    error = asyncio.CancelledError if failure == "cancel" else RuntimeError
+    original = error(f"{failure} failed")
+
+    def kill(actor):
+        events.append(("kill", actor.engine_of))
+        if failure == "kill" and actor.engine_of == 0:
+            raise RuntimeError("actor unavailable")
+
+    monkeypatch.setattr(llm_server.ray, "kill", kill)
+    monkeypatch.setattr(manager, "_HYBRID_ROLLBACK_TIMEOUT_S", 0.2)
+
+    class Replica(_ReplicaStub):
+        async def launch_servers(self):
+            if self.replica_rank == 0 and failure == "launch":
+                raise original
+
+        async def rollback_launch(self):
+            if self.replica_rank == 0:
+                if failure == "timeout":
+                    await asyncio.Event().wait()
+                raise RuntimeError("cleanup failed")
+            await asyncio.sleep(0)
+            events.append(("closed", self.replica_rank))
+
+    manager.rollout_replica_class = Replica
+    manager.global_load_balancer.add_servers = Mock(side_effect=original)
+    with pytest.raises(error) as exc:
+        asyncio.run(manager.init_hybrid_pool([object(), object()]))
+
+    assert exc.value is original
+    assert events == [("closed", 1), ("kill", 0), ("kill", 1)]
+    assert not manager._pools and not manager._reserved_ranks
+
+
 def test_failed_standalone_launch_leaves_a_retry_possible(in_process_manager, monkeypatch):
     """A failed launch destroys the workers, releases the GPU bundles the
     placement groups reserved, and leaves no pool: the same call succeeds after."""

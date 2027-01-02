@@ -523,6 +523,7 @@ class LLMServerManager:
 
     STANDALONE_POOL = "standalone"
     HYBRID_POOL = "hybrid"
+    _HYBRID_ROLLBACK_TIMEOUT_S = 40  # Allow the server's 30s native shutdown plus RPC overhead.
 
     def __init__(
         self,
@@ -806,7 +807,13 @@ class LLMServerManager:
             if include_workers:
                 actors.extend(getattr(replica, "workers", None) or [])
             for actor in actors:
-                ray.kill(actor)
+                try:
+                    ray.kill(actor)
+                except Exception:
+                    if include_workers:
+                        raise
+                    # Do not mask the hybrid launch error or skip the remaining servers.
+                    logger.warning("Failed to kill hybrid server during rollback", exc_info=True)
 
     @staticmethod
     async def _launch_all(coroutines: list) -> None:
@@ -936,7 +943,21 @@ class LLMServerManager:
             async with self._pool_lock:
                 self._commit_pool(self.HYBRID_POOL, replicas, rollout_config)
         except BaseException:
-            self._kill_launched_actors(replicas, include_workers=False)
+            # Until commit, these local replicas are the only owners of the launched servers.
+            try:
+                pending = [r for r in replicas if hasattr(r, "rollback_launch")]
+                if pending:
+                    results = await asyncio.wait_for(
+                        asyncio.gather(*(r.rollback_launch() for r in pending), return_exceptions=True),
+                        timeout=self._HYBRID_ROLLBACK_TIMEOUT_S,
+                    )
+                    for replica, result in zip(pending, results, strict=True):
+                        if isinstance(result, BaseException):
+                            logger.warning("Rollback failed for replica %s", replica.replica_rank, exc_info=result)
+            except (Exception, asyncio.CancelledError):
+                logger.warning("Failed to roll back hybrid engines", exc_info=True)
+            finally:
+                self._kill_launched_actors(replicas, include_workers=False)
             raise
         finally:
             self._reserved_ranks.pop(self.HYBRID_POOL, None)
