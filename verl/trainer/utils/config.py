@@ -13,6 +13,8 @@
 # limitations under the License.
 """PPO trainer configuration validation helpers."""
 
+import json
+from collections.abc import Mapping
 from typing import Any, Literal, get_args
 
 from omegaconf import DictConfig, OmegaConf
@@ -102,6 +104,83 @@ def _validate_score_centering_config(config: DictConfig) -> None:
         raise ValueError("score centering cannot be combined with distillation.")
 
 
+def _resolve_effective_rollout_load_format(rollout: Any, role: str | None = None) -> tuple[Any, str | None]:
+    load_format = rollout.get("load_format", "dummy")
+    rollout_name = rollout.get("name")
+    engine_kwargs = rollout.get("engine_kwargs") or {}
+    backend_kwargs = (engine_kwargs.get(rollout_name) if rollout_name else None) or {}
+    base = f"actor_rollout_ref.rollout.engine_kwargs.{rollout_name}"
+    overrides = {}
+    if role is not None:
+        # vLLMPDReplica replaces whole engine options, ignoring null role overrides.
+        role_key = f"{role}_engine_kwargs"
+        role_kwargs = rollout["disaggregation"].get(role_key) or {}
+        overrides = {k: v for k, v in role_kwargs.items() if v is not None}
+        backend_kwargs = {**backend_kwargs, **overrides}
+
+    def option_path(name: str) -> str:
+        if name in overrides:
+            return f"actor_rollout_ref.rollout.disaggregation.{role}_engine_kwargs.{name}"
+        return f"{base}.{name}"
+
+    if rollout_name == "vllm":
+        spec = backend_kwargs.get("speculative_config")
+        if isinstance(spec, str):
+            spec = json.loads(spec)
+        draft = spec.get("draft_load_config") if isinstance(spec, Mapping) else None
+        if isinstance(draft, Mapping):
+            # vLLM builds a separate LoadConfig (default "auto") even for an empty mapping.
+            key = option_path("speculative_config") + ".draft_load_config.load_format"
+            return draft.get("load_format", "auto"), key
+
+    if "load_format" not in backend_kwargs:
+        return load_format, None
+    override = backend_kwargs.get("load_format")
+    override_key = option_path("load_format")
+    if rollout_name == "sglang":
+        return override, override_key
+    # vLLM strips None entries from engine_kwargs before merging args.
+    if override is None:
+        return load_format, None
+    return override, override_key
+
+
+def _validate_mtp_rollout_config(config: DictConfig) -> None:
+    actor_rollout_ref = config.actor_rollout_ref
+    rollout = actor_rollout_ref.rollout
+    model = actor_rollout_ref.model
+    mtp_config = rollout.get("mtp") if "mtp" in rollout else model.get("mtp")
+    if not (mtp_config and mtp_config.get("enable", False) and mtp_config.get("enable_rollout", False)):
+        return
+
+    actor_strategy = actor_rollout_ref.actor.get("strategy")
+    if actor_strategy == "megatron":
+        return
+
+    disaggregated = rollout.get("name") == "vllm" and (rollout.get("disaggregation") or {}).get("enabled", False)
+    roles = ("prefill", "decode") if disaggregated else (None,)
+    for role in roles:
+        load_format, override_key = _resolve_effective_rollout_load_format(rollout, role)
+        if not isinstance(load_format, str) or "dummy" not in load_format.lower():
+            continue
+        if override_key is not None:
+            fix_hint = (
+                f"Change or remove {override_key} (or set it to 'auto'/'safetensors') "
+                "so the rollout loads the pretrained MTP head from the checkpoint."
+            )
+        else:
+            fix_hint = (
+                "Set actor_rollout_ref.rollout.load_format=auto (or 'safetensors') "
+                "so the rollout loads the pretrained MTP head from the checkpoint."
+            )
+        raise ValueError(
+            f"MTP rollout (enable=True, enable_rollout=True) with actor strategy '{actor_strategy}' "
+            f"cannot use effective rollout load_format='{load_format}': non-Megatron actors do not "
+            "load or sync MTP drafter weights, so the rollout drafter would run with uninitialized random "
+            f"weights. {fix_hint}"
+        )
+
+
 def _validate_triage_config(config: DictConfig) -> None:
     if config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla") != "triage":
         return
@@ -171,6 +250,7 @@ def validate_config(
     actor_config.validate(n_gpus, config.data.train_batch_size, config.actor_rollout_ref.model)
     _validate_router_replay_config(actor_config, config.algorithm.get("rollout_correction", None))
     _validate_score_centering_config(config)
+    _validate_mtp_rollout_config(config)
     _validate_triage_config(config)
 
     if not config.actor_rollout_ref.actor.use_dynamic_bsz:
