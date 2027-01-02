@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # GRPO | Qwen3-30B-A3B | DAPO-Math-17k | Megatron and vLLM-Ascend | Ascend A5
 # Run from the repository root in an Ascend environment with CANN, Megatron, MindSpeed and vLLM-Ascend.
-# Fused training requires Triton Ascend. MXFP8 weight export requires the Ascend TileLang backend.
+# Use the default fused training backend and replay vLLM expert routes on the actor (R3).
 # PRECISION=mxfp8 uses the MXFP8 actor recipe and compressed-tensors rollout.
+# MXFP8 weight export uses CANN with scale_alg=0. Override either option on the command line.
+#   actor_rollout_ref.rollout.quantization.kernel_options.scale_alg=1
+#   actor_rollout_ref.rollout.quantization.kernel_options.impl_backend=tilelang
 # PRECISION=bf16 uses the same starting checkpoint and runs both stages in BF16.
 # Run a two-step check with
 #   PRECISION=mxfp8 TOTAL_TRAINING_STEPS=2 bash examples/ascend_extras/low_precision/run_qwen3_30b_a3b_megatron.sh
@@ -58,6 +61,8 @@ case "${PRECISION}" in
             "++${TF}.fp8_recipe=mxfp8"
             actor_rollout_ref.rollout.quantization.linear=mxfp8
             actor_rollout_ref.rollout.quantization.moe=mxfp8
+            actor_rollout_ref.rollout.quantization.kernel_options.impl_backend=cann
+            actor_rollout_ref.rollout.quantization.kernel_options.scale_alg=0
         )
         ;;
     bf16)
@@ -85,7 +90,6 @@ DATA=(
 
 ACTOR=(
     actor_rollout_ref.model.path="${MODEL_PATH}"
-    actor_rollout_ref.model.fused_kernel_options.impl_backend=triton
     actor_rollout_ref.actor.optim.lr="${ACTOR_LR}"
     actor_rollout_ref.actor.use_torch_compile=False
     actor_rollout_ref.actor.use_dynamic_bsz=True
@@ -100,6 +104,7 @@ ACTOR=(
     actor_rollout_ref.actor.megatron.expert_tensor_parallel_size=1
     actor_rollout_ref.actor.megatron.param_offload="${OFFLOAD}"
     actor_rollout_ref.actor.megatron.optimizer_offload="${OFFLOAD}"
+    actor_rollout_ref.actor.megatron.router_replay.mode=R3
     "++${TF}.transformer_impl=transformer_engine"
     "++${TF}.recompute_granularity=full"
     "++${TF}.recompute_method=uniform"
@@ -113,7 +118,8 @@ ACTOR=(
 ROLLOUT=(
     actor_rollout_ref.rollout.name=vllm
     actor_rollout_ref.rollout.tensor_model_parallel_size="${ROLLOUT_TP}"
-    actor_rollout_ref.rollout.expert_parallel_size="${ROLLOUT_TP}"
+    # Keep full-token routing visible to the V2 R3 capturer on Ascend.
+    actor_rollout_ref.rollout.expert_parallel_size=1
     actor_rollout_ref.rollout.n="${ROLLOUT_N}"
     actor_rollout_ref.rollout.gpu_memory_utilization="${ROLLOUT_GPU_MEM_UTIL}"
     actor_rollout_ref.rollout.max_num_seqs="${ROLLOUT_MAX_NUM_SEQS}"
@@ -123,7 +129,7 @@ ROLLOUT=(
     actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=True
     actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=24576
     actor_rollout_ref.rollout.calculate_log_probs=True
-    actor_rollout_ref.rollout.disable_log_stats=False
+    actor_rollout_ref.rollout.enable_rollout_routing_replay=True
     ++actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_mode=FULL_DECODE_ONLY
 )
 
@@ -155,6 +161,8 @@ TRAINER=(
 )
 
 RAY=(
+    # vLLM-Ascend captures expert indices for R3 on Model Runner V2.
+    '++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_USE_V2_MODEL_RUNNER="1"'
     "++ray_kwargs.ray_init.runtime_env.env_vars.TASK_QUEUE_ENABLE=\"${TASK_QUEUE_ENABLE}\""
     "++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_ASCEND_TASK_QUEUE_ENABLE=\"${VLLM_ASCEND_TASK_QUEUE_ENABLE}\""
 )
