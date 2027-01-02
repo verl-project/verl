@@ -572,6 +572,86 @@ def test_ascend_weight_reload_adapts_e8m0_scale_loaders(monkeypatch, direct):
     assert layerwise_mod._get_original_loader is orig_get_original
 
 
+@pytest.mark.parametrize("split", [False, True])
+def test_ascend_direct_mxfp4_materializes_before_wrapping_e8m0_loaders(monkeypatch, split):
+    """Direct MXFP4 reload must materialize parameters before wrapping E8M0 weight loaders."""
+    e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
+    if e8m0_dtype is None:
+        pytest.skip("PyTorch build does not support float8_e8m0fnu")
+
+    _install_fake_reload(monkeypatch, [], is_npu=True, direct=True)
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.device = torch.device("cpu")
+    layer = torch.nn.Module()
+    worker.model_runner = _FakeModelRunner(layer)
+    worker.model_runner.vllm_config.model_config = object()
+    worker.model_runner.vllm_config.quant_config = object()
+    shapes = {"weight": (2, 4), "weight_scale": (2, 2)}
+    layer._mxfp4_original_shapes = shapes
+
+    seen: list[tuple[torch.dtype, torch.dtype]] = []
+
+    def strict_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+        seen.append((param.dtype, loaded_weight.dtype))
+        assert param.dtype == loaded_weight.dtype
+        param.data.view(torch.uint8).copy_(loaded_weight.view(torch.uint8))
+
+    def materialize(spec):
+        name, shape = spec
+        if name == "weight_scale":
+            tensor = torch.zeros(shape, dtype=torch.uint8).view(e8m0_dtype)
+        else:
+            tensor = torch.zeros(shape, dtype=torch.float32)
+        param = torch.nn.Parameter(tensor, requires_grad=False)
+        param.weight_loader = strict_loader
+        return param
+
+    def repack(module):
+        module.weight.data = module.weight.data.clone().T
+        module.weight_scale.data = module.weight_scale.data.view(torch.uint8).clone().view(e8m0_dtype)
+        if split:
+            for name in shapes:
+                raw = getattr(module, name)
+                if raw.dtype == e8m0_dtype:
+                    items = [v.clone().view(e8m0_dtype) for v in raw.view(torch.uint8).unbind()]
+                else:
+                    items = [v.clone() for v in raw.unbind()]
+                setattr(module, name + "_list", items)
+                delattr(module, name)
+        module._mxfp4_transformed = True
+
+    layer.quant_method = types.SimpleNamespace(process_weights_after_loading=repack)
+    layer._mxfp4_transformed = False
+    for name, shape in shapes.items():
+        setattr(layer, name, materialize((name, shape)))
+    repack(layer)
+    original = {name: getattr(layer, name) for name in (["weight_list", "weight_scale_list"] if split else shapes)}
+
+    meta_specs = {name: (name, shape) for name, shape in shapes.items()}
+    info = types.SimpleNamespace(restore_device=worker.device, restore_metadata=(meta_specs, {}))
+    prefix = "vllm.model_executor.model_loader.reload"
+    monkeypatch.setitem(sys.modules, prefix + ".layerwise", types.SimpleNamespace(get_layerwise_info=lambda _: info))
+    monkeypatch.setitem(sys.modules, prefix + ".meta", types.SimpleNamespace(materialize_meta_tensor=materialize))
+    monkeypatch.setitem(sys.modules, prefix + ".sanitize", types.SimpleNamespace(restore_layer_refs=lambda t, _: t))
+    monkeypatch.setattr(
+        sys.modules[prefix], "finish_reload", lambda mod, *_: mod.quant_method.process_weights_after_loading(mod)
+    )
+
+    u8_scales = torch.tensor([[120, 127], [130, 131]], dtype=torch.uint8)
+    materialized_scale = None
+    with worker._weight_reload_context():
+        materialized_scale = layer.weight_scale
+        materialized_scale.weight_loader(materialized_scale, u8_scales)
+
+    assert seen == [(e8m0_dtype, e8m0_dtype)]
+    assert materialized_scale.weight_loader is strict_loader
+    if split:
+        got = torch.stack([t.view(torch.uint8) for t in original["weight_scale_list"]])
+    else:
+        got = original["weight_scale"].view(torch.uint8)
+    assert torch.equal(got, u8_scales)
+
+
 @pytest.mark.parametrize("is_npu", [False, True])
 def test_weight_reload_context_rejects_dynamic_eplb(monkeypatch, is_npu):
     events = []
