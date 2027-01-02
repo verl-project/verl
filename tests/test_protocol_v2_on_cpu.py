@@ -1173,3 +1173,61 @@ def test_contiguous():
     # consolidate() also handles non-contiguous tensors directly in tensordict >= 0.14
     data_direct_cons = copy.deepcopy(data).consolidate()
     tu.assert_tensordict_eq(data_direct_cons, data)
+
+
+@pytest.mark.parametrize("select", [tu.get_keys, tu.pop_keys])
+def test_select_keys_preserves_batch(select):
+    data = tu.TensorDict({"obs": torch.ones(2, 3, 4)}, batch_size=[2, 3], names=["row", "step"], device="cpu")
+    data.set_non_tensor("seed", 17)
+    for keys in ([], ["seed"], ["obs"]):
+        result = select(data, iter(keys))
+        assert result.batch_size == data.batch_size
+        assert result.names == data.names
+        assert result.device == data.device
+        if "seed" in keys:
+            assert result["seed"] == 17
+
+
+@pytest.mark.parametrize("keys", [["obs", "missing"], ["obs", "obs"]])
+def test_pop_keys_validates_before_removal(keys):
+    data = tu.get_tensordict({"obs": torch.arange(3)})
+    with pytest.raises(KeyError):
+        tu.pop_keys(data, keys)
+    assert "obs" in data.keys()
+
+
+def test_tensordict_eq_checks_shapes():
+    data = tu.TensorDict({"x": torch.ones(2, 1)}, [2])
+    with pytest.raises(AssertionError):
+        tu.assert_tensordict_eq(data, tu.TensorDict({"x": torch.ones(2, 3)}, [2]))
+    with pytest.raises(AssertionError):
+        tu.assert_tensordict_eq(data, tu.TensorDict({"x": data["x"]}, [2, 1]))
+
+
+@pytest.mark.parametrize("indices", [[], torch.empty(0, dtype=torch.long), [False, False]])
+@pytest.mark.parametrize("ragged_dim", [1, 2])
+def test_empty_row_selection(indices, ragged_dim):
+    rows = [torch.ones(2, n) for n in (3, 5)]
+    if ragged_dim == 1:
+        rows = [row.T for row in rows]
+    nested = tu.nested_tensor_from_tensor_list(rows, ragged_idx=ragged_dim)
+    data = tu.get_tensordict({"pos": nested, "ids": torch.arange(2), "labels": ["a", "b"]})
+    result = tu.index_select_tensor_dict(data, indices)
+    assert result.batch_size == (0,)
+    assert result["ids"].numel() == 0
+    assert result["pos"].offsets().tolist() == [0]
+    assert result["pos"].values().size(ragged_dim - 1) == 0
+    assert result["pos"].values().size(2 - ragged_dim) == 2
+    assert tu.get(result, "labels") == []
+
+
+def test_row_mask_aligns_nested_and_dense():
+    rows = [torch.arange(n) for n in (2, 3, 4)]
+    nested = tu.nested_tensor_from_tensor_list(rows)
+    data = tu.get_tensordict({"obs": nested, "ids": torch.arange(3), "labels": ["a", "b", "c"]})
+    result = tu.index_select_tensor_dict(data, torch.tensor([True, False, True]))
+    assert result["ids"].tolist() == [0, 2]
+    assert tu.get(result, "labels") == ["a", "c"]
+    assert [row.tolist() for row in result["obs"].unbind()] == [[0, 1], [0, 1, 2, 3]]
+    with pytest.raises(IndexError):
+        tu.index_select_tensor_dict(data, [True, False])
