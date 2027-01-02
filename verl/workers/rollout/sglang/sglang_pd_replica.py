@@ -19,7 +19,7 @@ import logging
 import os
 import uuid
 from dataclasses import replace as _dc_replace
-from typing import Optional
+from typing import Any, Optional
 
 import ray
 from omegaconf import DictConfig
@@ -186,6 +186,22 @@ class SGLangPDReplica(SGLangReplica):
             f"decodes=[{', '.join(self._decode_server_addresses)}], "
             f"bootstrap_port={self._bootstrap_port}"
         )
+
+    def get_metrics_server_endpoints(self) -> list[tuple[str, dict[str, Any]]]:
+        """Scrape both PD roles while keeping request routing on the prefill server."""
+        if self._prefill_server_address is None or len(self._decode_server_addresses) != self._n_decode:
+            raise RuntimeError("SGLang PD metrics endpoints are not ready")
+        endpoints = [
+            (
+                self._prefill_server_address,
+                {"replica": f"{self.replica_rank}-prefill", "pd_role": "prefill", "pd_index": 0},
+            )
+        ]
+        for index, address in enumerate(self._decode_server_addresses):
+            endpoints.append(
+                (address, {"replica": f"{self.replica_rank}-decode{index}", "pd_role": "decode", "pd_index": index})
+            )
+        return endpoints
 
     async def _release_bootstrap_port(self, worker, reservation_id: str, *, raise_on_failure: bool) -> None:
         """Give the bootstrap port back that ``launch_servers`` reserved on ``worker``.
