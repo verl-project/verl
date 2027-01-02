@@ -1165,3 +1165,531 @@ def test_active_only_connect_and_pipelined_multibatch_compiled_scatter_end_to_en
                 e.close()
 
     asyncio.run(_run())
+
+
+def test_stream_flow_concurrent_ready_ring_backpressure():
+    """Concurrent wait_ready(2,3,4,0,1) under a 2-slot ring must never deadlock on lower windows."""
+    from verl.checkpoint_engine.sharded_p2p.flow import StreamInitiatorFlow, StreamTargetFlow
+
+    num_buffers = 2
+    num_windows = 5
+
+    async def _run():
+        target = StreamTargetFlow(bind_ip="127.0.0.1", timeout=3.0)
+        initiator = StreamInitiatorFlow("reader-ring", timeout=3.0)
+        try:
+            initiator.connect({0: target.addr})
+            await initiator.send_join(1)
+            readers = await target.wait_join(1, num_readers=1)
+            assert len(readers) == 1
+
+            consumed_order: list[int] = []
+
+            async def _waiter(wid: int) -> None:
+                await initiator.wait_ready(1, wid, [0])
+                await initiator.send_consumed(1, wid, [0])
+                consumed_order.append(wid)
+
+            # Register adverse order: higher windows beyond ring depth start waiting before windows 0/1.
+            waiters = [asyncio.create_task(_waiter(wid)) for wid in (2, 3, 4, 0, 1)]
+            await asyncio.sleep(0)
+
+            async def _publisher() -> None:
+                for wid in range(num_windows):
+                    if wid >= num_buffers:
+                        await target.wait_consumed(1, wid - num_buffers, num_readers=1)
+                    await target.broadcast_ready(1, wid, readers)
+                for wid in range(num_windows - num_buffers, num_windows):
+                    await target.wait_consumed(1, wid, num_readers=1)
+
+            await asyncio.wait_for(asyncio.gather(_publisher(), *waiters), timeout=5.0)
+            assert sorted(consumed_order) == list(range(num_windows))
+            assert initiator._pending_recvs == {}
+        finally:
+            initiator.close()
+            target.close()
+
+    asyncio.run(_run())
+
+
+def test_stream_flow_cancel_and_timeout_handoff():
+    """Shared recv future preserves completed READY on cancel and hands off cleanly across cancels/timeouts."""
+    import pickle
+
+    from verl.checkpoint_engine.sharded_p2p.flow import StreamInitiatorFlow
+
+    # 1) Cancel-after-recv-completion must preserve the dequeued READY message (with and without sibling waiter).
+    for with_sibling in (False, True):
+
+        async def _run_cancel_after_complete(_with_sibling: bool = with_sibling):
+            flow = StreamInitiatorFlow("reader-cap", timeout=2.0)
+            loop = asyncio.get_running_loop()
+            recv_calls = 0
+            f1 = loop.create_future()
+
+            def _recv():
+                nonlocal recv_calls
+                recv_calls += 1
+                if recv_calls == 1:
+                    return f1
+                raise AssertionError("unexpected second recv_multipart() after READY was already delivered")
+
+            flow._sockets[0] = SimpleNamespace(recv_multipart=_recv, closed=True)
+            t_cancel = asyncio.create_task(flow.wait_ready(1, 0, [0]))
+            t_sibling = asyncio.create_task(flow.wait_ready(1, 0, [0])) if _with_sibling else None
+            await asyncio.sleep(0)
+            assert recv_calls == 1
+
+            # Deliver result and cancel t_cancel in the same event-loop turn before t_cancel resumes.
+            f1.set_result([pickle.dumps(("READY", 1, 0))])
+            t_cancel.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t_cancel
+
+            if t_sibling is not None:
+                await t_sibling
+            # Subsequent wait for the same READY must hit cache without issuing a second recv.
+            await flow.wait_ready(1, 0, [0])
+            assert recv_calls == 1
+            assert flow._pending_recvs == {}
+
+        asyncio.run(_run_cancel_after_complete())
+
+    # 2) Timeout of one waiter + cancellation of another leaves survivor intact;
+    #    cancelling the last waiter cancels the underlying receive future cleanly.
+    async def _run_handoff_and_last_cleanup():
+        flow = StreamInitiatorFlow("reader-handoff", timeout=2.0)
+        loop = asyncio.get_running_loop()
+        futures: list[asyncio.Future] = []
+
+        def _recv():
+            fut = loop.create_future()
+            futures.append(fut)
+            return fut
+
+        flow._sockets[0] = SimpleNamespace(recv_multipart=_recv, closed=True)
+        t_short = asyncio.create_task(flow._wait_one_ready(0, 1, 2, timeout=0.03))
+        t_cancel = asyncio.create_task(flow._wait_one_ready(0, 1, 3, timeout=2.0))
+        t_survive = asyncio.create_task(flow._wait_one_ready(0, 1, 0, timeout=2.0))
+        await asyncio.sleep(0)
+        assert len(futures) == 1
+
+        t_cancel.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_cancel
+        with pytest.raises(TimeoutError, match=r"READY\(session=1, window=2\) from trainer 0"):
+            await t_short
+
+        # Shared receive must still be alive for t_survive.
+        assert not futures[0].cancelled()
+        futures[0].set_result([pickle.dumps(("READY", 1, 0))])
+        await t_survive
+        assert flow._pending_recvs == {}
+
+        # Last-waiter cancellation must cancel and clear the pending receive future.
+        t_lone = asyncio.create_task(flow.wait_ready(1, 9, [0]))
+        await asyncio.sleep(0)
+        assert len(futures) == 2 and not futures[1].done()
+        t_lone.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_lone
+        assert futures[1].cancelled()
+        assert flow._pending_recvs == {}
+
+    asyncio.run(_run_handoff_and_last_cleanup())
+
+
+def test_stream_flow_error_disconnect_and_multi_loop():
+    """Shared recv propagates ZMQError to all waiters, handles disconnect, and survives multiple asyncio.run() loops."""
+    import zmq
+
+    from verl.checkpoint_engine.sharded_p2p.flow import StreamInitiatorFlow, StreamTargetFlow
+
+    # 1) ZMQError propagates to every attached waiter with no unobserved Future exceptions.
+    async def _run_zmq_error():
+        unhandled: list[dict] = []
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _loop, ctx: unhandled.append(ctx))
+
+        flow = StreamInitiatorFlow("reader-err", timeout=2.0)
+        fut = loop.create_future()
+        flow._sockets[0] = SimpleNamespace(recv_multipart=lambda: fut, closed=True)
+        t1 = asyncio.create_task(flow.wait_ready(1, 0, [0]))
+        t2 = asyncio.create_task(flow.wait_ready(1, 1, [0]))
+        await asyncio.sleep(0)
+        fut.set_exception(zmq.ZMQError(zmq.ETERM))
+        for t in (t1, t2):
+            with pytest.raises(zmq.ZMQError):
+                await t
+        assert flow._pending_recvs == {}
+        assert unhandled == []
+
+    asyncio.run(_run_zmq_error())
+
+    # 2) Disconnect during active wait terminates waiters cleanly, and objects survive multiple asyncio.run() loops.
+    target1 = StreamTargetFlow(bind_ip="127.0.0.1", timeout=3.0)
+    target2 = StreamTargetFlow(bind_ip="127.0.0.1", timeout=3.0)
+    initiator = StreamInitiatorFlow("reader-loops", timeout=3.0)
+    try:
+        initiator.connect({0: target1.addr})
+
+        async def _run_disconnect():
+            t = asyncio.create_task(initiator.wait_ready(1, 0, [0]))
+            await asyncio.sleep(0)
+            initiator._disconnect_one(0)
+            with pytest.raises(ConnectionError):
+                await t
+            assert initiator._pending_recvs == {}
+
+        asyncio.run(_run_disconnect())
+
+        # Reconnect synchronously to a new target address and reuse across two separate asyncio.run() loops.
+        initiator.connect({0: target2.addr})
+        for session_id in (10, 11):
+
+            async def _run_session(_sid: int = session_id):
+                await initiator.send_join(_sid)
+                readers = await target2.wait_join(_sid, num_readers=1)
+                w1 = asyncio.create_task(initiator.wait_ready(_sid, 1, [0]))
+                w0 = asyncio.create_task(initiator.wait_ready(_sid, 0, [0]))
+                await asyncio.sleep(0)
+                await target2.broadcast_ready(_sid, 0, readers)
+                await w0
+                await initiator.send_consumed(_sid, 0, [0])
+                await target2.wait_consumed(_sid, 0, num_readers=1)
+                await target2.broadcast_ready(_sid, 1, readers)
+                await w1
+                await initiator.send_consumed(_sid, 1, [0])
+                await target2.wait_consumed(_sid, 1, num_readers=1)
+                initiator.clear_session(_sid)
+                target2.clear_session(_sid)
+                assert initiator._pending_recvs == {}
+
+            asyncio.run(_run_session())
+    finally:
+        initiator.close()
+        target1.close()
+        target2.close()
+
+
+@pytest.mark.parametrize(("num_buffers", "recv_buffers"), [(1, 3), (2, 4)])
+def test_stream_puller_pipeline_deeper_than_publisher_ring(num_buffers: int, recv_buffers: int):
+    """Pipelined pull_stream with recv_buffers > num_buffers (no idle windows) must never deadlock."""
+    from verl.checkpoint_engine.sharded_p2p.installer import WeightInstaller
+    from verl.checkpoint_engine.sharded_p2p.publisher import StreamPublisher
+    from verl.checkpoint_engine.sharded_p2p.puller import StreamPuller
+
+    torch.manual_seed(13)
+    # 8 tensors x 256 bytes with bucket_size=256 forces 8 full windows with zero idle windows.
+    tensors = {f"w{i}": torch.randn((8, 8), dtype=torch.float32) for i in range(8)}
+    groups = [
+        ExportGroup(f"g{i}", (HFShardMeta(f"w{i}", (8, 8), torch.float32, (0, 0), (8, 8)),), collective=False)
+        for i in range(8)
+    ]
+    windows = ShardedP2PCheckpointEngine.compile_plan([groups], bucket_size=256)
+    assert len(windows) == 8
+
+    class _Src(HFShardSource):
+        def plan(self, *, force_replan: bool = False):
+            return groups
+
+        def iter_shards(self):
+            return iter(())
+
+        def iter_groups(self):
+            for i in range(8):
+                yield f"g{i}", ((f"w{i}", tensors[f"w{i}"], groups[i].metas[0]),)
+
+    pub = StreamPublisher(bucket_size=256, num_buffers=num_buffers, device="cpu", p2p_backend="loopback", timeout=5.0)
+    puller = StreamPuller(bucket_size=256, recv_buffers=recv_buffers, device="cpu", p2p_backend="loopback", timeout=5.0)
+    try:
+        meta = pub.prepare(rank=0)
+        puller.prepare()
+        puller.connect_targets([meta], [(w.window_id, w.layouts) for w in windows], plan_id="deep-pipe")
+
+        dst = {k: torch.zeros_like(v) for k, v in tensors.items()}
+        bs = BoxSource()
+        bs.plans = {k: Scatter((ScatterTarget(box=((0, 0), (8, 8)), dst=t),)) for k, t in dst.items()}
+
+        async def _run():
+            installer = WeightInstaller(
+                bs,
+                on_fallback=lambda ws: (_ for _ in ()).throw(AssertionError(f"unexpected fallback {ws}")),
+                device="cpu",
+            )
+            await asyncio.wait_for(
+                asyncio.gather(
+                    pub.publish_stream(source=_Src(), windows=windows, rank=0, session_id=1, num_readers=1),
+                    puller.pull_stream(session_id=1, installer=installer, box_source=bs),
+                ),
+                timeout=10.0,
+            )
+
+        asyncio.run(_run())
+        for k, expected in tensors.items():
+            torch.testing.assert_close(dst[k], expected, rtol=0, atol=0)
+    finally:
+        puller.close()
+        pub.close()
+
+
+@pytest.mark.parametrize("recv_buffers", [1, 2, 4])
+def test_stream_puller_pp_idle_windows_loopback(recv_buffers: int):
+    """PP-like asymmetric idle windows across 2 publishers (num_buffers=2) complete cleanly with READY->CONSUMED."""
+    from verl.checkpoint_engine.sharded_p2p.installer import WeightInstaller
+    from verl.checkpoint_engine.sharded_p2p.publisher import StreamPublisher
+    from verl.checkpoint_engine.sharded_p2p.puller import StreamPuller
+
+    # 8 paired collective groups: pub 0 owns g0..g3, pub 1 owns g4..g7.
+    # g3 (pub 0) and g4 (pub 1) fit in the same window, yielding 7 windows:
+    # windows 0..2 have pub 1 idle, window 3 has both active, windows 4..6 have pub 0 idle.
+    r0_groups: list[ExportGroup] = []
+    r1_groups: list[ExportGroup] = []
+    for i in range(8):
+        meta = HFShardMeta(f"layer.{i}.w", (8, 8), torch.float32, (0, 0), (8, 8))
+        if i < 4:
+            r0_groups.append(ExportGroup(f"g{i}", (meta,), collective=True))
+            r1_groups.append(ExportGroup(f"g{i}", (), collective=True))
+        else:
+            r0_groups.append(ExportGroup(f"g{i}", (), collective=True))
+            r1_groups.append(ExportGroup(f"g{i}", (meta,), collective=True))
+
+    windows = ShardedP2PCheckpointEngine.compile_plan([r0_groups, r1_groups], bucket_size=256)
+    num_windows = len(windows)
+    assert num_windows == 7
+    # Verify the compiled schedule genuinely creates >=3 idle windows (> num_buffers=2) on both publishers.
+    assert sum(len(w.pack_items[1]) == 0 for w in windows) == 3
+    assert sum(len(w.pack_items[0]) == 0 for w in windows) == 3
+
+    pubs = [
+        StreamPublisher(bucket_size=256, num_buffers=2, device="cpu", p2p_backend="loopback", timeout=5.0)
+        for _ in range(2)
+    ]
+    puller = StreamPuller(bucket_size=256, recv_buffers=recv_buffers, device="cpu", p2p_backend="loopback", timeout=5.0)
+    try:
+        metas = [pub.prepare(rank=r) for r, pub in enumerate(pubs)]
+        puller.prepare()
+        puller.connect_targets(metas, [(w.window_id, w.layouts) for w in windows], plan_id="pp-idle")
+
+        # Instrument send_consumed to assert READY always precedes CONSUMED and each (pub, wid) acks once.
+        orig_send_consumed = puller._flow.send_consumed
+        ack_counts: dict[tuple[int, int, int], int] = {}
+
+        async def _checked_send_consumed(session_id: int, window_id: int, trainer_ranks=None):
+            for r in trainer_ranks or list(puller._flow._sockets):
+                assert window_id in puller._flow._ready[(r, session_id)], (
+                    f"CONSUMED({r}, {window_id}) sent before READY"
+                )
+                key = (session_id, r, window_id)
+                ack_counts[key] = ack_counts.get(key, 0) + 1
+            await orig_send_consumed(session_id, window_id, trainer_ranks)
+
+        puller._flow.send_consumed = _checked_send_consumed
+
+        for session_id in (1, 2):
+            torch.manual_seed(100 + session_id)
+            tensors = {f"layer.{i}.w": torch.randn((8, 8), dtype=torch.float32) for i in range(8)}
+
+            class _StageSrc(HFShardSource):
+                def __init__(self, groups_for_rank: list[ExportGroup], stage_tensors: dict[str, torch.Tensor]):
+                    self._groups = groups_for_rank
+                    self._tensors = stage_tensors
+
+                def plan(self, *, force_replan: bool = False):
+                    return self._groups
+
+                def iter_shards(self):
+                    return iter(())
+
+                def iter_groups(self):
+                    for g in self._groups:
+                        if g.metas:
+                            m = g.metas[0]
+                            yield g.src_name, ((m.name, self._tensors[m.name], m),)
+                        else:
+                            yield g.src_name, ()
+
+            dst = {k: torch.zeros_like(v) for k, v in tensors.items()}
+            bs = BoxSource()
+            bs.plans = {k: Scatter((ScatterTarget(box=((0, 0), (8, 8)), dst=t),)) for k, t in dst.items()}
+
+            async def _run(_sid: int = session_id, _bs: BoxSource = bs, _tensors: dict[str, torch.Tensor] = tensors):
+                installer = WeightInstaller(
+                    _bs,
+                    on_fallback=lambda ws: (_ for _ in ()).throw(AssertionError(f"unexpected fallback {ws}")),
+                    device="cpu",
+                )
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        pubs[0].publish_stream(
+                            source=_StageSrc(r0_groups, _tensors),
+                            windows=windows,
+                            rank=0,
+                            session_id=_sid,
+                            num_readers=1,
+                        ),
+                        pubs[1].publish_stream(
+                            source=_StageSrc(r1_groups, _tensors),
+                            windows=windows,
+                            rank=1,
+                            session_id=_sid,
+                            num_readers=1,
+                        ),
+                        puller.pull_stream(session_id=_sid, installer=installer, box_source=_bs),
+                    ),
+                    timeout=10.0,
+                )
+
+            asyncio.run(_run())
+            for k, expected in tensors.items():
+                torch.testing.assert_close(dst[k], expected, rtol=0, atol=0)
+            for r in (0, 1):
+                for wid in range(num_windows):
+                    assert ack_counts[(session_id, r, wid)] == 1
+    finally:
+        puller.close()
+        for pub in pubs:
+            pub.close()
+
+
+@pytest.mark.parametrize("recv_buffers", [2, 4])
+def test_stream_puller_skip_failure_fails_fast_and_progress_timeout(recv_buffers: int):
+    """Skip worker error cancels blocked RDMA immediately; both active and idle waits use progress-based timeouts."""
+    import time
+
+    from verl.checkpoint_engine.sharded_p2p.installer import WeightInstaller
+    from verl.checkpoint_engine.sharded_p2p.publisher import StreamPublisher
+    from verl.checkpoint_engine.sharded_p2p.puller import StreamPuller
+
+    # 6 paired groups: pub 0 owns g0..g3, pub 1 owns g4..g5 -> 5 windows where pub 0 is active on 0..3
+    # and idle ONLY on the final window 4 (g5).
+    r0_groups = [
+        ExportGroup(f"g{i}", (HFShardMeta(f"w{i}", (8, 8), torch.float32, (0, 0), (8, 8)),), collective=True)
+        for i in range(4)
+    ] + [ExportGroup("g4", (), collective=True), ExportGroup("g5", (), collective=True)]
+    r1_groups = [ExportGroup(f"g{i}", (), collective=True) for i in range(4)] + [
+        ExportGroup("g4", (HFShardMeta("w4", (8, 8), torch.float32, (0, 0), (8, 8)),), collective=True),
+        ExportGroup("g5", (HFShardMeta("w5", (8, 8), torch.float32, (0, 0), (8, 8)),), collective=True),
+    ]
+    windows = ShardedP2PCheckpointEngine.compile_plan([r0_groups, r1_groups], bucket_size=256)
+    assert len(windows) == 5
+    assert len(windows[-1].pack_items[0]) == 0 and len(windows[-1].pack_items[1]) > 0
+
+    # 1) Both primed active reads (recv_buffers=4) and late idle windows succeed when each window
+    #    progresses within timeout, even though total stream duration exceeds a single timeout interval.
+    pubs = [
+        StreamPublisher(bucket_size=256, num_buffers=2, device="cpu", p2p_backend="loopback", timeout=0.6)
+        for _ in range(2)
+    ]
+    puller = StreamPuller(bucket_size=256, recv_buffers=recv_buffers, device="cpu", p2p_backend="loopback", timeout=0.6)
+    try:
+        metas = [pub.prepare(rank=r) for r, pub in enumerate(pubs)]
+        puller.prepare()
+        puller.connect_targets(metas, [(w.window_id, w.layouts) for w in windows], plan_id="late-idle")
+
+        tensors = {f"w{i}": torch.full((8, 8), float(i + 1), dtype=torch.float32) for i in range(6)}
+
+        class _SlowSrc(HFShardSource):
+            def __init__(self, groups_for_rank: list[ExportGroup]):
+                self._groups = groups_for_rank
+
+            def plan(self, *, force_replan: bool = False):
+                return self._groups
+
+            def iter_shards(self):
+                return iter(())
+
+            def iter_groups(self):
+                for g in self._groups:
+                    # 6 * 0.14s = 0.84s > 0.6s single timeout, while per-window <= 0.28s < 0.6s.
+                    time.sleep(0.14)
+                    if g.metas:
+                        m = g.metas[0]
+                        yield g.src_name, ((m.name, tensors[m.name], m),)
+                    else:
+                        yield g.src_name, ()
+
+        dst = {k: torch.zeros_like(v) for k, v in tensors.items()}
+        bs = BoxSource()
+        bs.plans = {k: Scatter((ScatterTarget(box=((0, 0), (8, 8)), dst=t),)) for k, t in dst.items()}
+
+        # Run slow publishers in worker threads so blocking pack time does not starve the puller's event loop.
+        async def _run_progress_timeout():
+            installer = WeightInstaller(
+                bs,
+                on_fallback=lambda ws: (_ for _ in ()).throw(AssertionError(f"unexpected fallback {ws}")),
+                device="cpu",
+            )
+            await asyncio.wait_for(
+                asyncio.gather(
+                    asyncio.to_thread(
+                        asyncio.run,
+                        pubs[0].publish_stream(
+                            source=_SlowSrc(r0_groups), windows=windows, rank=0, session_id=1, num_readers=1
+                        ),
+                    ),
+                    asyncio.to_thread(
+                        asyncio.run,
+                        pubs[1].publish_stream(
+                            source=_SlowSrc(r1_groups), windows=windows, rank=1, session_id=1, num_readers=1
+                        ),
+                    ),
+                    puller.pull_stream(session_id=1, installer=installer, box_source=bs),
+                ),
+                timeout=5.0,
+            )
+
+        asyncio.run(_run_progress_timeout())
+        for k, expected in tensors.items():
+            torch.testing.assert_close(dst[k], expected, rtol=0, atol=0)
+
+        # 2) Skip worker failure must fail fast and cancel an indefinitely blocked active RDMA read.
+        async def _run_skip_fail_fast():
+            read_started = asyncio.Event()
+            read_cancelled = False
+
+            async def _fake_wait_ready(session_id: int, window_id: int, trainer_ranks=None):
+                ranks = trainer_ranks or []
+                if ranks == [1]:
+                    await read_started.wait()
+                    raise RuntimeError("skip worker boom")
+                return
+
+            async def _blocked_read_ranges(_mem, _region, _ranges):
+                nonlocal read_cancelled
+                read_started.set()
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    read_cancelled = True
+                    raise
+
+            orig_wait_ready = puller._flow.wait_ready
+            orig_send_join = puller._flow.send_join
+            orig_read_ranges = puller._p2p.read_ranges
+            try:
+                puller._flow.wait_ready = _fake_wait_ready
+                puller._flow.send_join = lambda _sid: asyncio.sleep(0)
+                puller._p2p.read_ranges = _blocked_read_ranges
+                installer = WeightInstaller(
+                    bs,
+                    on_fallback=lambda ws: (_ for _ in ()).throw(AssertionError(f"unexpected fallback {ws}")),
+                    device="cpu",
+                )
+                with pytest.raises(RuntimeError, match="skip worker boom"):
+                    await asyncio.wait_for(
+                        puller.pull_stream(session_id=2, installer=installer, box_source=bs),
+                        timeout=2.0,
+                    )
+                assert read_cancelled is True
+                assert puller._peer_info_by_rank == {}
+            finally:
+                puller._flow.wait_ready = orig_wait_ready
+                puller._flow.send_join = orig_send_join
+                puller._p2p.read_ranges = orig_read_ranges
+
+        asyncio.run(_run_skip_fail_fast())
+    finally:
+        puller.close()
+        for pub in pubs:
+            pub.close()

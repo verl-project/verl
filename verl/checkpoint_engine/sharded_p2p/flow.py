@@ -32,6 +32,7 @@ import pickle
 import time
 from collections import defaultdict
 from collections.abc import Awaitable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import zmq
@@ -164,6 +165,12 @@ class StreamTargetFlow:
         self._consumed.clear()
 
 
+@dataclass
+class _PendingRecv:
+    future: asyncio.Future[list[bytes]]
+    waiters: int = 0
+
+
 class StreamInitiatorFlow:
     """Rollout-side ZMQ ``DEALER`` pool (one per publishing trainer; binds zero ports)."""
 
@@ -172,7 +179,7 @@ class StreamInitiatorFlow:
         self.timeout = float(timeout)
         self._sockets: dict[int, zmq.asyncio.Socket] = {}
         self._addrs: dict[int, str] = {}
-        self._recv_locks: dict[int, asyncio.Lock] = {}
+        self._pending_recvs: dict[int, _PendingRecv] = {}
         # (trainer_rank, session_id) -> set of received ready window_ids
         self._ready: dict[tuple[int, int], set[int]] = defaultdict(set)
 
@@ -199,45 +206,90 @@ class StreamInitiatorFlow:
 
     def _disconnect_one(self, rank: int) -> None:
         self._addrs.pop(rank, None)
-        self._recv_locks.pop(rank, None)
+        pending = self._pending_recvs.pop(rank, None)
+        if pending is not None:
+            future = pending.future
+            if not future.cancel() and not future.cancelled():
+                future.exception()
+        for key in [k for k in self._ready if k[0] == rank]:
+            self._ready.pop(key, None)
         sock = self._sockets.pop(rank, None)
         if sock is not None and not sock.closed:
             sock.close(linger=0)
+
+    def _release_recv(self, rank: int, pending: _PendingRecv) -> None:
+        pending.waiters -= 1
+        future = pending.future
+
+        if self._pending_recvs.get(rank) is not pending:
+            return
+        if pending.waiters and not future.done():
+            return
+
+        del self._pending_recvs[rank]
+
+        if not future.done():
+            future.cancel()
+            return
+        if future.cancelled() or future.exception() is not None:
+            return
+
+        # A completed recv has already dequeued the message from ZMQ; record it even if this
+        # waiter is being cancelled so sibling or subsequent waiters never lose READY signals.
+        kind, msg_session, msg_window = pickle.loads(future.result()[-1])
+        if kind == "READY":
+            self._ready[(rank, int(msg_session))].add(int(msg_window))
+        else:
+            logger.warning("StreamInitiatorFlow ignoring unknown message kind %r", kind)
 
     async def send_join(self, session_id: int) -> None:
         payload = pickle.dumps(("JOIN", int(session_id), self.reader_id))
         for sock in self._sockets.values():
             await sock.send_multipart([payload])
 
-    async def _wait_one_ready(self, rank: int, session_id: int, window_id: int, deadline: float) -> None:
+    async def _wait_one_ready(self, rank: int, session_id: int, window_id: int, timeout: float | None = None) -> None:
         key = (rank, int(session_id))
-        if window_id in self._ready[key]:
-            return
         sock = self._sockets[rank]
-        lock = self._recv_locks.get(rank)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._recv_locks[rank] = lock
+        step_timeout = self.timeout if timeout is None else timeout
+        deadline = time.monotonic() + step_timeout
         while window_id not in self._ready[key]:
-            async with lock:
-                if window_id in self._ready[key]:
-                    return
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(
-                        f"StreamInitiatorFlow({self.reader_id}) timed out waiting for READY(session={session_id}, "
-                        f"window={window_id}) from trainer {rank}"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"StreamInitiatorFlow({self.reader_id}) timed out waiting for READY(session={session_id}, "
+                    f"window={window_id}) from trainer {rank}"
+                )
+            pending = self._pending_recvs.get(rank)
+            if pending is None:
+                pending = _PendingRecv(asyncio.ensure_future(sock.recv_multipart()))
+                self._pending_recvs[rank] = pending
+            pending.waiters += 1
+            future = pending.future
+            prev_ready = len(self._ready[key])
+            try:
+                done, _ = await asyncio.wait((future,), timeout=remaining)
+            finally:
+                self._release_recv(rank, pending)
+
+            if self._sockets.get(rank) is not sock:
+                raise ConnectionError(f"StreamInitiatorFlow({self.reader_id}) lost connection to trainer {rank}")
+
+            if done:
+                if future.cancelled():
+                    raise ConnectionError(
+                        f"StreamInitiatorFlow({self.reader_id}) receive from trainer {rank} was cancelled"
                     )
-                frames = await asyncio.wait_for(sock.recv_multipart(), timeout=remaining)
-                kind, msg_session, msg_window = pickle.loads(frames[-1])
-                if kind == "READY":
-                    self._ready[(rank, int(msg_session))].add(int(msg_window))
+                future.result()
+                if len(self._ready[key]) > prev_ready:
+                    deadline = time.monotonic() + step_timeout
 
     async def wait_ready(self, session_id: int, window_id: int, trainer_ranks: list[int] | None = None) -> None:
         """Wait until every trainer in ``trainer_ranks`` signals ``READY(session_id, window_id)``."""
         ranks = list(self._sockets) if trainer_ranks is None else list(trainer_ranks)
-        deadline = time.monotonic() + self.timeout
-        await gather_fail_fast([self._wait_one_ready(r, session_id, window_id, deadline) for r in ranks])
+        if len(ranks) == 1:
+            await self._wait_one_ready(ranks[0], session_id, window_id)
+            return
+        await gather_fail_fast([self._wait_one_ready(r, session_id, window_id) for r in ranks])
 
     async def send_consumed(self, session_id: int, window_id: int, trainer_ranks: list[int] | None = None) -> None:
         """Notify trainers that this reader finished reading ``window_id``."""

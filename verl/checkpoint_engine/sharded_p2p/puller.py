@@ -389,7 +389,6 @@ class StreamPuller:
 
         pulled_bytes = 0
         descriptors = 0
-        read_s = 0.0
         n_slots = len(self._recv_bufs)
         pipeline = n_slots >= 2
         max_inflight = n_slots if (pipeline and on_batch_installed is None) else 1
@@ -400,7 +399,7 @@ class StreamPuller:
         # without ever blocking on global window barriers or racing across concurrent batches.
         stream_ops: list[tuple[int, ReadBatch, Optional[CompiledBatchInstallPlan]]] = []
         remaining_pub_reads: dict[int, dict[int, int]] = {}
-        idle_pubs_per_window: list[tuple[int, list[int]]] = []
+        idle_publishers: set[int] = set()
 
         for wi, ((wid, _layouts), batches) in enumerate(zip(self._window_layouts, per_window_batches, strict=True)):
             counts: dict[int, int] = defaultdict(int)
@@ -413,15 +412,13 @@ class StreamPuller:
                         pulled_bytes += plan.nbytes
                         descriptors += len(plan.ranges)
             remaining_pub_reads[wid] = counts
-            idle = [pub for pub in trainer_ranks if pub not in counts]
-            if idle:
-                idle_pubs_per_window.append((wid, idle))
+            idle_publishers.update(pub for pub in trainer_ranks if pub not in counts)
 
-        await self._flow.send_join(session_id)
-
-        async def _peer_skip(pub: int, wid: int) -> None:
-            await self._flow.wait_ready(session_id, wid, [pub])
-            await self._flow.send_consumed(session_id, wid, [pub])
+        async def _peer_skip_pub(pub: int) -> None:
+            for wid, counts in remaining_pub_reads.items():
+                await self._flow.wait_ready(session_id, wid, [pub])
+                if pub not in counts:
+                    await self._flow.send_consumed(session_id, wid, [pub])
 
         async def _run_batch_rdma(op_idx: int) -> float:
             wid, batch, _install_plan = stream_ops[op_idx]
@@ -461,63 +458,72 @@ class StreamPuller:
                 await gather_fail_fast(coros)
             return time.perf_counter() - t_read
 
-        inflight: dict[int, asyncio.Task[float]] = {}
-        skip_tasks: list[asyncio.Task[None]] = []
+        async def _run_batches() -> float:
+            inflight: dict[int, asyncio.Task[float]] = {}
+            total_read_s = 0.0
+            try:
+                # Prime up to `max_inflight` concurrent RDMA batches across receive ring slots.
+                for idx in range(min(max_inflight, len(stream_ops))):
+                    inflight[idx] = asyncio.create_task(_run_batch_rdma(idx))
+
+                for op_idx, (_wid, batch, install_plan) in enumerate(stream_ops):
+                    slot = op_idx % n_slots
+                    total_read_s += await inflight[op_idx]
+                    del inflight[op_idx]
+
+                    if install_plan is not None:
+                        if install_plan.fast_copies or install_plan.slow_segments:
+                            installer.install_compiled_batch(
+                                self._recv_bufs[slot],
+                                install_plan,
+                                synchronize=(not pipeline or on_batch_installed is not None),
+                            )
+                            if pipeline and on_batch_installed is None:
+                                ev_dev = (
+                                    installer.device if installer.device.type != "cpu" else self._recv_bufs[slot].device
+                                )
+                                slot_events[slot] = record_device_event(ev_dev)
+                            if on_batch_installed is not None:
+                                await on_batch_installed()
+                    else:
+                        segs = [seg for plan in batch.plans for seg in plan.segments]
+                        if segs:
+                            installer.install_segments(
+                                self._recv_bufs[slot],
+                                segs,
+                                synchronize=(not pipeline or on_batch_installed is not None),
+                            )
+                            if pipeline and on_batch_installed is None:
+                                ev_dev = (
+                                    installer.device if installer.device.type != "cpu" else self._recv_bufs[slot].device
+                                )
+                                slot_events[slot] = record_device_event(ev_dev)
+                            if on_batch_installed is not None:
+                                await on_batch_installed()
+
+                    next_idx = op_idx + max_inflight
+                    if next_idx < len(stream_ops):
+                        inflight[next_idx] = asyncio.create_task(_run_batch_rdma(next_idx))
+
+                return total_read_s
+            finally:
+                tasks = list(inflight.values())
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+
         try:
-            for wid, idle in idle_pubs_per_window:
-                for pub in idle:
-                    skip_tasks.append(asyncio.create_task(_peer_skip(pub, wid)))
-
-            # Prime up to `max_inflight` concurrent RDMA batches across receive ring slots.
-            for idx in range(min(max_inflight, len(stream_ops))):
-                inflight[idx] = asyncio.create_task(_run_batch_rdma(idx))
-
-            for op_idx, (_wid, batch, install_plan) in enumerate(stream_ops):
-                slot = op_idx % n_slots
-                read_s += await inflight.pop(op_idx)
-
-                if install_plan is not None:
-                    if install_plan.fast_copies or install_plan.slow_segments:
-                        installer.install_compiled_batch(
-                            self._recv_bufs[slot],
-                            install_plan,
-                            synchronize=(not pipeline or on_batch_installed is not None),
-                        )
-                        if pipeline and on_batch_installed is None:
-                            ev_dev = (
-                                installer.device if installer.device.type != "cpu" else self._recv_bufs[slot].device
-                            )
-                            slot_events[slot] = record_device_event(ev_dev)
-                        if on_batch_installed is not None:
-                            await on_batch_installed()
-                else:
-                    segs = [seg for plan in batch.plans for seg in plan.segments]
-                    if segs:
-                        installer.install_segments(
-                            self._recv_bufs[slot],
-                            segs,
-                            synchronize=(not pipeline or on_batch_installed is not None),
-                        )
-                        if pipeline and on_batch_installed is None:
-                            ev_dev = (
-                                installer.device if installer.device.type != "cpu" else self._recv_bufs[slot].device
-                            )
-                            slot_events[slot] = record_device_event(ev_dev)
-                        if on_batch_installed is not None:
-                            await on_batch_installed()
-
-                next_idx = op_idx + max_inflight
-                if next_idx < len(stream_ops):
-                    inflight[next_idx] = asyncio.create_task(_run_batch_rdma(next_idx))
-
-            if skip_tasks:
-                await asyncio.gather(*skip_tasks)
+            await self._flow.send_join(session_id)
+            results = await gather_fail_fast(
+                [
+                    _run_batches(),
+                    *(_peer_skip_pub(pub) for pub in sorted(idle_publishers)),
+                ]
+            )
+            read_s = results[0]
         except BaseException:
-            pending = list(inflight.values()) + [t for t in skip_tasks if not t.done()]
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
             self._invalidate_cached_peers()
             raise
         finally:
