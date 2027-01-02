@@ -26,6 +26,7 @@ from .engine import (
     McoreEngineConfig,
     TorchtitanEngineConfig,
     VeOmniEngineConfig,
+    warn_megatron_gradient_checkpointing_ignored,
 )
 from .model import BaseModelConfig, HFModelConfig
 from .optimizer import OptimizerConfig
@@ -174,6 +175,7 @@ class McoreCriticConfig(CriticConfig):
     def validate(self, n_gpus: int, train_batch_size: int):
         """Validate Megatron critic configuration with runtime parameters."""
         super().validate(n_gpus, train_batch_size)
+        warn_megatron_gradient_checkpointing_ignored(self.megatron, self.model)
 
     def __post_init__(self):
         """Validate Megatron critic configuration parameters."""
