@@ -466,12 +466,22 @@ _architecture_to_auto_class = {
 }
 
 
+def _auto_map_matches(val, arch: str) -> bool:
+    if isinstance(val, (list, tuple)):
+        return any(_auto_map_matches(item, arch) for item in val)
+    if not isinstance(val, str):
+        return False
+    return val == arch or val.rsplit("--", 1)[-1].rsplit(".", 1)[-1] == arch
+
+
 def get_hf_auto_model_class(hf_config):
-    has_remote_code = hasattr(hf_config, "auto_map") and any(
-        hf_config.architectures[0] in val for val in hf_config.auto_map.values()
+    architectures = getattr(hf_config, "architectures", None) or []
+    auto_map = getattr(hf_config, "auto_map", None)
+    has_remote_code = bool(
+        auto_map and architectures and any(_auto_map_matches(val, architectures[0]) for val in auto_map.values())
     )
     if has_remote_code:
-        auto_class = next(k for k, v in hf_config.auto_map.items() if hf_config.architectures[0] in v)
+        auto_class = next(k for k, v in auto_map.items() if _auto_map_matches(v, architectures[0]))
         match auto_class:
             case "AutoModelForVision2Seq" | "AutoModelForImageTextToText":
                 actor_module_class = AutoModelForImageTextToText
@@ -484,9 +494,9 @@ def get_hf_auto_model_class(hf_config):
         # For VLM models, we use type to check instead of architecture
         if type(hf_config) in AutoModelForImageTextToText._model_mapping.keys():
             actor_module_class = AutoModelForImageTextToText
-        else:
+        elif architectures:
             for key, cls in _architecture_to_auto_class.items():
-                if key in hf_config.architectures[0]:
+                if key in architectures[0]:
                     actor_module_class = cls
                     break
 

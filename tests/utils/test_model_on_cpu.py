@@ -15,8 +15,9 @@
 from types import SimpleNamespace  # Or use a mock object library
 
 import pytest
+from transformers import AutoModel, AutoModelForCausalLM, AutoModelForImageTextToText
 
-from verl.utils.tensor.model import update_model_config
+from verl.utils.tensor.model import get_hf_auto_model_class, update_model_config
 
 
 # Parametrize with different override scenarios
@@ -87,3 +88,37 @@ def test_update_model_config_replaces_dict_value_with_scalar_or_dict():
     config = SimpleNamespace(options={"a": {"inner": 1}, "b": "scalar"})
     update_model_config(config, {"options": {"a": None, "b": {"nested": 42}}})
     assert config.options == {"a": None, "b": {"nested": 42}}
+
+
+def test_get_hf_auto_model_class_handles_none_auto_map_list_entries_and_exact_match():
+    """get_hf_auto_model_class must tolerate auto_map=None, empty architectures, list auto_map, and exact class names."""
+    cfg_none_auto_map = SimpleNamespace(auto_map=None, architectures=["CustomForCausalLM"])
+    assert get_hf_auto_model_class(cfg_none_auto_map) is AutoModelForCausalLM
+
+    cfg_empty_arch = SimpleNamespace(auto_map={"AutoModelForCausalLM": "modeling_x.X"}, architectures=[])
+    assert get_hf_auto_model_class(cfg_empty_arch) is AutoModel
+
+    cfg_none_arch = SimpleNamespace(auto_map=None, architectures=None)
+    assert get_hf_auto_model_class(cfg_none_arch) is AutoModel
+
+    # Substring match on a string auto_map entry must NOT falsely trigger remote-code dispatch.
+    cfg_substring = SimpleNamespace(
+        auto_map={"AutoModelForTokenClassification": "modeling_custom.CustomForTokenClassification"},
+        architectures=["ForToken"],
+    )
+    assert get_hf_auto_model_class(cfg_substring) is AutoModel
+
+    # Exact match (string, repo-prefixed string, or [local_cls, None] list) must select the mapped AutoModel class.
+    cfg_exact_str = SimpleNamespace(
+        auto_map={"AutoModelForCausalLM": "org/repo--modeling_custom.CustomTextGen"},
+        architectures=["CustomTextGen"],
+    )
+    assert get_hf_auto_model_class(cfg_exact_str) is AutoModelForCausalLM
+
+    cfg_exact_list = SimpleNamespace(
+        auto_map={
+            "AutoModelForImageTextToText": ["modeling_vlm.CustomVLMForConditionalGeneration", None],
+        },
+        architectures=["CustomVLMForConditionalGeneration"],
+    )
+    assert get_hf_auto_model_class(cfg_exact_list) is AutoModelForImageTextToText
