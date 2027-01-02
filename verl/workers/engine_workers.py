@@ -45,6 +45,7 @@ from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerCon
 from verl.utils.profiler.flops_counter import FlopsCounter
 from verl.utils.profiler.memory_utils import aggressive_empty_cache
 from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.padding import whiten_advantages
 from verl.utils.tensor.torch_functional import allgather_dict_into_dict
 from verl.workers.config import (
     ActorConfig,
@@ -341,6 +342,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         Controller-owned layouts preserve explicit global boundaries. Worker-owned
         layouts derive boundaries from ``mini_batch_size`` and may shuffle rows.
         """
+        should_whiten_advantages = tu.pop(data, key="whiten_advantages", default=False)
         mini_batches, num_optimizer_updates = self._make_mini_batches(data)
         disable_auto_offload = tu.pop(data, key="disable_auto_offload", default=False)
         # Older callers dispatch all their PPO epochs in one RPC.
@@ -353,6 +355,11 @@ class TrainingWorker(Worker, DistProfilerExtension):
             update_outputs = []
 
             for update_index, mini_batch in enumerate(mini_batches):
+                if should_whiten_advantages:
+                    dp_group = (
+                        self.engine.get_data_parallel_group() if self.engine.get_data_parallel_size() > 1 else None
+                    )
+                    whiten_advantages(mini_batch, dp_group=dp_group)
                 global_token_num = None
                 if "input_ids" in mini_batch:
                     local_token_counts = mini_batch["input_ids"].offsets().diff().tolist()
