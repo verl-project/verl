@@ -50,7 +50,7 @@ import os
 import struct
 import time
 from collections import defaultdict, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, AsyncGenerator, Callable, Optional
 from unittest.mock import patch
 
@@ -767,7 +767,10 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             boxes = normalize_slices(g.layout.slices)
             plan = {}
             if self._indexed_runs:
-                idx_entries = {src: self._entries_by_src[src] for src in self._indexed_runs}
+                idx_entries = {
+                    src: [replace(e, src_elem_offset=0) for e in self._entries_by_src[src]]
+                    for src in self._indexed_runs
+                }
                 plan.update(plan_rank_local_indexed_writes(idx_entries, self._indexed_runs, layout, boxes, g.owns))
             block_entries = {
                 src: entries for src, entries in self._entries_by_src.items() if src not in self._indexed_runs

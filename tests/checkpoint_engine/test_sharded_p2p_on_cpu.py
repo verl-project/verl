@@ -76,10 +76,18 @@ class _FakeFSDPTrainer:
 class _FakeMegatronTrainer:
     """Deterministic Megatron unified ``get_per_tensor_param_shard`` exporter with non-contiguous index runs."""
 
-    def __init__(self, full_tensors: dict[str, torch.Tensor], rank: int, world_size: int) -> None:
+    def __init__(
+        self,
+        full_tensors: dict[str, torch.Tensor],
+        rank: int,
+        world_size: int,
+        model_type: str | None = None,
+    ) -> None:
         self.full_tensors = full_tensors
         self.rank = rank
         self.world_size = world_size
+        if model_type is not None:
+            self.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type))
 
     def get_per_tensor_param_shard(self, with_indices: bool = True):
         from verl.workers.qat.sharded_quant import index_runs_1d
@@ -722,3 +730,57 @@ def test_finalize_respects_supports_reregister_and_remembers_grown_capacity():
         assert ce.bufs[0].numel() == grown_size
     finally:
         ce.close()
+
+
+def test_sharded_p2p_rank_local_indexed_fused_moe():
+    """Fused 3D MoE tensors with IndexedPlacement must rebase sub-entry offsets for rank_local_named_tensors."""
+    torch.manual_seed(17)
+    q_proj = torch.randn(8, 8, dtype=torch.bfloat16)
+    gate_up = torch.randn(2, 8, 8, dtype=torch.bfloat16)
+    down = torch.randn(2, 4, 8, dtype=torch.bfloat16)
+    full = {
+        "model.layers.0.self_attn.q_proj.weight": q_proj,
+        "model.layers.0.mlp.experts.gate_up_proj": gate_up,
+        "model.layers.0.mlp.experts.down_proj": down,
+    }
+    trainers, gens = _make_engines(num_trainers=2, num_generators=2, bucket_size=4096)
+    for tp_rank, g in enumerate(gens):
+        g.set_rollout_layout(
+            RolloutLayout(
+                tp_size=2,
+                tp_rank=tp_rank,
+                wire_formats=["named_tensors", "rank_local_named_tensors"],
+                slices={
+                    "model.layers.0.self_attn.q_proj.weight": {
+                        "full_shape": [8, 8],
+                        "box": [[tp_rank * 4, 4], [0, 8]],
+                    },
+                    "model.layers.0.mlp.experts.0.up_proj.weight": {
+                        "full_shape": [4, 8],
+                        "box": [[tp_rank * 2, 2], [0, 8]],
+                    },
+                },
+            )
+        )
+
+    models = [_FakeMegatronTrainer(full, r, 2, model_type="qwen3_moe") for r in range(2)]
+    try:
+        for step in (1, 2):
+            t_res, g_res = asyncio.run(_run_sync_round(trainers, models, gens, step=step))
+            assert t_res[0]["checkpoint_engine/rank_local"] == 1.0
+            for tp_rank, got in enumerate(g_res):
+                assert torch.equal(
+                    got["model.layers.0.self_attn.q_proj.weight"], q_proj[tp_rank * 4 : (tp_rank + 1) * 4]
+                )
+                assert torch.equal(got["model.layers.0.mlp.experts.0.gate_proj.weight"], gate_up[0, :4])
+                assert torch.equal(
+                    got["model.layers.0.mlp.experts.0.up_proj.weight"],
+                    gate_up[0, 4:][tp_rank * 2 : (tp_rank + 1) * 2],
+                )
+                assert torch.equal(got["model.layers.0.mlp.experts.1.gate_proj.weight"], gate_up[1, :4])
+                assert torch.equal(got["model.layers.0.mlp.experts.1.up_proj.weight"], gate_up[1, 4:])
+                assert torch.equal(got["model.layers.0.mlp.experts.0.down_proj.weight"], down[0])
+                assert torch.equal(got["model.layers.0.mlp.experts.1.down_proj.weight"], down[1])
+    finally:
+        for e in [*trainers, *gens]:
+            e.close()
