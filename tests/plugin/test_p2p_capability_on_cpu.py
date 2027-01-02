@@ -1815,6 +1815,64 @@ def test_hixl_same_npu_ipc_on_demand_refcount_zero_multi_and_reopen(hixl_env, mo
     assert all(rc["count"] == 0 and rc["underflow"] == 0 for rc in refcounts.values())
 
 
+def test_hixl_same_npu_ipc_cache_key_includes_nbytes(hixl_env, monkeypatch):
+    """Same-NPU IPC view cache must key on (addr, nbytes) so views sharing a base address never collide."""
+    import gc
+
+    _fake, HixlEngine = hixl_env
+    hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
+    share_calls, open_calls, refcounts, _collect_calls = _install_fake_npu_ipc(monkeypatch, hixl_mod)
+
+    target = _make_ipc_engine(HixlEngine, "target", node="node-k", pid=1001, phy={0: 2})
+    initiator = _make_ipc_engine(HixlEngine, "initiator", node="node-k", pid=2002, phy={0: 2})
+    try:
+        slab = torch.arange(256, dtype=torch.uint8)
+        prefix = slab[:64]
+        assert prefix.data_ptr() == slab.data_ptr()
+        shared_addr = int(slab.data_ptr())
+
+        m_small = _register_device(target, prefix)
+        m_large = _register_device(target, slab)
+        info = target.connect_info()
+
+        dst = torch.zeros(256, dtype=torch.uint8)
+        m_dst = _register_device(initiator, dst)
+        initiator.add_peer(info)
+
+        # 1. Reading (addr, 64) caches a 64-byte view; a subsequent read from (addr, 256) at offset 128
+        #    must open a distinct 256-byte view instead of hitting the 64-byte cache entry.
+        _read(initiator, m_dst, m_small.remote_region, [(0, 0, 64)])
+        assert torch.equal(dst[:64], slab[:64])
+
+        dst.zero_()
+        _read(initiator, m_dst, m_large.remote_region, [(0, 128, 64)])
+        assert torch.equal(dst[:64], slab[128:192])
+        assert len(share_calls) == 2 and len(open_calls) == 2
+
+        # 2. Unregistering and reusing the same base address for a differently sized buffer must
+        #    open a fresh view for (addr, 128) rather than reading stale memory from (addr, 256).
+        target.unregister(m_small)
+        target.unregister(m_large)
+        slab_reused = torch.full((128,), 0x5A, dtype=torch.uint8)
+        m_reused = _register_device(target, slab_reused)
+        m_reused.addr = shared_addr
+        m_reused._region = RemoteRegion(m_reused.remote_region.peer, shared_addr, 128, "device", 0)
+
+        dst.zero_()
+        _read(initiator, m_dst, m_reused.remote_region, [(0, 0, 128)])
+        assert torch.all(dst[:128] == 0x5A)
+        assert len(share_calls) == 3 and len(open_calls) == 3
+
+        reg = initiator._known_peers[m_reused.remote_region.peer]
+        assert set(reg.ipc_views) == {(shared_addr, 64), (shared_addr, 256), (shared_addr, 128)}
+    finally:
+        initiator.close()
+        gc.collect()
+        target.close()
+    assert len(refcounts) == 3
+    assert all(rc["count"] == 0 and rc["underflow"] == 0 for rc in refcounts.values())
+
+
 def test_hixl_same_npu_ipc_bypasses_cross_device_cross_node_same_pid_host_and_opt_out(hixl_env, monkeypatch):
     """Cross-NPU, cross-node, missing boot_id, same-PID, host memory, and opt-out (arg/env) stay on HIXL."""
     _fake, HixlEngine = hixl_env
