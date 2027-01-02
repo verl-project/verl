@@ -29,16 +29,10 @@ actor_rollout_ref.rollout.quantization:
   moe: MXFP8
 ```
 
-Notes:
-
-- On gfx950 Transformer Engine runs an MXFP8 GEMM on HipKittens only when its token and feature dimensions are
-  multiples of 256 (K a multiple of 128); otherwise rocRoller generates a kernel on the CPU at run time, minutes per
-  kernel. verl pads each expert's tokens to 256 for MXFP8 on ROCm (`moe_router_padding_for_fp8=True`); the example
-  script sets the remaining options (below).
-- The reference model runs in MXFP8 too. The example script sets its MXFP8 options explicitly: setting any key of
-  the ref's `override_transformer_config` replaces the dict it would otherwise inherit from the actor.
-- `VLLM_ROCM_MXFP8_BLOCK32_SCALES=0` (the image's default; the example script exports it too) keeps vLLM's per-row
-  MXFP8 weight scales, so the weight refit works after vLLM starts on dummy weights.
+With the Transformer Engine in the `docker/rocm/Dockerfile.rocm103` image, an MXFP8 GEMM whose shape HipKittens does
+not cover falls back to a kernel that rocRoller generates on the CPU at run time, minutes per kernel. verl pads each
+expert's tokens for MXFP8 on ROCm (`moe_router_padding_for_fp8=True`), and the example script sets the remaining
+options (below); its header lists the shape rules.
 
 ## Rollout
 
@@ -57,6 +51,7 @@ validation set. The script reads DAPO-Math-17k in verl's format from `TRAIN_FILE
 
 ```bash
 export VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1   # rollout MoE on AITER, as in the results below
+export RAY_worker_niceness=0                             # Ray workers at normal CPU priority, as in the results below
 COMMON=(SEED=42 TOTAL_TRAINING_STEPS=50 MODEL_PATH=Qwen/Qwen3-30B-A3B TRAIN_FILE=$HOME/data/dapo-math-17k/train.parquet)
 env "${COMMON[@]}" PRECISION=mxfp8 bash examples/mxfp8/run_qwen3_30b_a3b_megatron_rocm.sh
 env "${COMMON[@]}" PRECISION=bf16 bash examples/mxfp8/run_qwen3_30b_a3b_megatron_rocm.sh
@@ -80,32 +75,37 @@ on four vLLM engines with TP1, `gpu_memory_utilization=0.6` and AITER's unified 
   50 steps
 - The script's defaults (above); the rollout MoE on AITER (`VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1`)
 - The `docker/rocm/Dockerfile.rocm103` image with its vLLM 0.34 patches
+- `RAY_worker_niceness=0`: Ray starts its workers at niceness 15 by default, and with the optimizer offloaded to the
+  CPU, other processes on a shared node then stretch the training phases of some steps; on a dedicated node the
+  setting makes no difference
 - DAPO-Math-17k deduplicated to its 17,398 unique prompts
 - W&B project [wei-cai/verl_mxfp8_rocm_mi355](https://wandb.ai/wei-cai/verl_mxfp8_rocm_mi355); runs
-  [BF16 (`qwen3_30b_a3b_dapo_bf16_mi355x4_tp1`)](https://wandb.ai/wei-cai/verl_mxfp8_rocm_mi355/runs/rj9mccqa) and
-  [MXFP8 (`qwen3_30b_a3b_dapo_mxfp8_mi355x4_tp1`)](https://wandb.ai/wei-cai/verl_mxfp8_rocm_mi355/runs/fmuqt4c7)
+  [BF16 (`qwen3_30b_a3b_dapo_bf16_mi355x4_tp1`)](https://wandb.ai/wei-cai/verl_mxfp8_rocm_mi355/runs/94bcbict) and
+  [MXFP8 (`qwen3_30b_a3b_dapo_mxfp8_mi355x4_tp1`)](https://wandb.ai/wei-cai/verl_mxfp8_rocm_mi355/runs/g407tt6x)
 
 "X/Y" is training precision X, rollout precision Y. Step 1 is left out of the means: it includes one-time loading and
-compilation (436 s for BF16, 420 s for MXFP8).
+compilation (436 s for BF16, 434 s for MXFP8).
 
 | mean of steps 2–50 | BF16/BF16 | MXFP8/MXFP8 |
 |---|---|---|
-| step time (s) | 323.5 | 312.3 |
-| generation (s) | 138.9 | 119.5 |
-| `update_actor` (s) | 110.2 | 112.6 |
+| step time (s) | 322.5 | 314.4 |
+| generation (s) | 138.7 | 120.5 |
+| `update_actor` (s) | 109.4 | 112.6 |
+| throughput (tokens/s/GPU) | 2427 | 2529 |
 | `rollout_corr/kl` | 0.0021 | 0.0066 |
-| score | 0.147 | 0.152 |
+| score | 0.159 | 0.119 |
 
-![Qwen3-30B-A3B on DAPO-Math-17k, 4×MI355X, BF16 vs MXFP8, per step](https://github.com/user-attachments/assets/0256b172-65cf-40a3-b065-132a8ceb911b)
+![Qwen3-30B-A3B on DAPO-Math-17k, 4×MI355X, BF16 vs MXFP8, per step](https://github.com/user-attachments/assets/966afd3f-5a37-485c-894b-6d4576fd0c05)
 *Per step on one 4×MI355X machine. Blue: BF16, vermillion: MXFP8 end to end. W&B:
 [wei-cai/verl_mxfp8_rocm_mi355](https://wandb.ai/wei-cai/verl_mxfp8_rocm_mi355)*
 
 Results and observations:
 
-- Generation is 14.0% shorter in MXFP8 (faster in all 49 paired steps). End to end the step takes 3.5% less (the
-  per-step ratio has a median of 0.978, and MXFP8 is faster in 39 of the 49 paired steps); `update_actor` takes
-  2.2% longer.
-- Training follows BF16 over the 50 steps: the score rises to about 0.29–0.33 and the responses shorten from about
-  6,200 to 5,300–5,500 tokens in both runs.
+- Generation is 13.2% shorter in MXFP8 and the step 2.5% shorter (per-step ratio median 0.977); MXFP8 is faster in
+  all 49 paired steps for both. `update_actor` takes 2.9% longer. Throughput is 4.2% higher; it counts prompt
+  and response tokens per GPU-second, so MXFP8's slightly longer responses in these runs (6,062 against 5,965 tokens)
+  also raise it.
+- Training proceeds alike over the 50 steps: the score rises to about 0.27–0.33 and the responses shorten from about
+  6,300 to 5,400–5,600 tokens in both runs.
 - The rollout–trainer mismatch grows in both runs as training proceeds and stays at about 3× BF16's (0.0044 against
-  0.0015 over steps 2–10, 0.0083 against 0.0026 over steps 41–50).
+  0.0015 over steps 2–10, 0.0082 against 0.0027 over steps 41–50).
