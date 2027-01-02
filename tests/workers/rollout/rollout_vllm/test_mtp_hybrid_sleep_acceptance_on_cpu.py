@@ -124,3 +124,31 @@ def test_kv_cache_release_keeps_adapter_weights_with_resync_base(monkeypatch):
     asyncio.run(server.release_kv_cache())
 
     assert sleep_calls == [(1, False)]
+
+
+@pytest.mark.parametrize(
+    ("vllm_kwargs", "lora", "expected_level"),
+    [
+        ({"speculative_config": {"method": "eagle3", "model": "yuhuili/EAGLE3"}}, {}, 1),
+        ({"speculative_config": '{"method": "eagle3", "num_speculative_tokens": 3}'}, {}, 1),
+        ({"speculative-config": {"method": "eagle", "model": "draft"}}, {}, 1),
+        ({"speculative_config": "", "speculative-config": {"method": "eagle"}}, {}, 1),
+        ({"speculative_config": {}, "speculative-config": {"method": "eagle"}}, {}, 1),
+        ({"speculative_config": {"method": "suffix"}, "speculative-config": {"method": "eagle"}}, {}, 1),
+        ({"speculative_config": {"method": "eagle"}, "speculative-config": {"method": "suffix"}}, {}, 1),
+        ({"speculative_config": {"model": "draft-ckpt", "num_speculative_tokens": 4}}, {}, 1),
+        ({"speculative_config": {"method": "suffix", "suffix_decoding_max_tree_depth": 24}}, {}, 2),
+        ({"speculative_config": '{"method": "ngram", "num_speculative_tokens": 3}'}, {}, 2),
+        ({"speculative_config": {"method": "suffix"}}, {"rank": 8}, 1),
+        ({"speculative_config": {"method": "suffix"}}, {"rank": 8, "resync_base": True}, 2),
+    ],
+)
+def test_engine_kwargs_speculative_config_sleep_level(monkeypatch, vllm_kwargs, lora, expected_level):
+    """Stateful engine_kwargs speculative configs clamp sleep level to 1; weight-free methods keep level 2."""
+    monkeypatch.setattr(vllm_async_server, "is_torch_npu_available", lambda check_device=False: False)
+
+    server = object.__new__(vllm_async_server.vLLMHttpServer)
+    server.config = SimpleNamespace(engine_kwargs={"vllm": vllm_kwargs})
+    server.model_config = SimpleNamespace(lora_rank=0, lora=lora)
+
+    assert server._resolve_sleep_level() == expected_level
