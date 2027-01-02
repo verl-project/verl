@@ -147,8 +147,9 @@ def karmarkar_karp(seqlen_list: list[int], k_partitions: int, equal_size: bool) 
     class State:
         def __init__(self, items: list[tuple[int, int]], k: int) -> None:
             self.k = k
-            # sets should always be decreasing order
-            self.sets = [Set() for _ in range(k)]
+            # For nonnegative workloads empty sets always sort last, even after
+            # zero-cost items (see Set.__lt__). Keep that suffix implicit.
+            self.sets = [Set() for _ in range(len(items) if compact else k)]
             assert len(items) in [1, k], f"{len(items)} not in [1, {k}]"
             for i, (idx, seqlen) in enumerate(items):
                 self.sets[i].add(idx=idx, val=seqlen)
@@ -161,16 +162,24 @@ def karmarkar_karp(seqlen_list: list[int], k_partitions: int, equal_size: bool) 
                 for idx, _ in self.sets[i].items:
                     cur_partition.append(idx)
                 partitions.append(cur_partition)
+            partitions.extend([] for _ in range(self.k - len(self.sets)))
             return partitions
 
         def merge(self, other):
-            for i in range(self.k):
+            # Pair the largest set with the smallest, as in the dense layout.
+            # Only the overlap has two populated slots. The remaining sets from
+            # the consumed state can move directly into our implicit empty slots.
+            first = self.k - len(other.sets)
+            for i in range(first, len(self.sets)):
                 self.sets[i].merge(other.sets[self.k - 1 - i])
-            self.sets = sorted(self.sets, reverse=True)
+            if len(self.sets) < self.k:
+                self.sets.extend(other.sets[: self.k - len(self.sets)])
+            self.sets.sort(reverse=True)
 
         @property
         def spread(self) -> int:
-            return self.sets[0].sum - self.sets[-1].sum
+            minimum = self.sets[-1].sum if len(self.sets) == self.k else 0
+            return self.sets[0].sum - minimum
 
         def __lt__(self, other):
             # least heap, let the state with largest spread to be popped first,
@@ -186,7 +195,8 @@ def karmarkar_karp(seqlen_list: list[int], k_partitions: int, equal_size: bool) 
                 if i > 0:
                     repr_str += ","
                 repr_str += "{"
-                for j, (_, seqlen) in enumerate(self.sets[i].items):
+                items = self.sets[i].items if i < len(self.sets) else ()
+                for j, (_, seqlen) in enumerate(items):
                     if j > 0:
                         repr_str += ","
                     repr_str += str(seqlen)
@@ -195,6 +205,7 @@ def karmarkar_karp(seqlen_list: list[int], k_partitions: int, equal_size: bool) 
             return repr_str
 
     sorted_seqlen_list = sorted([(seqlen, i) for i, seqlen in enumerate(seqlen_list)])
+    compact = not equal_size and bool(sorted_seqlen_list and sorted_seqlen_list[0][0] >= 0)
     states_pq = []
     if equal_size:
         assert len(seqlen_list) % k_partitions == 0, f"{len(seqlen_list)} % {k_partitions} != 0"
