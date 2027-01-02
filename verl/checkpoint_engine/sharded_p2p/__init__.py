@@ -59,8 +59,8 @@ from .receiver import ShardedP2PWeightReceiver
 from .topology import (
     PeerLocality,
     align_readers_to_trainer_domains,
+    build_trainer_dp_groups,
     collect_local_locality,
-    extract_trainer_dp_groups,
     local_publisher_sets,
     summarize_domain_alignment,
 )
@@ -119,6 +119,7 @@ __all__ = [
     "box_ranges",
     "build_read_plan",
     "build_slab_layout",
+    "build_trainer_dp_groups",
     "coalesce",
     "collect_local_locality",
     "compile_read_batches",
@@ -126,7 +127,6 @@ __all__ = [
     "compress_stream_plan_wire",
     "create_p2p_engine",
     "extract_tensor_metas",
-    "extract_trainer_dp_groups",
     "intersect",
     "is_column_major",
     "layout_from_wire",

@@ -32,13 +32,12 @@ import torch
 from verl.plugin.platform import get_platform
 
 from .flow import resolve_bind_ip
-from .layout import SegmentKey, StreamWindow
 
 __all__ = [
     "PeerLocality",
     "align_readers_to_trainer_domains",
+    "build_trainer_dp_groups",
     "collect_local_locality",
-    "extract_trainer_dp_groups",
     "local_publisher_sets",
     "summarize_domain_alignment",
 ]
@@ -184,66 +183,24 @@ def local_publisher_sets(
     return frozenset(same_dev), frozenset(same_node)
 
 
-def extract_trainer_dp_groups(windows: Sequence[StreamWindow]) -> list[tuple[int, ...]]:
-    """Derive the finest disjoint Trainer DP replica partition directly from compiled ``StreamWindow``s.
+def build_trainer_dp_groups(trainer_dp_ranks: Sequence[Optional[int]]) -> list[tuple[int, ...]]:
+    """Group trainer ranks by their explicitly reported ``dp_replica_rank``.
 
-    Returns ``[DP_0, DP_1, ..., DP_{R-1}]`` where each entry is the sorted tuple of trainer ranks in
-    that DP replica. Returns ``[]`` when there are no publishers or no duplicated shards (``R <= 1``).
+    Returns ``[DP_0, DP_1, ..., DP_{R-1}]`` ordered by each group's smallest global trainer rank
+    (matching the ascending publisher order used by ``layout.py``). Returns ``[]`` if any trainer
+    did not report ``dp_replica_rank`` or if there is only a single replica (``R <= 1``).
     """
-    if not windows:
+    if not trainer_dp_ranks or any(r is None for r in trainer_dp_ranks):
         return []
-    num_pubs = len(windows[0].layouts)
-    if num_pubs <= 1:
+    grouped: dict[int, list[int]] = {}
+    for tr_rank, dp_id in enumerate(trainer_dp_ranks):
+        assert dp_id is not None
+        grouped.setdefault(int(dp_id), []).append(tr_rank)
+    if len(grouped) <= 1:
         return []
-
-    holders: dict[SegmentKey, list[int]] = {}
-    for w in windows:
-        for pub, layout in enumerate(w.layouts):
-            for seg in layout.segments:
-                owners = holders.setdefault(seg.key, [])
-                if not owners or owners[-1] != pub:
-                    if pub not in owners:
-                        owners.append(pub)
-
-    by_fanout: dict[int, set[tuple[int, ...]]] = {}
-    for owners in holders.values():
-        r = len(owners)
-        if r >= 2:
-            by_fanout.setdefault(r, set()).add(tuple(owners))
-
-    if not by_fanout:
-        return []
-
-    def _try_partition(r: int) -> Optional[list[tuple[int, ...]]]:
-        owner_tuples = by_fanout.get(r)
-        if not owner_tuples:
-            return None
-        groups: list[set[int]] = [set() for _ in range(r)]
-        for ot in owner_tuples:
-            for k, pub in enumerate(ot):
-                groups[k].add(pub)
-        if any(not g for g in groups):
-            return None
-        union_size = len(set().union(*groups))
-        if sum(len(g) for g in groups) != union_size:
-            return None
-        return [tuple(sorted(g)) for g in groups]
-
-    # Prefer the finest non-trivial HSDP/DP replication partition (`2 <= R < num_pubs`),
-    # e.g. for `ep_rep=2` + `dp_rep=4` pick `R=4` (nested inside `R=2`).
-    sub_factors = sorted((r for r in by_fanout if 2 <= r < num_pubs), reverse=True)
-    for r in sub_factors:
-        partition = _try_partition(r)
-        if partition is not None:
-            return partition
-
-    # Fallback: full-world replication (`R == num_pubs`, e.g. pure DDP or pure FSDP with replicated norms).
-    if num_pubs in by_fanout:
-        partition = _try_partition(num_pubs)
-        if partition is not None:
-            return partition
-
-    return []
+    groups = [tuple(ranks) for ranks in grouped.values()]
+    groups.sort(key=lambda g: g[0])
+    return groups
 
 
 def _dp_slot_bounds(n_readers: int, num_groups: int) -> list[tuple[int, int]]:
@@ -263,15 +220,14 @@ def _dp_slot_bounds(n_readers: int, num_groups: int) -> list[tuple[int, int]]:
 
 def align_readers_to_trainer_domains(
     *,
-    windows: Sequence[StreamWindow],
+    trainer_dp_ranks: Sequence[Optional[int]],
     trainer_localities: Sequence[PeerLocality],
     rollout_peer_ids: Sequence[str],
     rollout_localities: Sequence[PeerLocality],
 ) -> tuple[dict[str, int], list[tuple[int, ...]]]:
     """Build a domain-aligned ``peer_rank_map`` assigning each rollout reader to ``Trainer DP-x``.
 
-    Strictly implements ``Trainer DP-x -> Rollout DP-x`` without cluster-wide network-topology
-    label heuristics:
+    Strictly implements ``Trainer DP-x -> Rollout DP-x`` using trainer-reported ``dp_replica_rank``:
 
     1. Every rollout ``peer_id`` receives a unique ``reader_index in 0 .. N_rollout - 1``.
     2. Exact capacity balance across Trainer DP groups (``max - min <= 1``), matching the exact
@@ -291,7 +247,7 @@ def align_readers_to_trainer_domains(
             f"rollout_localities length ({len(rollout_localities)}) != rollout_peer_ids length ({n_readers})"
         )
 
-    dp_groups = extract_trainer_dp_groups(windows)
+    dp_groups = build_trainer_dp_groups(trainer_dp_ranks)
     num_groups = len(dp_groups)
     if num_groups <= 1:
         return {pid: idx for idx, pid in enumerate(rollout_peer_ids)}, dp_groups

@@ -349,6 +349,10 @@ class TorchTitanEngine(BaseEngine):
     def get_data_parallel_size(self):
         return self.engine_config.data_parallel_shard_size * self.engine_config.data_parallel_replicate_size
 
+    def get_weight_replica_rank(self) -> int:
+        mesh = self.parallel_dims.get_optional_mesh("dp_replicate")
+        return 0 if mesh is None else int(mesh.get_local_rank())
+
     def get_data_parallel_group(self):
         mesh = self._get_data_parallel_mesh()
         if mesh is not None:

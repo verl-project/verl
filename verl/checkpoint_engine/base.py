@@ -1021,15 +1021,21 @@ class CheckpointEngineManager:
                 seen_peer_ids.add(pid)
 
             n_readers = len(rollout_peer_ids)
+            trainer_dp_ranks = tuple(m.dp_replica_rank for m in trainer_metas)
             topo_cache = getattr(self, "_sharded_p2p_topo_cache", None)
-            topo_cache_key = (plan_id, tuple(m.peer_id for m in trainer_metas), tuple(rollout_peer_ids))
+            topo_cache_key = (
+                plan_id,
+                tuple(m.peer_id for m in trainer_metas),
+                trainer_dp_ranks,
+                tuple(rollout_peer_ids),
+            )
             if not trainer_restarted and topo_cache is not None and topo_cache[0] == topo_cache_key:
                 peer_rank_map, dp_groups, trainer_locs, rollout_locs = topo_cache[1]
             else:
                 trainer_locs = [PeerLocality.from_wire_dict(m.locality) for m in trainer_metas]
                 rollout_locs = raw_rollout_localities
                 peer_rank_map, dp_groups = align_readers_to_trainer_domains(
-                    windows=windows,
+                    trainer_dp_ranks=trainer_dp_ranks,
                     trainer_localities=trainer_locs,
                     rollout_peer_ids=rollout_peer_ids,
                     rollout_localities=rollout_locs,

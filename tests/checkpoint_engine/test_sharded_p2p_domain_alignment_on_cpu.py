@@ -31,11 +31,11 @@ from verl.checkpoint_engine.sharded_p2p.topology import (
     PeerLocality,
     _dp_slot_bounds,
     align_readers_to_trainer_domains,
-    extract_trainer_dp_groups,
+    build_trainer_dp_groups,
     local_publisher_sets,
     summarize_domain_alignment,
 )
-from verl.checkpoint_engine.sharded_p2p.wire import stream_plan_to_wire
+from verl.checkpoint_engine.sharded_p2p.wire import ShardedP2PTargetMeta, stream_plan_to_wire
 from verl.checkpoint_engine.sharded_p2p_checkpoint_engine import ShardedP2PCheckpointEngine
 from verl.workers.engine.hf_shard import (
     BlockPlacement,
@@ -89,6 +89,68 @@ def test_dp_slot_bounds_exact_bijection(n_readers: int, num_groups: int):
     assert max(caps) - min(caps) <= 1
 
 
+def test_build_trainer_dp_groups_edge_cases():
+    """Trainer-reported dp_replica_rank drives DP groups deterministically and conservatively."""
+    # Single replica (pure FSDP / dp_replicate == 1) -> no multi-replica domain alignment needed.
+    assert build_trainer_dp_groups([0, 0, 0, 0]) == []
+    # Empty or incomplete (missing/None) report -> conservative fallback [].
+    assert build_trainer_dp_groups([]) == []
+    assert build_trainer_dp_groups([0, None, 1, 1]) == []
+    # Standard contiguous HSDP.
+    assert build_trainer_dp_groups([0, 0, 1, 1, 2, 2]) == [(0, 1), (2, 3), (4, 5)]
+    # Non-monotonic dp_replica_rank labels are ordered by each group's smallest global rank
+    # so index d matches layout.py's ascending publisher order.
+    assert build_trainer_dp_groups([2, 2, 0, 0, 1, 1]) == [(0, 1), (2, 3), (4, 5)]
+    # Non-contiguous Megatron 5D DP layout (TP=2 x DP=4 x PP=2).
+    megatron_ranks = [(r % 8) // 2 for r in range(16)]
+    assert build_trainer_dp_groups(megatron_ranks) == [
+        (0, 1, 8, 9),
+        (2, 3, 10, 11),
+        (4, 5, 12, 13),
+        (6, 7, 14, 15),
+    ]
+    # Omitted dp_replica_rank falls back to identity mapping in align_readers_to_trainer_domains.
+    locs = [PeerLocality(host_id=f"n{r // 2}", phy_dev_id=str(r % 2)) for r in range(4)]
+    peer_map, dp_groups = align_readers_to_trainer_domains(
+        trainer_dp_ranks=[None, None, None, None],
+        trainer_localities=locs,
+        rollout_peer_ids=["r0", "r1", "r2", "r3"],
+        rollout_localities=list(reversed(locs)),
+    )
+    assert dp_groups == []
+    assert peer_map == {"r0": 0, "r1": 1, "r2": 2, "r3": 3}
+
+
+def test_target_meta_dp_replica_rank_wire_compat():
+    """ShardedP2PTargetMeta wire format preserves dp_replica_rank and stays backwards-compatible."""
+    meta_with = ShardedP2PTargetMeta(
+        rank=3,
+        peer_id="p3",
+        p2p_info=b"info",
+        regions=[],
+        zmq_addr="tcp://127.0.0.1:12345",
+        bucket_size=16,
+        num_buffers=2,
+        dp_replica_rank=2,
+    )
+    wire_with = meta_with.to_wire_dict()
+    assert wire_with["dp_replica_rank"] == 2
+    assert ShardedP2PTargetMeta.from_wire_dict(wire_with).dp_replica_rank == 2
+
+    meta_without = ShardedP2PTargetMeta(
+        rank=3,
+        peer_id="p3",
+        p2p_info=b"info",
+        regions=[],
+        zmq_addr="tcp://127.0.0.1:12345",
+        bucket_size=16,
+        num_buffers=2,
+    )
+    wire_without = meta_without.to_wire_dict()
+    assert "dp_replica_rank" not in wire_without
+    assert ShardedP2PTargetMeta.from_wire_dict(wire_without).dp_replica_rank is None
+
+
 @pytest.mark.parametrize("dp_replicate,dp_shard", [(4, 32), (8, 16), (16, 8)])
 def test_colocated_128_hsdp_achieves_100pct_local_ipc_and_zero_cross_domain(dp_replicate: int, dp_shard: int):
     """Colocated 128-NPU HSDP aligns every rollout worker to its colocated Trainer DP-x."""
@@ -109,8 +171,9 @@ def test_colocated_128_hsdp_achieves_100pct_local_ipc_and_zero_cross_domain(dp_r
     rollout_peer_ids = [f"rollout-{g}" for g in range(n)]
     rollout_locs = list(trainer_locs)
 
+    trainer_dp_ranks = [r // dp_shard for r in range(n)]
     peer_rank_map, dp_groups = align_readers_to_trainer_domains(
-        windows=windows,
+        trainer_dp_ranks=trainer_dp_ranks,
         trainer_localities=trainer_locs,
         rollout_peer_ids=rollout_peer_ids,
         rollout_localities=rollout_locs,
@@ -179,7 +242,9 @@ def test_colocated_non_contiguous_megatron_dp_and_permuted_rollout():
     windows = compile_stream_windows(per_rank_groups, bucket_size=4096)
     window_layouts = [(w.window_id, w.layouts) for w in windows]
 
-    dp_groups = extract_trainer_dp_groups(windows)
+    # Trainer explicitly reports dp_replica_rank = (r % 8) // 2 (exact Megatron DP rank).
+    trainer_dp_ranks = [(r % 8) // 2 for r in range(n)]
+    dp_groups = build_trainer_dp_groups(trainer_dp_ranks)
     assert dp_groups == [(0, 1, 8, 9), (2, 3, 10, 11), (4, 5, 12, 13), (6, 7, 14, 15)]
 
     trainer_locs = [
@@ -192,7 +257,7 @@ def test_colocated_non_contiguous_megatron_dp_and_permuted_rollout():
     rollout_locs = [trainer_locs[p] for p in perm]
 
     peer_rank_map, _ = align_readers_to_trainer_domains(
-        windows=windows,
+        trainer_dp_ranks=trainer_dp_ranks,
         trainer_localities=trainer_locs,
         rollout_peer_ids=rollout_peer_ids,
         rollout_localities=rollout_locs,
@@ -244,8 +309,9 @@ def test_nested_multifactor_replication_ep_and_dp_stay_consistent_and_balanced()
     trainer_locs = [PeerLocality(host_id=f"node-{r // 4}", phy_dev_id=str(r % 4)) for r in range(n)]
     rollout_peer_ids = [f"r-{g}" for g in range(n)]
 
+    trainer_dp_ranks = [r // 4 for r in range(n)]
     peer_rank_map, dp_groups = align_readers_to_trainer_domains(
-        windows=windows,
+        trainer_dp_ranks=trainer_dp_ranks,
         trainer_localities=trainer_locs,
         rollout_peer_ids=rollout_peer_ids,
         rollout_localities=trainer_locs,
@@ -313,8 +379,9 @@ def test_disaggregated_contiguous_block_domain_isolation():
         for g in range(n_readers)
     ]
 
+    trainer_dp_ranks = [r // dp_shard for r in range(n_trainers)]
     peer_rank_map, dp_groups = align_readers_to_trainer_domains(
-        windows=windows,
+        trainer_dp_ranks=trainer_dp_ranks,
         trainer_localities=trainer_locs,
         rollout_peer_ids=rollout_peer_ids,
         rollout_localities=rollout_locs,
@@ -352,8 +419,9 @@ def test_disaggregated_without_locality_still_isolates_dp_blocks():
     rollout_peer_ids = [f"r-{g}" for g in range(n_readers)]
     rollout_locs = [PeerLocality() for _ in range(n_readers)]
 
+    trainer_dp_ranks = [r // dp_shard for r in range(n_trainers)]
     peer_rank_map, dp_groups = align_readers_to_trainer_domains(
-        windows=windows,
+        trainer_dp_ranks=trainer_dp_ranks,
         trainer_localities=trainer_locs,
         rollout_peer_ids=rollout_peer_ids,
         rollout_localities=rollout_locs,
@@ -418,14 +486,24 @@ def test_end_to_end_domain_aligned_loopback_transfer_and_concurrency_cap():
     wire_plan = stream_plan_to_wire(windows)
 
     engines = [
-        ShardedP2PCheckpointEngine(bucket_size=512, device="cpu", p2p_backend="loopback", num_buffers=2)
-        for _ in range(4)
+        ShardedP2PCheckpointEngine(
+            bucket_size=512,
+            device="cpu",
+            p2p_backend="loopback",
+            num_buffers=2,
+            dp_replica_rank=r // 2,
+        )
+        for r in range(4)
     ]
     receivers = [ShardedP2PWeightReceiver() for _ in range(4)]
 
     async def _run():
         try:
             t_metas = [e.prepare(rank=r, role="trainer") for r, e in enumerate(engines)]
+            assert [m.dp_replica_rank for m in t_metas] == [0, 0, 1, 1]
+            # Verify wire round-trip preserves dp_replica_rank.
+            for m in t_metas:
+                assert ShardedP2PTargetMeta.from_wire_dict(m.to_wire_dict()).dp_replica_rank == m.dp_replica_rank
             r_preps = [
                 rec.prepare(
                     bucket_size=512,
@@ -456,7 +534,7 @@ def test_end_to_end_domain_aligned_loopback_transfer_and_concurrency_cap():
 
             peer_ids = [p["peer_id"] for p in r_preps]
             peer_rank_map, _ = align_readers_to_trainer_domains(
-                windows=windows,
+                trainer_dp_ranks=[m.dp_replica_rank for m in t_metas],
                 trainer_localities=t_locs,
                 rollout_peer_ids=peer_ids,
                 rollout_localities=r_locs,
