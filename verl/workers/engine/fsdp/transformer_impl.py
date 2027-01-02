@@ -1148,6 +1148,9 @@ class EngineTrainModeCtx(BaseEngineCtx):
 
 @EngineRegistry.register(model_type="language_model", backend=["fsdp", "fsdp2"], device=["cuda", "npu"])
 class FSDPEngineWithLMHead(FSDPEngine):
+    def _skip_external_input_ids_slice(self, is_vlm_model: bool) -> bool:
+        return is_vlm_model
+
     def prepare_model_inputs(self, micro_batch: TensorDict):
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
         if not use_remove_padding:
@@ -1228,8 +1231,8 @@ class FSDPEngineWithLMHead(FSDPEngine):
         is_vlm_model = False
         if self.use_ulysses_sp:
             is_vlm_model = hasattr(getattr(self.module, "module", self.module).config, "vision_config")
-            if is_vlm_model:
-                # vlm model's inputs will be sliced after embedding
+            if self._skip_external_input_ids_slice(is_vlm_model):
+                # Keep the padded sequence intact for downstream sharding.
                 input_ids_rmpad, position_ids_rmpad, pad_size = ulysses_pad(
                     input_ids_rmpad,
                     position_ids_rmpad=position_ids_rmpad,
