@@ -36,7 +36,6 @@ import uuid
 import pytest
 import torch
 import transfer_queue as tq
-from omegaconf import OmegaConf
 from tensordict import TensorDict
 
 import verl.trainer.ppo.v1.streaming_dataloader as streaming_module
@@ -75,7 +74,6 @@ class FakeAgentLoopManager:
 def _make_dataloader_stub(global_steps: int = 8):
     """Build an actor implementation stub with the real reissue method."""
     stub = object.__new__(StreamingDataloaderAsync)
-    stub.config = OmegaConf.create({"transfer_queue": {"aux_object_store": {"enable": False}}})
     stub.global_steps = global_steps
     stub.watermark_sessions = 1024
     stub.default_rollout_n = 1

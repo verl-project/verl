@@ -258,7 +258,6 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             if not validate:
                 seq_len = len(input_ids)
                 if self.rollout_config.enable_aux_object_store:
-                    assert output.aux_objects, f"Missing aux_objects in session {uid}_{session_id}"
                     field[ROLLOUT_AUX_SLOT] = tq.AuxRef.from_spans(clip_aux_spans(output.aux_objects, seq_len), seq_len)
                 if output.teacher_aux_objects is not None:
                     # Each response token is predicted by the preceding input row.

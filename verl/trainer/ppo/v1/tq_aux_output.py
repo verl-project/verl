@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import uuid
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -61,6 +62,9 @@ def _validate_inference(inference: DictConfig, role: str) -> dict[str, str]:
 def configure_aux_object_store(config: DictConfig) -> AuxTrainerState | None:
     """Configure external AuxOutput writers and TransferQueue's aux_object_store in place."""
     aux_output = config.aux_output
+    if not (aux_output.rollout.use_object_store or aux_output.teacher.use_object_store):
+        return None
+
     rollout = config.actor_rollout_ref.rollout
     # A storage preference alone must not start a writer or change what the model computes.
     rollout_columns: list[str] = []
@@ -84,19 +88,7 @@ def configure_aux_object_store(config: DictConfig) -> AuxTrainerState | None:
 
     rollout_uses_object_store = bool(rollout_columns)
     teacher_uses_object_store = bool(teacher_columns)
-    enabled = rollout_uses_object_store or teacher_uses_object_store
-    shared_store = {
-        "object_store": aux_output.object_store,
-        "object_store_extra_config": OmegaConf.to_container(aux_output.object_store_extra_config, resolve=True),
-    }
-    OmegaConf.update(
-        config.transfer_queue,
-        "aux_object_store",
-        {**shared_store, "enable": enabled, "restore_key_prefix": None, "slots": {}},
-        merge=False,
-        force_add=True,
-    )
-    if not enabled:
+    if not (rollout_uses_object_store or teacher_uses_object_store):
         return None
 
     import transfer_queue as tq
@@ -105,6 +97,10 @@ def configure_aux_object_store(config: DictConfig) -> AuxTrainerState | None:
     if missing_apis:
         raise RuntimeError(f"aux_output requires TransferQueue support for {', '.join(sorted(missing_apis))}.")
 
+    shared_store = {
+        "object_store": aux_output.object_store,
+        "object_store_extra_config": OmegaConf.to_container(aux_output.object_store_extra_config, resolve=True),
+    }
     namespace = rollout.get("prefix_cache_namespace") or uuid.uuid4().hex
     slots: dict[str, dict[str, str]] = {}
     writers: list[tuple[DictConfig, str, dict[str, Any]]] = []
@@ -139,8 +135,13 @@ def configure_aux_object_store(config: DictConfig) -> AuxTrainerState | None:
         object_key_prefixes.append(prefix)
 
     restore_prefix = f"{object_key_prefixes[0]}/{quote(f'{namespace}:ckpt:', safe='')}"
-    config.transfer_queue.aux_object_store.slots = slots
-    config.transfer_queue.aux_object_store.restore_key_prefix = restore_prefix
+    OmegaConf.update(
+        config.transfer_queue,
+        "aux_object_store",
+        {**shared_store, "enable": True, "restore_key_prefix": restore_prefix, "slots": slots},
+        merge=False,
+        force_add=True,
+    )
     return AuxTrainerState(
         rollout_uses_object_store=rollout_uses_object_store,
         teacher_uses_object_store=teacher_uses_object_store,
@@ -159,25 +160,17 @@ def reclaim_aux_prefixes(prefixes: list[str]) -> None:
         store.remove_prefix(prefix)
 
 
+@dataclass(kw_only=True)
 class AuxTrainerState:
     """Track the versions still needed by live trajectories and checkpoint recovery."""
 
-    def __init__(
-        self,
-        *,
-        rollout_uses_object_store: bool,
-        teacher_uses_object_store: bool,
-        namespace: str,
-        object_key_prefixes: list[str],
-        restore_key_prefix: str,
-    ):
-        self.rollout_uses_object_store = rollout_uses_object_store
-        self.teacher_uses_object_store = teacher_uses_object_store
-        self.namespace = namespace
-        self.object_key_prefixes = object_key_prefixes
-        self.restore_key_prefix = restore_key_prefix
-        self.next_clean_version = 0
-        self.resume_step: int | None = None
+    rollout_uses_object_store: bool
+    teacher_uses_object_store: bool
+    namespace: str
+    object_key_prefixes: list[str]
+    restore_key_prefix: str
+    next_clean_version: int = field(default=0, init=False)
+    resume_step: int | None = field(default=None, init=False)
 
     def on_load_checkpoint(self, global_steps: int) -> None:
         self.next_clean_version = global_steps
@@ -248,25 +241,26 @@ class AuxTrainerState:
         self.next_clean_version = max(self.next_clean_version, watermark)
 
     def cleanup(self, trainer: PPOTrainer) -> None:
-        """Drain rollout and active Aux teacher servers, then reclaim job-scoped auxiliary objects."""
+        """Drain active Aux rollout and teacher servers, then reclaim job-scoped auxiliary objects."""
         from vllm.distributed.aux_output_connector.object_store import aux_salt_prefix
 
         run_prefixes = [
             aux_salt_prefix(root, f"{self.namespace}:").removesuffix("/") for root in self.object_key_prefixes
         ]
-        checkpoint_managers = []
-        if trainer.trainer_mode == "separate_async":
-            checkpoint_managers.append(trainer.standalone_checkpoint_manager)
-        if trainer.checkpoint_manager is not None:
-            checkpoint_managers.append(trainer.checkpoint_manager)
         try:
-            for manager in checkpoint_managers:
-                manager.wait_for_weight_update()
-            servers = ray.get(trainer.llm_server_manager.get_all_servers.remote())
-            if servers:
-                ray.get(trainer.llm_server_manager.remove_servers.remote(servers))
-            for manager in checkpoint_managers:
-                manager.abort_replicas(reject_request=True)
+            if self.rollout_uses_object_store:
+                checkpoint_managers = []
+                if trainer.trainer_mode == "separate_async":
+                    checkpoint_managers.append(trainer.standalone_checkpoint_manager)
+                if trainer.checkpoint_manager is not None:
+                    checkpoint_managers.append(trainer.checkpoint_manager)
+                for manager in checkpoint_managers:
+                    manager.wait_for_weight_update()
+                servers = ray.get(trainer.llm_server_manager.get_all_servers.remote())
+                if servers:
+                    ray.get(trainer.llm_server_manager.remove_servers.remote(servers))
+                for manager in checkpoint_managers:
+                    manager.abort_replicas(reject_request=True)
             if self.teacher_uses_object_store:
                 trainer.teacher_model_manager.abort_replicas(reject_request=True, reset_prefix_cache=False)
             trainer.actor_rollout_wg.execute_func_rank_zero(reclaim_aux_prefixes, run_prefixes)

@@ -43,8 +43,8 @@ class _StubTrainer(PPOTrainer):
         pass
 
 
-def _fake_append_padding_samples(batch, pad_size, eos_token_id, *, use_aux_refs=False):
-    del eos_token_id, use_aux_refs
+def _fake_append_padding_samples(batch, pad_size, eos_token_id):
+    del eos_token_id
     pad_keys = [f"pad{i}_0_0" for i in range(pad_size)]
     return KVBatchMeta(
         partition_id=batch.partition_id,

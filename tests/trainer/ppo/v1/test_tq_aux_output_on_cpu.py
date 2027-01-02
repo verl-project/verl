@@ -14,13 +14,15 @@
 
 import json
 import sys
+import types
 import uuid
 from importlib.util import find_spec
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import quote
 
 import pytest
+import torch
 import transfer_queue as tq
 from hydra import compose, initialize_config_module
 
@@ -36,7 +38,9 @@ from verl.trainer.ppo.v1.tq_aux_output import (
     AuxTrainerState,
     configure_aux_object_store,
 )
+from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 from verl.utils.aux_output import stitch_aux_spans
+from verl.utils.misc.transferqueue_utils import _meta_to_realdata
 
 
 @pytest.fixture
@@ -87,7 +91,7 @@ def test_configure_aux_object_store(aux_config, role, monkeypatch):
             patch.delattr(tq, "resolve_aux_fields")
             # Opting into teacher storage alone must not enable distillation or require AuxOutput APIs.
             assert configure_aux_object_store(aux_config) is None
-            assert not aux_config.transfer_queue.aux_object_store.enable
+            assert "aux_object_store" not in aux_config.transfer_queue
             aux_config.distillation.enabled = True
             with pytest.raises(RuntimeError, match="resolve_aux_fields"):
                 configure_aux_object_store(aux_config)
@@ -155,14 +159,44 @@ async def test_aux_spans_and_agent_loop_packing(monkeypatch, aux_config, rollout
     assert teacher_ref.to_spans() == [("teacher/a", 2, 3), ("teacher/b", 3, 4)]
 
 
-def test_aux_refs_preserved_across_repack_and_padding(aux_config):
+def test_aux_refs_preserved_and_resolved(aux_config, monkeypatch):
     pytest.importorskip("transfer_queue.aux_output")
+    experts = torch.tensor([1, 2, 3], dtype=torch.uint16).view(3, 1, 1)
+    topk_ids = torch.arange(6, dtype=torch.int32).reshape(3, 2)
+    payload = {"routed_experts": experts, "topk_token_ids": topk_ids, "topk_logprobs": -topk_ids.float()}
+
+    def read_aux_fields_batch(_store, spans_list, fields, *, out=None):
+        rows = []
+        for row_index, spans in enumerate(spans_list):
+            row = {field: torch.cat([payload[field][start:end] for _, start, end in spans]) for field in fields}
+            if out is not None and out[row_index] is not None:
+                for field, target in out[row_index].items():
+                    target.copy_(row[field])
+            rows.append((row, None, None))
+        return rows
+
+    store = SimpleNamespace(close=lambda: None)
+    create_store = Mock(return_value=store)
+    object_store_module = SimpleNamespace(
+        create_aux_object_store=create_store,
+        read_aux_fields_batch=read_aux_fields_batch,
+    )
+    for name, module in (
+        ("vllm", types.ModuleType("vllm")),
+        ("vllm.distributed", types.ModuleType("vllm.distributed")),
+        ("vllm.distributed.aux_output_connector", types.ModuleType("vllm.distributed.aux_output_connector")),
+        ("vllm.distributed.aux_output_connector.object_store", object_store_module),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+
     # Neither session repacking nor synthetic padding may open the external store.
-    aux_config.aux_output.object_store = "unused.Store"
+    aux_config.aux_output.object_store = "pkg.MockStore"
     aux_config.aux_output.rollout.use_object_store = True
+    aux_config.actor_rollout_ref.rollout.topk_log_probs = 2
+    aux_config.actor_rollout_ref.rollout.moe_load_balance_metrics_interval = 1
     aux_config.actor_rollout_ref.rollout.external_kv_cache_invalidation = "salt"
     aux_config.transfer_queue.backend.SimpleStorage.num_data_storage_units = 2
-    configure_aux_object_store(aux_config)
+    aux_state = configure_aux_object_store(aux_config)
     partition_id = f"test-{uuid.uuid4().hex}"
     uid = "u0"
     aux_ref = tq.AuxRef.from_spans([("student/a", 0, 3)], seq_len=3)
@@ -172,13 +206,22 @@ def test_aux_refs_preserved_across_repack_and_padding(aux_config):
         tq.kv_put(
             key=f"{uid}_0_0",
             partition_id=partition_id,
-            fields={"session_id": 0, ROLLOUT_AUX_SLOT: aux_ref},
+            fields={
+                "session_id": 0,
+                "prompts": torch.tensor([11, 12], dtype=torch.int64),
+                "responses": torch.tensor([13], dtype=torch.int64),
+                "response_mask": torch.tensor([1], dtype=torch.int64),
+                "advantages": torch.tensor([0.5], dtype=torch.float32),
+                "returns": torch.tensor([1.0], dtype=torch.float32),
+                "rm_scores": torch.tensor([1.0], dtype=torch.float32),
+                "num_turns": 1,
+                ROLLOUT_AUX_SLOT: aux_ref,
+            },
             tag={"status": "success", "global_steps": 4},
         )
         tq.kv_put(key=f"{uid}_0", partition_id=partition_id, tag=tq_schema.session_tag("finished", session_id=0))
 
         dataloader = object.__new__(StreamingDataloaderAsync)
-        dataloader.config = aux_config
         dataloader.global_steps = 5
         dataloader.default_rollout_n = 2
         dataloader.agent_loop_manager = SimpleNamespace(generate_sequences=lambda _batch: None)
@@ -186,12 +229,30 @@ def test_aux_refs_preserved_across_repack_and_padding(aux_config):
         assert dataloader._reissue_inflight_prompts(partition_id) == 1
 
         batch = tq.KVBatchMeta(keys=[f"{uid}_1_0"], tags=[{"seq_len": 3}], partition_id=partition_id)
-        padded_batch = append_padding_samples(batch, pad_size=1, eos_token_id=2, use_aux_refs=True)
+        padded_batch = append_padding_samples(batch, pad_size=1, eos_token_id=2)
         stored_refs = tq.kv_batch_get(
-            keys=padded_batch.keys, partition_id=partition_id, select_fields=[ROLLOUT_AUX_SLOT], resolve_aux=False
-        )[ROLLOUT_AUX_SLOT]
-        assert stored_refs[0] == aux_ref
-        assert stored_refs[1] == aux_ref.zero_like(SYNTHETIC_PADDING_SEQ_LEN)
+            keys=padded_batch.keys, partition_id=partition_id, select_fields=[ROLLOUT_AUX_SLOT]
+        ).get(ROLLOUT_AUX_SLOT)
+        create_store.assert_not_called()
+        assert stored_refs.tolist() == [aux_ref, aux_ref.zero_like(SYNTHETIC_PADDING_SEQ_LEN)]
+
+        metric_trainer = SimpleNamespace(
+            config=aux_config,
+            use_critic=False,
+            aux_state=aux_state,
+            global_steps=5,
+            _rollout_moe_lb_metrics_accumulator=None,
+        )
+        metric_data = PPOTrainer._fetch_metric_data(metric_trainer, padded_batch)["data"]
+        assert ROLLOUT_AUX_SLOT not in metric_data.keys() and "rollout_topk_ids" not in metric_data.keys()
+        assert metric_data.to_padded_tensor()["routed_experts"].shape == (2, SYNTHETIC_PADDING_SEQ_LEN, 1, 1)
+
+        resolved = _meta_to_realdata(padded_batch)
+        assert ROLLOUT_AUX_SLOT not in resolved.keys()
+        assert resolved["routed_experts"].values()[:3].flatten().tolist() == [1, 2, 3]
+        assert not resolved["routed_experts"].values()[3:].any()
+        assert resolved["rollout_topk_ids"].values()[:3].equal(topk_ids)
+        assert not resolved["rollout_topk_ids"].values()[3:].any()
     finally:
         existing_keys = list((tq.kv_list(partition_id=partition_id) or {}).get(partition_id, {}).keys())
         if existing_keys:
@@ -265,3 +326,14 @@ def test_aux_reclaim_watermark_and_cleanup(monkeypatch):
         ("teacher_abort", True, False),
     }
     assert set(events[-2:]) == {"student/ns%3A", "teacher/ns%3A"}
+
+    # Teacher-only AuxOutput must not touch rollout servers during shutdown.
+    events.clear()
+    AuxTrainerState(
+        rollout_uses_object_store=False,
+        teacher_uses_object_store=True,
+        namespace="ns",
+        object_key_prefixes=["teacher"],
+        restore_key_prefix="restore/",
+    ).cleanup(trainer)
+    assert events == [("teacher_abort", True, False), "teacher/ns%3A"]

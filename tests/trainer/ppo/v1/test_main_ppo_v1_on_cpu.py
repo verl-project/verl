@@ -75,13 +75,7 @@ def test_task_runner_spawns_dataloader_before_trainer_init_and_cleans_up_with_ti
         {
             "transfer_queue": {"enable": False},
             "trainer": {"v1": {"trainer_mode": "sync"}},
-            "actor_rollout_ref": {"rollout": {}},
-            "aux_output": {
-                "rollout": {"use_object_store": False},
-                "teacher": {"use_object_store": False},
-                "object_store": "mooncake",
-                "object_store_extra_config": {},
-            },
+            "aux_output": {"rollout": {"use_object_store": False}, "teacher": {"use_object_store": False}},
         }
     )
     events = []

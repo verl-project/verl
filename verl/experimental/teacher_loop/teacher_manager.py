@@ -134,7 +134,6 @@ class AsyncTeacherLLMServerManager:
         sampling_params = _get_teacher_sampling_params(teacher_model_config, self.distillation_loss_config)
         request_kwargs = {}
         if inference.enable_aux_object_store:
-            assert dispatch_step is not None, "External teacher outputs require the sample's dispatch step"
             sampling_params["prompt_logprobs"] = None
             request_kwargs["teacher_cache_salt"] = f"{inference.prefix_cache_namespace}:{int(dispatch_step) - 1}"
         teacher_output = await client.generate(
@@ -151,7 +150,6 @@ class AsyncTeacherLLMServerManager:
         if inference.enable_aux_object_store:
             # With one generated token, the raw spans cover the entire teacher input.
             spans = teacher_output.aux_objects
-            assert spans, f"Teacher {teacher_key!r} returned no AuxOutput spans"
             _, start, _ = spans[0]
             _, _, end = spans[-1]
             assert start == 0 and end == len(sequence_ids), (
