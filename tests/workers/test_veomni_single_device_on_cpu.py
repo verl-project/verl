@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
 for _mod in (
     "veomni",
@@ -83,3 +84,17 @@ def test_only_single_device_mode_rejects_model_offload(offload):
         _build(1, init_device=DEVICE, **{offload: True})
 
     assert _build(2, init_device=DEVICE, **{offload: True})[0].data_parallel_mode == "fsdp2"
+
+
+def test_single_device_snapshot_and_restore():
+    engine, _ = _build(1, init_device=DEVICE)
+    engine.module = torch.nn.Linear(4, 4)  # plain parameters, as VeOmni leaves them on one device
+    before = engine.module.weight.detach().clone()
+
+    saved = engine.save_model_to_cpu()
+    with torch.no_grad():
+        engine.module.weight.add_(1.0)
+    with patch.object(torch.distributed, "barrier"):
+        engine.restore_model_from_cpu(saved)
+
+    torch.testing.assert_close(engine.module.weight, before)
