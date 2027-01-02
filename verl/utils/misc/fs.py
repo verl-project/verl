@@ -289,8 +289,8 @@ def local_mkdir_safe(path):
         working_dir = os.getcwd()
         path = os.path.join(working_dir, path)
 
-    # Using hash value of path as lock file name to avoid long file name
-    lock_filename = f"ckpt_{hash(path) & 0xFFFFFFFF:08x}.lock"
+    # The lock name must be identical across processes; built-in hash() is salted per interpreter.
+    lock_filename = f"ckpt_{md5_encode(path)[:8]}.lock"
     lock_path = os.path.join(tempfile.gettempdir(), lock_filename)
 
     try:
