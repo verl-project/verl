@@ -175,6 +175,29 @@ def _normalize_tq_position_ids(data: TensorDict) -> None:
     data["position_ids"] = tu.nested_tensor_from_tensor_list(samples, ragged_idx=2)
 
 
+def _check_realdata_matches_meta(tensordict: TensorDict, meta: BatchMeta) -> None:
+    """Fail at the TransferQueue read when it returns fewer samples than the metadata names.
+
+    TransferQueue answers an empty TensorDict, with only a warning, when the controller has
+    no fields registered for the requested samples. That happens when a producer's put landed
+    in storage but its data-status update was never acknowledged by the controller (logged as
+    "Timeout waiting for data status update ACK from controller"). Without this check the
+    caller receives a TensorDict that only holds the meta_info scalars and fails later with an
+    unrelated-looking KeyError (e.g. ``'loss_mask'`` in ``compute_log_prob``).
+    """
+    num_samples = tensordict.batch_size[0] if len(tensordict.batch_size) > 0 else 0
+    if num_samples == meta.size:
+        return
+    raise RuntimeError(
+        f"TransferQueue returned {num_samples} samples for a BatchMeta of size {meta.size} "
+        f"(fields: {meta.field_names}). The missing samples were most likely written to storage but "
+        "never marked ready by the TransferQueue controller, which happens when a put does not get "
+        "its data-status update ACK in time (look for 'Timeout waiting for data status update ACK "
+        "from controller' in the worker logs). Raising TQ_DATA_UPDATE_RESPONSE_TIMEOUT (default 30s) "
+        "in the environment of every Ray worker avoids this when the controller is just slow."
+    )
+
+
 async def _async_meta_to_realdata(meta: BatchMeta | KVBatchMeta) -> TensorDict:
     if isinstance(meta, KVBatchMeta):
         meta = await async_kv_batch_meta2batch_meta(meta)
@@ -186,6 +209,7 @@ async def _async_meta_to_realdata(meta: BatchMeta | KVBatchMeta) -> TensorDict:
 
     tq_client = tq.get_client()
     tensordict = await tq_client.async_get_data(meta)
+    _check_realdata_matches_meta(tensordict, meta)
     _normalize_tq_position_ids(tensordict)
 
     for key, val in meta_info.items():
@@ -325,6 +349,13 @@ async def async_kv_batch_meta2batch_meta(meta: KVBatchMeta) -> BatchMeta:
         TQ_INITIALIZED = True
     tq_client = tq.get_client()
     batch_meta = await tq_client.async_kv_retrieve_meta(keys=meta.keys, partition_id=meta.partition_id, create=False)
+    # TransferQueue leaves unknown keys out of the result, so check before the requested count is lost.
+    if batch_meta.size != len(meta.keys):
+        raise RuntimeError(
+            f"TransferQueue found only {batch_meta.size} of {len(meta.keys)} requested keys in partition "
+            f"{meta.partition_id!r}. The missing keys were cleared or never registered (the TransferQueue "
+            "controller log lists them)."
+        )
     fields = meta.fields
     if fields is not None:
         if isinstance(fields, str):
