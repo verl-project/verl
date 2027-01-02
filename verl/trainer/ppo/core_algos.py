@@ -39,6 +39,7 @@ from verl.trainer.ppo.triage import (
     prepare_triage_mini_batch,
 )
 from verl.trainer.utils.groupwise import as_torch_index, group_mean_std
+from verl.utils.logger.deferred import host_scalar
 from verl.utils.logger.metric import AggregationType, Metric
 from verl.utils.misc.import_utils import deprecated
 from verl.workers.config import ActorConfig
@@ -1431,7 +1432,8 @@ def compute_policy_loss_vanilla(
         "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach(),
     }
     if not metrics_as_tensors:
-        pg_metrics = {key: value.item() for key, value in pg_metrics.items()}
+        # .item() each; DeferredScalars inside verl.utils.logger.deferred.defer_host_scalars()
+        pg_metrics = {key: host_scalar(value) for key, value in pg_metrics.items()}
     return pg_loss, pg_metrics
 
 
