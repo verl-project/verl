@@ -17,7 +17,6 @@ Metrics related to the PPO trainer.
 
 import logging
 from collections import defaultdict
-from functools import partial
 from typing import Any, Callable
 
 import numpy as np
@@ -895,6 +894,35 @@ def calc_maj_val(data: list[dict[str, Any]], vote_key: str, val_key: str) -> flo
     return maj_val
 
 
+def _bootstrap_majority(
+    preds: list[Any], values: list[Any], n: int, n_bootstrap: int, seed: int
+) -> tuple[float, float]:
+    """Bootstrap the first sampled value of the winning prediction, as in calc_maj_val."""
+    labels = {}
+    ids = np.array([labels.setdefault(pred, len(labels)) for pred in preds], dtype=np.intp)
+    # Match bootstrap_metric's exact draws and the state it leaves in the global RNG.
+    np.random.seed(seed)
+    draws = np.random.choice(len(preds), size=(n_bootstrap, n), replace=True)
+    winners = np.empty(n_bootstrap, dtype=np.intp)
+
+    # Bound temporary arrays even when every response has a different prediction.
+    width = len(labels)
+    block_size = max(1, 65536 // max(n, width))
+    for start in range(0, n_bootstrap, block_size):
+        block = draws[start : start + block_size]
+        rows = np.arange(len(block))
+        # Give each row a disjoint range of label IDs for a single histogram.
+        keys = ids[block] + rows[:, None] * width
+        counts = np.bincount(keys.ravel())
+        # Compare in draw order, not label order: ties and repeated predictions
+        # must both select the first sampled occurrence of the winning label.
+        first = counts[keys].argmax(axis=1)
+        winners[start : start + len(block)] = block[rows, first]
+
+    samples = np.asarray(values, dtype=np.float64)[winners]
+    return float(np.mean(samples)), float(np.std(samples))
+
+
 def process_validation_metrics(
     data_sources: list[str],
     sample_uids: list[str],
@@ -1043,18 +1071,7 @@ def process_validation_metrics(
 
                         # compute maj metrics
                         if has_pred:
-                            # create vote_data
-                            vote_data = [
-                                {"val": val, "pred": pred} for val, pred in zip(var_vals, pred_vals, strict=True)
-                            ]
-                            # compute maj metrics
-                            [(maj_n_mean, maj_n_std)] = bootstrap_metric(
-                                data=vote_data,
-                                subset_size=n,
-                                reduce_fns=[partial(calc_maj_val, vote_key="pred", val_key="val")],
-                                n_bootstrap=n_bootstrap,
-                                seed=seed,
-                            )
+                            maj_n_mean, maj_n_std = _bootstrap_majority(pred_vals, var_vals, n, n_bootstrap, seed)
                             metric[f"maj@{n}/mean"] = maj_n_mean
                             metric[f"maj@{n}/std"] = maj_n_std
 
