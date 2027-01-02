@@ -1,0 +1,57 @@
+# This example grants no Node access. Explicit REPLACE additionally needs a separately
+# scoped Node role and admission policy. See docs/advance/kuberay_infra.md, Section 5.4.
+# Example for the trusted Ray head Pod hosting the adapter actor in namespace training.
+# To reuse its service account, omit this example account and update each binding subject.
+# Bind only where the adapter runs. Other processes with the same credentials share these permissions.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: verl-infra
+  namespace: training
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: verl-infra-reader
+  namespace: training
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: verl-infra-reader
+  namespace: training
+subjects:
+  - kind: ServiceAccount
+    name: verl-infra
+    namespace: training
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: verl-infra-reader
+---
+# Optional and unbound. In a shared namespace, restrict eviction to owned workers via admission policy.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: verl-infra-recovery
+  namespace: training
+rules:
+  - apiGroups: ["ray.io"]
+    resources: ["rayclusters"]
+    resourceNames: ["demo"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods/eviction"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["verl-infra-approvals"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["verl-infra-journal"]
+    verbs: ["get", "update"]
