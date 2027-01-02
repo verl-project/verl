@@ -207,20 +207,22 @@ def _fake_quantize_nvfp4_kernel(
     tl.store(out_ptr + offsets, out.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-def _check_input(x: torch.Tensor, what: str) -> None:
-    if x.ndim != 2 or x.dtype not in (torch.bfloat16, torch.float16) or not x.is_cuda:
-        raise ValueError(f"{what} takes a 2D BF16/FP16 CUDA tensor, got {x.dtype} {tuple(x.shape)}")
+def _check_input(x: torch.Tensor, what: str, *, allow_fp32: bool = False) -> None:
+    allowed_dtypes = (torch.bfloat16, torch.float16, torch.float32) if allow_fp32 else (torch.bfloat16, torch.float16)
+    if x.ndim != 2 or x.dtype not in allowed_dtypes or not x.is_cuda:
+        dtype_desc = "BF16/FP16/FP32" if allow_fp32 else "BF16/FP16"
+        raise ValueError(f"{what} takes a 2D {dtype_desc} CUDA tensor, got {x.dtype} {tuple(x.shape)}")
     if x.shape[1] % _BLOCK:
         raise ValueError(f"{what} needs a multiple of {_BLOCK} columns, got {x.shape[1]}")
 
 
 def quantize_nvfp4(x: torch.Tensor, global_scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize a 2D BF16/FP16 CUDA tensor to NVFP4 with a given float32 global scale.
+    """Quantize a 2D BF16/FP16/FP32 CUDA tensor to NVFP4 with a given float32 global scale.
 
     Returns the packed E2M1 values ``[M, N / 2]`` (uint8, low nibble first) and the
     row-major E4M3 block scales ``[M, N / 16]``.
     """
-    _check_input(x, "NVFP4 quantization")
+    _check_input(x, "NVFP4 quantization", allow_fp32=True)
     m, n = x.shape
     x = x.contiguous()
     global_scale = global_scale.to(device=x.device, dtype=torch.float32).reshape(1)
