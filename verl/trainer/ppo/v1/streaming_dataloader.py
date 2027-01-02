@@ -639,10 +639,14 @@ class StreamingDataloader:
             del cache[uid]
 
         new_uids = candidate_uids - cache.keys()
-        traj_keys = [k for k in self.partitions[partition_id] if tq_schema.uid_of(k) in new_uids]
+        # A poll can see the same terminal groups many times before the next
+        # completion. Do not walk every trajectory when all of them are cached.
+        traj_keys = []
+        if new_uids:
+            traj_keys = [k for k in self.partitions[partition_id] if tq_schema.uid_of(k) in new_uids]
         use_reward = self.filter_groups_metric == FILTER_GROUPS_REWARD_METRIC
         metrics_by_uid: dict[str, list[float]] = defaultdict(list)
-        missing_uids = new_uids - {tq_schema.uid_of(k) for k in traj_keys}
+        missing_uids = set()
 
         if traj_keys:
             field = "rm_scores" if use_reward else "extra_fields"
@@ -659,6 +663,9 @@ class StreamingDataloader:
                     else:
                         metrics_by_uid[uid].append(float(info[self.filter_groups_metric]))
 
+        # Groups with no trajectories have no metric entry. Keep explicit
+        # per-row misses too, even when another row of the same group succeeded.
+        missing_uids.update(new_uids - metrics_by_uid.keys())
         if missing_uids:
             raise RuntimeError(
                 f"Finished groups are missing DAPO metric {self.filter_groups_metric!r}: {sorted(missing_uids)[:5]}"
