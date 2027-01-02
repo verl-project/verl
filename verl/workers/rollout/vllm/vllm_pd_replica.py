@@ -34,6 +34,7 @@ from verl.utils.distributed.device import get_device_name, get_resource_name
 from verl.utils.distributed.net_utils import is_valid_ipv6_address
 from verl.workers.config import HFModelConfig, KVCachePoolConfig, RolloutConfig
 from verl.workers.rollout.pd_ports import release_pd_ports, reserve_pd_ports
+from verl.workers.rollout.replica import gather_server_calls
 from verl.workers.rollout.vllm.kv_cache_pool import (
     build_pd_kv_transfer_config,
     mooncake_json_path_for_pool,
@@ -375,17 +376,11 @@ class vLLMPDReplica(vLLMReplica):
             raise RuntimeError("PD servers have not been launched")
 
         async def _abort_role(servers: list[ActorHandle]) -> list[dict[str, Any]]:
-            return list(
-                await asyncio.gather(
-                    *[
-                        server.abort_all_requests.remote(
-                            reject_request=reject_request,
-                            reset_prefix_cache=reset_prefix_cache,
-                            abort_only=abort_only,
-                        )
-                        for server in servers
-                    ]
-                )
+            return await gather_server_calls(
+                [server.abort_all_requests for server in servers],
+                reject_request=reject_request,
+                reset_prefix_cache=reset_prefix_cache,
+                abort_only=abort_only,
             )
 
         prefill_results = await _abort_role(self._prefill_servers)
@@ -399,14 +394,14 @@ class vLLMPDReplica(vLLMReplica):
 
     async def drain_requests(self):
         """Drain every prefill and decode engine."""
-        await asyncio.gather(*[server.wait_for_requests_to_drain.remote() for server in self.servers])
+        await gather_server_calls([server.wait_for_requests_to_drain for server in self.servers])
 
     async def disconnect_kv_transfer_peers(self):
         """On Ascend with kv_cache_pool, disconnect Mooncake peers on every prefill and decode engine."""
         if not self._is_ascend_platform() or not self.config.kv_cache_pool.enabled:
             return
-        await asyncio.gather(
-            *[server.collective_rpc.remote(method="disconnect_kv_transfer_peers") for server in self.servers]
+        await gather_server_calls(
+            [server.collective_rpc for server in self.servers], method="disconnect_kv_transfer_peers"
         )
 
     def _release_consumers_first(self) -> bool:
@@ -415,10 +410,10 @@ class vLLMPDReplica(vLLMReplica):
     async def sleep_engines(self):
         """Sleep consumers first when Mooncake peers share KV memory."""
         if self._release_consumers_first():
-            await asyncio.gather(*[server.sleep.remote() for server in self._decode_servers])
-            await asyncio.gather(*[server.sleep.remote() for server in self._prefill_servers])
+            await gather_server_calls([server.sleep for server in self._decode_servers])
+            await gather_server_calls([server.sleep for server in self._prefill_servers])
             return
-        await asyncio.gather(*[server.sleep.remote() for server in self.servers])
+        await gather_server_calls([server.sleep for server in self.servers])
 
     async def release_kv_cache_engines(self):
         """Release decode KV caches before prefill when Mooncake peers share memory."""

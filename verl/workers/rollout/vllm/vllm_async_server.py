@@ -66,6 +66,7 @@ from verl.workers.rollout.replica import (
     RolloutMode,
     RolloutReplica,
     TokenOutput,
+    gather_server_calls,
     prefix_cache_salt,
     prefix_cache_salting_enabled,
 )
@@ -2041,15 +2042,11 @@ class vLLMReplica(RolloutReplica):
         vLLMHttpServer.abort_all_requests(). reset_prefix_cache and
         reject_request apply only when abort_only is False.
         """
-        results = await asyncio.gather(
-            *[
-                server.abort_all_requests.remote(
-                    reject_request=reject_request,
-                    reset_prefix_cache=reset_prefix_cache,
-                    abort_only=abort_only,
-                )
-                for server in self.servers
-            ]
+        results = await gather_server_calls(
+            [server.abort_all_requests for server in self.servers],
+            reject_request=reject_request,
+            reset_prefix_cache=reset_prefix_cache,
+            abort_only=abort_only,
         )
 
         total_aborted = sum(r.get("aborted_count", 0) for r in results)

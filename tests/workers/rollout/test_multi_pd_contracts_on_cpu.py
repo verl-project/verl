@@ -23,7 +23,15 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from test_pd_contracts_on_cpu import PORTS, REPLICA, SERVER, _load_functions, _metrics_pd_replica, _remote
+from test_pd_contracts_on_cpu import (
+    PORTS,
+    REPLICA,
+    SERVER,
+    _load_functions,
+    _load_server_calls,
+    _metrics_pd_replica,
+    _remote,
+)
 
 ADAPTER = "verl/workers/rollout/vllm/vllm_rollout.py"
 UTILS = "verl/workers/rollout/vllm/utils/vllm_utils.py"
@@ -270,7 +278,7 @@ def _bind_pd_lifecycle(replica):
         "sleep_engines",
         "release_kv_cache_engines",
     ]
-    loaded = _load_functions(REPLICA, names, "vLLMPDReplica")
+    loaded = _load_functions(REPLICA, names, "vLLMPDReplica", gather_server_calls=_load_server_calls())
     for name in names:
         setattr(replica, name, types.MethodType(getattr(loaded, name), replica))
     vllm = _load_functions(SERVER, ["sleep", "release_kv_cache"], "vLLMReplica")
@@ -322,7 +330,9 @@ def test_sleep_drains_every_engine_and_orders_mooncake_consumers_first(device, b
 
 
 def test_abort_finishes_every_prefill_before_any_decode():
-    abort = _load_functions(REPLICA, ["abort_all_requests"], "vLLMPDReplica").abort_all_requests
+    abort = _load_functions(
+        REPLICA, ["abort_all_requests"], "vLLMPDReplica", gather_server_calls=_load_server_calls()
+    ).abort_all_requests
     events = []
 
     def server(name):
