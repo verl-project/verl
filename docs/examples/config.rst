@@ -118,15 +118,20 @@ Custom Dataloader
    trainer:
      total_training_steps: 1000
 
-- ``data.custom_dataloader._target_``: Import path of the loader class. Other fields
-  are constructor arguments, passed intact without instantiating nested targets.
+- ``data.custom_dataloader._target_`` is the dotted import path of a loader class.
+  V1 synchronous PPO also accepts a factory function that returns a fresh
+  iterable for each split. Other fields are keyword arguments. Nested mappings
+  and lists are passed through without instantiating nested targets.
 - Verl creates separate train/validation instances and supplies ``_split``,
   ``_batch_size``, ``_data_config``, ``_tokenizer``, ``_processor``, and ``_collate_fn``.
-  Implement ``__iter__()`` yielding collated batches containing ``raw_prompt``;
-  only the training loader may repeat. Each validation iteration must start fresh
+  The read-only ``_data_config`` includes the configured seed. Yield collated
+  dictionaries containing ``raw_prompt``. Synchronous PPO also accepts ``DataProto``
+  batches and uses their tensor and non-tensor rows, excluding ``meta_info``.
+  Only the training loader may repeat. Each validation iteration must start fresh
   and terminate. See the `loader contract <https://github.com/verl-project/verl/blob/main/verl/utils/dataset/dataloader.py>`_.
-- Unsized loaders require ``trainer.total_training_steps``. Resume requires paired
-  ``state_dict()`` / ``load_state_dict()`` methods; model-only saving does not.
+- Unsized loaders require a positive ``trainer.total_training_steps``. To resume,
+  implement both ``state_dict()`` and ``load_state_dict(state)`` on the training
+  loader. Omitting both still allows model checkpoints.
 
 Defaults to ``null``. Leave unset or set ``data.custom_dataloader: null`` to use
 the default dataset, sampler, and dataloader. Do not combine a custom loader with

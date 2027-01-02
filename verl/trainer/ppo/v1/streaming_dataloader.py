@@ -166,6 +166,7 @@ class StreamingDataloader:
             self.train_dataloader = create_custom_dataloader(
                 config.data,
                 split="train",
+                trainer_mode=self.trainer_mode,
                 batch_size=self.gen_batch_size,
                 tokenizer=tokenizer,
                 processor=processor,
@@ -422,9 +423,13 @@ class StreamingDataloader:
         logger.info("Saving model checkpoint without dataloader state; full training resume is unsupported.")
         return False
 
+    def supports_dataloader_resume(self) -> bool:
+        """Check the live reader, which may have been returned by a factory."""
+        return callable(getattr(self.train_dataloader, "load_state_dict", None))
+
     def _load_dataloader_state(self, local_global_step_folder: str, *, require_file: bool) -> None:
         dataloader_path = os.path.join(os.path.abspath(local_global_step_folder), "data.pt")
-        if self._is_custom_dataloader() and not callable(getattr(self.train_dataloader, "load_state_dict", None)):
+        if self._is_custom_dataloader() and not self.supports_dataloader_resume():
             raise ValueError(
                 "Cannot resume training: the custom dataloader does not support checkpoint restoration. "
                 "Start a new run with trainer.resume_mode=disable; saved model weights remain usable."
@@ -478,7 +483,9 @@ class StreamingDataloader:
             self.train_dataloader_it = iter(self.train_dataloader)
             batch_dict = next(self.train_dataloader_it)
         if custom_loader:
-            validate_custom_batch(batch_dict, split="train", batch_size=self.gen_batch_size)
+            batch_dict = validate_custom_batch(
+                batch_dict, split="train", batch_size=self.gen_batch_size, trainer_mode=self.trainer_mode
+            )
         batch_dict["uid"] = np.array([str(uuid.uuid4()) for _ in range(len(batch_dict["raw_prompt"]))], dtype=object)
         return tu.get_tensordict(batch_dict)
 

@@ -24,6 +24,8 @@ from hydra.errors import InstantiationException
 from hydra.utils import get_class, instantiate
 from omegaconf import DictConfig, OmegaConf, open_dict
 
+from verl import DataProto
+
 logger = logging.getLogger(__name__)
 
 RUNTIME_ARGUMENTS = frozenset({"_data_config", "_split", "_batch_size", "_tokenizer", "_processor", "_collate_fn"})
@@ -32,7 +34,7 @@ RUNTIME_ARGUMENTS = frozenset({"_data_config", "_split", "_batch_size", "_tokeni
 class PromptDataLoader(Protocol):
     """Collated batches; the training loader owns repetition, validation needs fresh finite iterations."""
 
-    def __iter__(self) -> Iterator[dict[str, Any]]: ...
+    def __iter__(self) -> Iterator[dict[str, Any] | DataProto]: ...
 
 
 class StatefulPromptDataLoader(PromptDataLoader, Protocol):
@@ -89,6 +91,7 @@ def create_custom_dataloaders(
         train = create_custom_dataloader(
             config.data,
             split="train",
+            trainer_mode=trainer_mode,
             batch_size=gen_batch_size,
             tokenizer=tokenizer,
             processor=processor,
@@ -116,6 +119,7 @@ def create_custom_dataloaders(
             val = create_custom_dataloader(
                 config.data,
                 split="val",
+                trainer_mode=trainer_mode,
                 batch_size=val_batch_size,
                 tokenizer=tokenizer,
                 processor=processor,
@@ -130,12 +134,22 @@ def create_custom_dataloaders(
 
 
 def create_custom_dataloader(
-    data_config: DictConfig, *, split: str, batch_size: int, tokenizer: Any, processor: Any, collate_fn: Any
+    data_config: DictConfig,
+    *,
+    split: str,
+    batch_size: int,
+    tokenizer: Any,
+    processor: Any,
+    collate_fn: Any,
+    trainer_mode: str | None = None,
 ) -> PromptDataLoader:
     """Construct one role's loader without recursively instantiating its configuration."""
     config = data_config.get("custom_dataloader")
-    if not isinstance(config, (DictConfig | Mapping)) or not isinstance(config.get("_target_"), str):
-        raise ValueError("data.custom_dataloader must contain a class _target_.")
+    target = config.get("_target_") if isinstance(config, Mapping) else None
+    if not isinstance(target, str):
+        raise ValueError("data.custom_dataloader must contain a string _target_.")
+    if trainer_mode == "sync" and ("." not in target or not all(part.isidentifier() for part in target.split("."))):
+        raise ValueError("data.custom_dataloader._target_ must be a dotted import path.")
     reserved = RUNTIME_ARGUMENTS | {"_args_", "_partial_", "_recursive_", "_convert_"}
     collisions = reserved.intersection(config)
     if collisions:
@@ -151,10 +165,11 @@ def create_custom_dataloader(
     context = deepcopy(data_config)
     OmegaConf.set_readonly(context, True)
     try:
-        get_class(config["_target_"])  # Reject function targets, including factories returning shared instances.
-        # Bind user configuration first so Hydra cannot reinterpret live runtime inputs as configs.
+        if trainer_mode != "sync":
+            get_class(target)  # Only synchronous PPO accepts factories.
+        # Let Hydra validate the callable and bind user options before supplying live runtime objects.
         constructor = instantiate(config, _partial_=True, _recursive_=False, _convert_="none")
-        logger.info("Constructing custom %s dataloader %s", split, config["_target_"])
+        logger.info("Constructing custom %s dataloader %s", split, target)
         loader = constructor(
             _data_config=context,
             _split=split,
@@ -164,7 +179,7 @@ def create_custom_dataloader(
             _collate_fn=collate_fn,
         )
     except (InstantiationException, ImportError, ValueError, TypeError) as error:
-        raise ValueError(f"Cannot construct custom {split} dataloader {config['_target_']!r}: {error}") from error
+        raise ValueError(f"Cannot construct custom {split} dataloader with _target_={target!r}: {error}") from error
 
     methods = ["__iter__"]
     if split == "train" and any(
@@ -178,8 +193,16 @@ def create_custom_dataloader(
     return loader
 
 
-def validate_custom_batch(batch: Any, *, split: str, batch_size: int) -> None:
-    """Check consumed batches, without probing or advancing a source iterator."""
+def validate_custom_batch(
+    batch: Any, *, split: str, batch_size: int, trainer_mode: str | None = None
+) -> dict[str, Any]:
+    """Return the prompt fields without probing or advancing a source iterator."""
+    if trainer_mode == "sync" and isinstance(batch, DataProto):
+        # Only row-aligned fields belong in the prompt batch, not batch-level meta_info.
+        tensors = batch.batch.to_dict() if batch.batch is not None else {}
+        if duplicates := tensors.keys() & batch.non_tensor_batch.keys():
+            raise ValueError(f"Custom {split} DataProto has duplicate fields: {sorted(duplicates)}")
+        batch = {**tensors, **batch.non_tensor_batch}
     if not isinstance(batch, dict) or "raw_prompt" not in batch:
         raise TypeError(f"Custom {split} dataloader must yield batch dictionaries containing raw_prompt.")
     try:
@@ -197,6 +220,7 @@ def validate_custom_batch(batch: Any, *, split: str, batch_size: int) -> None:
             raise TypeError(f"Custom {split} dataloader field {key!r} must be batched.") from error
         if size != count:
             raise ValueError(f"Custom {split} dataloader field {key!r} has {size} rows; expected {count}.")
+    return batch
 
 
 def close_dataloaders(*loaders: PromptDataLoader | None) -> None:
