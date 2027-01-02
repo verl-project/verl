@@ -198,6 +198,21 @@ def test_multi_turn_compute_gae_advantage_return():
     print(f" [CORRECT] \n\n{adv1=}, \n\n{ret1=}")
 
 
+def test_gae_tensor_lambdas():
+    rewards = torch.tensor([[0.0, 1.0, 2.0], [1.0, 2.0, 3.0]])
+    values = torch.ones_like(rewards)
+    mask = torch.tensor([[1, 1, 1], [1, 0, 1]])
+    gamma = torch.tensor([0.9, 1.0])
+    actor_lam = torch.tensor([0.5, 1.0])
+    critic_lam = torch.tensor([1.0, 0.0])
+
+    actor, returns = compute_gae_advantage_return(rewards, values, mask, gamma, actor_lam, lam_critic=critic_lam)
+    expected_actor, _ = compute_gae_advantage_return(rewards, values, mask, gamma, actor_lam)
+    _, expected_returns = compute_gae_advantage_return(rewards, values, mask, gamma, critic_lam)
+    torch.testing.assert_close(actor, expected_actor)
+    torch.testing.assert_close(returns, expected_returns)
+
+
 def _make_group_index(batch_size: int, num_groups: int) -> np.ndarray:
     """Create a numpy index array ensuring each group has at least 2 samples."""
     assert num_groups * 2 <= batch_size, "batch_size must allow >=2 samples per group"
