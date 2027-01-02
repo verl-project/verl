@@ -785,10 +785,13 @@ class AgentLoopWorker:
         sampling_params: dict[str, Any],
         trajectory: dict[str, Any],
         *,
-        agent_name: str,
+        agent_name: str | None,
         trace: bool = True,
         **kwargs,
     ) -> _InternalAgentLoopOutput:
+        # Concatenating datasets can turn an omitted agent name into a null value.
+        if agent_name is None:
+            agent_name = self.rollout_config.agent.default_agent_loop
         with rollout_trace_attr(
             step=trajectory["step"],
             sample_index=trajectory["sample_index"],

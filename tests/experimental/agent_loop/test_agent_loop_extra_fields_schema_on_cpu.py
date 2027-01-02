@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import json
 import warnings
 from contextlib import nullcontext
 from typing import Any, Optional
@@ -24,6 +25,7 @@ import torch
 from omegaconf import OmegaConf
 
 import verl.experimental.agent_loop.agent_loop as agent_loop_module
+from verl import DataProto
 from verl.experimental.agent_loop.agent_loop import (
     AgentLoopMetrics,
     AgentLoopOutput,
@@ -32,7 +34,9 @@ from verl.experimental.agent_loop.agent_loop import (
     _InternalAgentLoopOutput,
 )
 from verl.experimental.agent_loop.single_turn_agent_loop import SingleTurnAgentLoop
-from verl.utils.dataset.rl_dataset import RLHFDataset
+from verl.experimental.agent_loop.tool_agent_loop import ToolAgentLoop
+from verl.utils.dataset.rl_dataset import RLHFDataset, collate_fn
+from verl.workers.config import AgentLoopConfig, RolloutConfig
 from verl.workers.rollout.replica import TokenOutput
 
 
@@ -129,6 +133,49 @@ def _make_agent_loop_output() -> AgentLoopOutput:
         response_mask=[1, 1],
         metrics=AgentLoopMetrics(),
     )
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_uses_configured_default_for_missing_name_in_mixed_files(tmp_path, monkeypatch):
+    files = []
+    for name, fields in [("implicit", {}), ("explicit", {"agent_name": "single_turn_agent"})]:
+        path = tmp_path / f"{name}.jsonl"
+        row = {"prompt": [{"role": "user", "content": name}], **fields}
+        path.write_text(json.dumps(row) + "\n")
+        files.append(str(path))
+
+    worker = object.__new__(AgentLoopWorker)
+    worker.rollout_config = RolloutConfig(
+        name="vllm", agent=AgentLoopConfig(default_agent_loop="tool_agent"), prompt_length=16, response_length=16
+    )
+    worker.config = OmegaConf.create(
+        {"data": {"filter_overlong_prompts": False}, "actor_rollout_ref": {"rollout": worker.rollout_config}}
+    )
+    worker.tokenizer = _FakeTokenizer()
+    worker.tokenizer.pad_token_id = 0
+    worker.llm_client = _FakeServerManager()
+    worker.dataset_cls = RLHFDataset
+    worker.tools = []
+    worker.processor = worker.hf_model_type = worker.reward_loop_worker_handles = None
+    worker.distillation_enabled = False
+    worker.mm_processor_kwargs = {}
+    selected = {}
+
+    async def record_loop(self, sampling_params, *, raw_prompt, **kwargs):
+        selected[raw_prompt[0]["content"]] = type(self)
+        return _make_agent_loop_output()
+
+    monkeypatch.setattr(SingleTurnAgentLoop, "run", record_loop)
+    monkeypatch.setattr(ToolAgentLoop, "run", record_loop)
+    dataset = RLHFDataset(files, worker.tokenizer, worker.config.data)
+    batch = DataProto.from_single_dict(collate_fn(list(dataset)))
+    await worker.generate_sequences(batch)
+    assert selected == {"implicit": ToolAgentLoop, "explicit": SingleTurnAgentLoop}
+
+    for invalid_name in ("", "unknown_agent"):
+        batch.non_tensor_batch["agent_name"][1] = invalid_name
+        with pytest.raises(AssertionError, match="not registered"):
+            await worker.generate_sequences(batch)
 
 
 def test_agent_loop_output_as_dict_handles_default_extra_fields():

@@ -1,7 +1,7 @@
 Agentic RL Training
 ===================
 
-Last updated: 07/15/2025.
+Last updated: 12/30/2026.
 
 Overview
 ----------
@@ -77,7 +77,9 @@ Multi-turn Conversations and Tool Calls
 
 Follow :doc:`Multi-turn Rollout Support<../sglang_multiturn/multiturn>` to prepare tool and configuration files.
 
-The Tool Agent Loop has an additional requirement: adding an "agent_name" field to the dataset. During rollout, it will choose to use tool_agent_loop or single_turn_agent (default) based on this field.
+Set ``agent_name`` to ``tool_agent`` on each row that needs the Tool Agent Loop.
+If a row omits ``agent_name`` or has a null value, the worker uses ``actor_rollout_ref.rollout.agent.default_agent_loop`` (``single_turn_agent`` by default).
+This rule also applies when only some input files include the column.
 
 Usage Example
 ~~~~~~~~~~~~~
