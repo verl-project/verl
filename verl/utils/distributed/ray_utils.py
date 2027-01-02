@@ -48,7 +48,10 @@ def ray_noset_visible_devices(env_vars=os.environ):
         "RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS",
         "RAY_EXPERIMENTAL_NOSET_ONEAPI_DEVICE_SELECTOR",
     ]
-    return any(env_vars.get(env_var) for env_var in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST)
+    # Ray only honors these flags when the value is "1" or "true" (ray._common.utils.env_bool).
+    return any(
+        str(env_vars.get(env_var, "")).lower() in ("1", "true") for env_var in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST
+    )
 
 
 def parallel_put(data_list: list[Any], max_workers: Optional[int] = None):
