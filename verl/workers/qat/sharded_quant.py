@@ -38,7 +38,6 @@ on both P2P WRITE (``_build_layout``) and RDMA READ paths.
 
 from __future__ import annotations
 
-from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Optional
@@ -381,7 +380,9 @@ def precompute_batched_cross_boundary_amax(
     eliminating hundreds of serial HCCL collective launches on large clusters (e.g. ~360 dense
     weights at ``block_size=128`` on 128+ NPUs -> 1 single ~1–2 MB ``all_reduce(MAX)``).
     """
-    grouped: dict[tuple[int, torch.device], tuple[object, list[tuple[str, torch.Tensor, int, int, int, int, int, int]]]] = {}
+    grouped: dict[
+        tuple[int, torch.device], tuple[object, list[tuple[str, torch.Tensor, int, int, int, int, int, int]]]
+    ] = {}
     group_order: list[tuple[int, torch.device]] = []
 
     for name, local, spec, recipe in items:

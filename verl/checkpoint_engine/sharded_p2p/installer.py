@@ -502,7 +502,7 @@ class WeightInstaller:
                     and p_dst.untyped_storage().data_ptr() == dst_u8.untyped_storage().data_ptr()
                     and p_dst.storage_offset() + p_dst.numel() == dst_u8.storage_offset()
                 ):
-                    merged_len = (end - p_start)
+                    merged_len = end - p_start
                     merged_dst = torch.empty(0, dtype=torch.uint8, device=p_dst.device).set_(
                         p_dst.untyped_storage(),
                         p_dst.storage_offset(),

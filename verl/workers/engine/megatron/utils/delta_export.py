@@ -592,9 +592,7 @@ def build_export_index(
                 contributes = True if publish_all_replicas else (mpu.get_expert_data_parallel_rank() == 0)
             elif is_tp_sharded:
                 contributes = (
-                    True
-                    if publish_all_replicas
-                    else (mpu.get_data_parallel_rank(with_context_parallel=True) == 0)
+                    True if publish_all_replicas else (mpu.get_data_parallel_rank(with_context_parallel=True) == 0)
                 )
             else:
                 contributes = (
@@ -639,9 +637,7 @@ def build_export_index(
                 place=0,
                 gather_group=tp_group,
                 contributes=(
-                    True
-                    if publish_all_replicas
-                    else (mpu.get_data_parallel_rank(with_context_parallel=True) == 0)
+                    True if publish_all_replicas else (mpu.get_data_parallel_rank(with_context_parallel=True) == 0)
                 ),
                 publish_all_replicas=publish_all_replicas,
             )

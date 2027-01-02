@@ -1128,6 +1128,9 @@ class MegatronEngine(BaseEngine):
         self._rollout_weight_quantizer = quantizer
 
     def _megatron_params_on_device(self) -> bool:
+        if not self.module:
+            return False
+
         from megatron.core.distributed import DistributedDataParallel as DDP
 
         for model_chunk in self.module:
@@ -1146,7 +1149,7 @@ class MegatronEngine(BaseEngine):
         return True
 
     def _ensure_megatron_params_on_device(self) -> None:
-        if not self._is_offload_param and self._megatron_params_on_device():
+        if not getattr(self, "_is_offload_param", False) and self._megatron_params_on_device():
             return
         load_megatron_model_to_gpu(self.module, load_grad=False)
 
@@ -1226,11 +1229,7 @@ class MegatronEngine(BaseEngine):
         if shard_plan is None:
             shard_plan = McoreShardPlan()
             setattr(self, plan_attr, shard_plan)
-        by_name = (
-            self._shard_export_by_name_all_replicas
-            if publish_all_replicas
-            else self._delta_export_by_name
-        )
+        by_name = self._shard_export_by_name_all_replicas if publish_all_replicas else self._delta_export_by_name
         model_type = getattr(getattr(getattr(self, "model_config", None), "hf_config", None), "model_type", None)
         gen = mcore_local_shards(rows, get_device_id())
         return mcore_unified_hf_shard_export(

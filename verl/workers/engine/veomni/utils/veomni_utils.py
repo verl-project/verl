@@ -486,7 +486,11 @@ def veomni_shard_export(
                 expert_ids = range(e0, e0 + le)
             else:
                 expert_ids = range(num_experts)
-            empty_buf = None if omit_empty_experts else torch.empty(0, dtype=eff_dtype, device="meta" if meta_only else local.device)
+            empty_buf = (
+                None
+                if omit_empty_experts
+                else torch.empty(0, dtype=eff_dtype, device="meta" if meta_only else local.device)
+            )
 
             for expert_id in expert_ids:
                 owns_expert = contributes and (e0 <= expert_id < e0 + le)

@@ -1049,10 +1049,7 @@ def test_active_only_connect_and_pipelined_multibatch_compiled_scatter_end_to_en
 
     torch.manual_seed(7)
     # 2 HSDP replicas x 2 shards = 4 trainers, 2 readers (each reader should connect to ONLY 2 trainers!).
-    full = {
-        f"w{i}": torch.randn((8, 8), dtype=torch.float32)
-        for i in range(6)
-    }
+    full = {f"w{i}": torch.randn((8, 8), dtype=torch.float32) for i in range(6)}
 
     class _HSDPReplicaTrainer:
         def __init__(self, rank: int):
@@ -1105,7 +1102,9 @@ def test_active_only_connect_and_pipelined_multibatch_compiled_scatter_end_to_en
 
             counts = [0] * 4
             for rec in receivers:
-                info = rec.init(target_dicts, wire_plan, peer_rank_map=peer_rank_map, plan_id="hsdp-opt", active_only=True)
+                info = rec.init(
+                    target_dicts, wire_plan, peer_rank_map=peer_rank_map, plan_id="hsdp-opt", active_only=True
+                )
                 assert len(info["active_publishers"]) == 2
                 for pub in info["active_publishers"]:
                     counts[pub] += 1
@@ -1128,8 +1127,7 @@ def test_active_only_connect_and_pipelined_multibatch_compiled_scatter_end_to_en
             def _make_bs(dst_map):
                 bs = BoxSource()
                 bs.plans = {
-                    k: Scatter((ScatterTarget(box=((0, 0), tuple(t.shape)), dst=t),))
-                    for k, t in dst_map.items()
+                    k: Scatter((ScatterTarget(box=((0, 0), tuple(t.shape)), dst=t),)) for k, t in dst_map.items()
                 }
                 return bs
 

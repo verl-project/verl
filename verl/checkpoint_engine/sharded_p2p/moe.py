@@ -52,8 +52,8 @@ __all__ = [
 WHOLE = object()
 """Sentinel: reader takes the whole tensor and slices it itself."""
 
-SKIP: None = None
-"""``boxes[name] = SKIP``: reader does not own this tensor and reads 0 bytes of it."""
+SKIP = object()
+"""Sentinel: ``boxes[name] = SKIP`` means reader does not own this tensor and reads 0 bytes."""
 
 _STACKED = re.compile(r"^(?P<prefix>.+)\.mlp\.experts\.(?P<kind>gate_up_proj|down_proj)(?:\.(?P<key>\w+))?$")
 
@@ -68,6 +68,7 @@ def stacked_kind(name: str) -> Optional[tuple[str, str, str]]:
 
 
 def is_stacked(name: str, shape: Sequence[int]) -> bool:
+    """Return True if ``(name, shape)`` denotes a 3-D stacked MoE expert tensor."""
     return len(shape) == 3 and stacked_kind(name) is not None
 
 

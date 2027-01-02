@@ -1754,7 +1754,9 @@ def test_batched_cross_boundary_fp8_amax_matches_single_all_reduce_bitwise(monke
 
     def _run_per_rank(batched: bool):
         all_reduce_calls.clear()
-        per_rank_items: list[list[tuple[str, torch.Tensor, ShardSpec, BlockQuantRecipe]]] = [[] for _ in range(shard_size)]
+        per_rank_items: list[list[tuple[str, torch.Tensor, ShardSpec, BlockQuantRecipe]]] = [
+            [] for _ in range(shard_size)
+        ]
         for r in range(shard_size):
             mesh = _FakeMesh((0, r), (2, shard_size))
             for name, full in full_tensors.items():
@@ -1807,12 +1809,20 @@ def test_batched_cross_boundary_fp8_amax_matches_single_all_reduce_bitwise(monke
         out = {r: {} for r in range(shard_size)}
         for idx, name in enumerate(full_tensors):
             captured = []
-            monkeypatch.setattr(sq, "_all_reduce_max_inplace", lambda buf, pg: (captured.append(buf.clone()), buf)[1])
+            monkeypatch.setattr(
+                sq,
+                "_all_reduce_max_inplace",
+                lambda buf, pg, captured=captured: (captured.append(buf.clone()), buf)[1],
+            )
             for r in range(shard_size):
                 n, local, spec, rec = per_rank_items[r][idx]
                 quantize_param_shard(n, local, spec, rec)
             global_max = torch.stack(captured, dim=0).amax(dim=0)
-            monkeypatch.setattr(sq, "_all_reduce_max_inplace", lambda buf, pg: buf.copy_(global_max))
+            monkeypatch.setattr(
+                sq,
+                "_all_reduce_max_inplace",
+                lambda buf, pg, global_max=global_max: buf.copy_(global_max),
+            )
             for r in range(shard_size):
                 n, local, spec, rec = per_rank_items[r][idx]
                 out[r][name] = quantize_param_shard(n, local, spec, rec)
