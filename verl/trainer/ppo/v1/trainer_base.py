@@ -36,7 +36,7 @@ from tensordict import TensorDict
 from torch.utils.data import DataLoader
 from torchdata.stateful_dataloader import StatefulDataLoader
 from tqdm import tqdm
-from transfer_queue import KVBatchMeta
+from transfer_queue import BatchMeta, KVBatchMeta
 
 from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
 from verl.experimental.reward_loop import RewardLoopManager
@@ -97,6 +97,7 @@ from verl.utils.logger.tracking import DapoFilteredRewardTableLogger, Tracking, 
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.misc.fs import find_latest_ckpt_path
 from verl.utils.misc.py_functional import append_to_dict, rename_dict
+from verl.utils.misc.transferqueue_utils import kv_batch_meta2batch_meta
 from verl.utils.profiler import marked_timer
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.padding import response_from_nested, response_to_nested
@@ -1717,7 +1718,7 @@ class PPOTrainer(ABC):
         extra_info: dict[str, Any],
         model_config: DictConfig | None = None,
         metrics: dict[str, Any] | None = None,
-    ) -> collections.abc.Generator[KVBatchMeta, None, None]:
+    ) -> collections.abc.Generator[KVBatchMeta | BatchMeta, None, None]:
         """Yield ordinary equal-shard dispatches, keeping temporary padding alive until each RPC finishes."""
         num_rows = len(batch)
         if not num_rows or any(tag.get("is_padding", False) for tag in batch.tags):
@@ -1731,7 +1732,11 @@ class PPOTrainer(ABC):
         micro_size, vpp_divisor = self._batch_row_constraints(mesh_name, model_config)
         group_multiple = dp_size * group_size
         row_multiple = group_multiple * (micro_size or 1) * vpp_divisor
-        lengths = [tag["seq_len"] for tag in batch.tags]
+        # PF-PPO changes optimizer slot membership, including multiplicities. Plan
+        # with the selected lengths and UIDs; never reorder the stored trajectories.
+        draw = metadata.pop("pf_ppo_indices", None) if model_config is not None else None
+        sources = draw if draw is not None else range(num_rows)
+        lengths = [batch.tags[i]["seq_len"] for i in sources]
         if any(type(n) is not int or n < 0 for n in lengths):
             raise ValueError(f"Invalid trajectory length on {mesh_name}")
         *workloads, pad_workload = calculate_workload(
@@ -1786,7 +1791,8 @@ class PPOTrainer(ABC):
                     groups = [[i] for i in range(num_rows)]
             else:
                 by_uid = defaultdict(list)
-                for i, key in enumerate(batch.keys):
+                for i, source in enumerate(sources):
+                    key = batch.keys[source]
                     parsed = tq_schema.parse_trajectory_key(key)
                     if parsed is None:
                         raise ValueError(f"Unexpected trajectory key format: {key}")
@@ -1823,6 +1829,14 @@ class PPOTrainer(ABC):
             order = list(chain.from_iterable(partitions))
             padded = append_padding_samples(batch, pad_count, self.tokenizer.eos_token_id) if pad_count else batch
             try:
+                if draw is not None:
+                    # KV keys must be unique. Resolve each once and repeat only the
+                    # read-only BatchMeta rows, leaving synthetic padding untouched.
+                    rows = [draw[i] if i < num_rows else i for i in order]
+                    view = kv_batch_meta2batch_meta(padded).select_samples(rows)
+                    view.extra_info = dispatch_info
+                    yield view
+                    continue
                 yield KVBatchMeta(
                     keys=[padded.keys[i] for i in order],
                     tags=[padded.tags[i] for i in order],
@@ -2048,7 +2062,12 @@ class PPOTrainer(ABC):
             output["loss_mask"] = output["response_mask"]
         output = TensorDict(output, batch_size=len(batch))
 
-        return tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=output)
+        batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=output)
+        if "pf_ppo_indices" in data.meta_info:
+            # Both roles and all epochs consume the same draw. Metrics and cleanup
+            # still use every original key exactly once.
+            batch.extra_info["pf_ppo_indices"] = data.meta_info["pf_ppo_indices"]
+        return batch
 
     def _update_critic(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Update the critic network."""
