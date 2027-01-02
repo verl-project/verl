@@ -157,15 +157,23 @@ def compute_advantage_for_multi_trajectories(
     norm_adv_by_std_in_grpo: bool = True,
     config: Any = None,
 ) -> DataProto:
-    """Compute GRPO advantages from each session's final output. For non-GRPO
-    estimators, such as GAE, are delegated to the original compute_advantage() unchanged.
+    """Compute advantages across sessions while keeping split trajectory outputs aligned.
 
     For GRPO, only the final output in each ``{uid}_{session_id}`` group participates
     in advantage computation, and the result is broadcast to the other outputs in
     the same session. Sessions whose AgentLoop returns ``None`` simply do not appear
-    in ``batch_keys``. Non-GRPO estimators, such as GAE, are delegated to the
-    original ``compute_advantage()`` unchanged.
+    in ``batch_keys``. Turn RLOO needs the session and output indices to reconstruct
+    turn order. Other estimators are delegated to ``compute_advantage()`` unchanged.
     """
+    if adv_estimator == "turn_rloo":
+        parts = []
+        for key in batch_keys:
+            parsed = tq_schema.parse_trajectory_key(key)
+            if parsed is None:
+                raise ValueError(f"Unexpected trajectory key: {key}")
+            parts.append(parsed[1:])
+        data.non_tensor_batch["session_outputs"] = np.fromiter(parts, dtype=object)
+
     if adv_estimator != core_algos.AdvantageEstimator.GRPO:
         return compute_advantage(
             data,

@@ -482,6 +482,32 @@ def test_custom_advantage_reads_extra_fields_in_queue_order(tq_init, partition_i
     assert output["advantages"].offsets().tolist() == [0, *np.cumsum([len(row) for row in expected]).tolist()]
 
 
+def test_turn_rloo_with_reordered_sessions_and_ragged_responses(tq_init, partition_id):
+    """V1 puts the same terminal score on both outputs in session 0."""
+    keys = ["a_0_1", "a_1_0", "a_0_0"]
+    samples = []
+    for mask, score, turns in [([1, 1, 0], 3, [-1]), ([1, 0], 2, [0]), ([1], 3, [4])]:
+        sample = _rollout_sample([0.0] * len(mask), [0.0] * (len(mask) - 1) + [float(score)])
+        sample["response_mask"] = sample["loss_mask"] = torch.tensor(mask)
+        sample["extra_fields"] = {"turn_scores": turns}
+        sample["rollout_log_probs"] = sample["ref_log_prob"] = torch.zeros(len(mask))
+        samples.append(sample)
+    tq.kv_batch_put(keys=keys, partition_id=partition_id, fields=list_of_dict_to_tensordict(samples))
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.use_critic = False
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {"adv_estimator": "turn_rloo", "gamma": 1.0, "lam": 1.0, "use_kl_in_reward": False},
+            "actor_rollout_ref": {"rollout": {"n": 2}},
+        }
+    )
+    trainer._compute_advantage(KVBatchMeta(keys=keys, partition_id=partition_id, tags=[{}] * 3), {})
+    output = tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=["advantages", "returns"])
+    assert output["advantages"].values().tolist() == [2, 2, 0, -4, 0, 4]
+    assert output["returns"].values().tolist() == [2, 2, 0, 2, 0, 6]
+    assert output["advantages"].offsets().tolist() == [0, 3, 5, 6]
+
+
 def test_advantage_extra_fields_default_does_not_expand_queue_reads(tq_init, partition_id, monkeypatch):
     """An existing fixed-signature estimator works with the original field selection."""
     keys = ["a_0_0"]

@@ -175,6 +175,7 @@ class ToolAgentLoop(AgentLoopBase):
             agent_data._active_tools = self.tools
             agent_data._active_tool_schemas = self.tool_schemas
 
+        record_scores = self.config.get("algorithm", {}).get("adv_estimator") == "turn_rloo"
         # State machine loop
         state = AgentState.PENDING
         while state != AgentState.TERMINATED:
@@ -182,8 +183,14 @@ class ToolAgentLoop(AgentLoopBase):
                 state = await self._handle_pending_state(agent_data, sampling_params)
             elif state == AgentState.GENERATING:
                 state = await self._handle_generating_state(agent_data, sampling_params)
+                if record_scores:
+                    agent_data.turn_scores.append(0.0)
             elif state == AgentState.PROCESSING_TOOLS:
+                start = len(agent_data.tool_rewards)
                 state = await self._handle_processing_tools_state(agent_data)
+                if record_scores:
+                    # Parallel calls share a decision. Missing tool rewards contribute zero.
+                    agent_data.turn_scores[-1] = sum(agent_data.tool_rewards[start:])
             else:
                 logger.error(f"Invalid state: {state}")
                 state = AgentState.TERMINATED
