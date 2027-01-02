@@ -30,6 +30,7 @@ from verl.utils import hf_tokenizer
 from verl.utils.distributed.ray_utils import get_event_loop
 from verl.utils.misc.fs import copy_to_local
 
+from .reward_manager.base import resolve_extra_input_fields
 from .reward_model import RewardModelManager
 
 logger = logging.getLogger(__file__)
@@ -57,7 +58,10 @@ def migrate_legacy_reward_impl(config):
     # 3. custom reward function migration
     # config.custom_reward_function -> config.reward.custom_reward_function
     if not all(v is None for v in config.custom_reward_function.values()):
-        config.reward.custom_reward_function = config.custom_reward_function
+        with open_dict(config.reward.custom_reward_function):
+            for key, value in config.custom_reward_function.items():
+                if value is not None:
+                    config.reward.custom_reward_function[key] = value
 
     # 4. reward model migration
     # config.reward_model -> config.reward.reward_model
@@ -307,7 +311,17 @@ class RewardLoopManager:
 
         self.reward_loop_workers_class = ray.remote(RewardLoopWorker)
         self.reward_manager_cls = resolve_reward_manager_cls(config)
+        self.extra_input_fields = resolve_extra_input_fields(self.reward_manager_cls, config)
         self._init_reward_loop_workers()
+        if self.extra_input_fields and self.reward_loop_worker_handles is None:
+            logger.warning(
+                "%s declared extra_input_fields=%s, but streaming reward RPC is disabled in colocated "
+                "reward-model mode (reward.reward_model.enable=True and "
+                "reward.reward_model.enable_resource_pool=False); these fields will not be injected into "
+                "extra_info.",
+                self.reward_manager_cls.__name__,
+                sorted(self.extra_input_fields),
+            )
 
     @property
     def reward_loop_worker_handles(self) -> list[ActorHandle]:
