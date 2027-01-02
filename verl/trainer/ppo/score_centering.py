@@ -399,6 +399,66 @@ def _pad_packed_rows(tensor: torch.Tensor, pad_size: int, value: float | int | b
     return torch.cat((tensor, padding), dim=1)
 
 
+def _torchtitan_pad_size(
+    length: int,
+    cp_size: int,
+    cp_rank: Optional[int],
+    cp_layout: str,
+    pad_size: Optional[int],
+    pad_to_length_bucket: Optional[int],
+) -> int:
+    """Use the engine's exact global padding, or reconstruct it for standalone callers."""
+    if not isinstance(cp_size, int) or isinstance(cp_size, bool) or cp_size < 1:
+        raise ValueError(f"cp_size must be a positive integer, got {cp_size!r}")
+    if cp_rank is not None and (not isinstance(cp_rank, int) or isinstance(cp_rank, bool)):
+        raise ValueError(f"cp_rank must be an integer, got {cp_rank!r}")
+    if cp_size == 1:
+        if cp_rank not in (None, 0):
+            raise ValueError("cp_rank must be None or 0 when cp_size=1")
+    else:
+        if cp_rank is None or not 0 <= cp_rank < cp_size:
+            raise ValueError(f"cp_rank must be in [0, {cp_size}), got {cp_rank}")
+        if cp_layout not in ("headtail", "contiguous"):
+            raise NotImplementedError(f"TorchTitan score centering does not support cp_layout={cp_layout!r}")
+
+    if pad_size is not None:
+        if not isinstance(pad_size, int) or isinstance(pad_size, bool) or pad_size < 0:
+            raise ValueError(f"pad_size must be a non-negative integer, got {pad_size!r}")
+        return pad_size
+    alignment = 1
+    if pad_to_length_bucket is not None:
+        if (
+            not isinstance(pad_to_length_bucket, int)
+            or isinstance(pad_to_length_bucket, bool)
+            or pad_to_length_bucket <= 0
+        ):
+            raise ValueError(f"pad_to_length_bucket must be a positive integer, got {pad_to_length_bucket!r}")
+        alignment = pad_to_length_bucket
+    if cp_size > 1:
+        alignment = math.lcm(alignment, 2 * cp_size if cp_layout == "headtail" else cp_size)
+    return (-length) % alignment
+
+
+def _slice_torchtitan_cp_tensor(tensor: torch.Tensor, cp_size: int, cp_rank: int, cp_layout: str) -> torch.Tensor:
+    """Shard the entire padded pack, unlike Megatron's per-sequence zigzag."""
+    padded_len = tensor.shape[1]
+    if cp_layout == "headtail":
+        if padded_len % (2 * cp_size):
+            raise ValueError(f"headtail padded length {padded_len} must be divisible by 2 * cp_size ({2 * cp_size})")
+        chunk_size = padded_len // (2 * cp_size)
+        head_start = cp_rank * chunk_size
+        tail_start = padded_len - (cp_rank + 1) * chunk_size
+        return torch.cat(
+            (tensor[:, head_start : head_start + chunk_size], tensor[:, tail_start : tail_start + chunk_size]), dim=1
+        )
+    if cp_layout == "contiguous":
+        if padded_len % cp_size:
+            raise ValueError(f"contiguous padded length {padded_len} must be divisible by cp_size ({cp_size})")
+        local_len = padded_len // cp_size
+        return tensor[:, cp_rank * local_len : (cp_rank + 1) * local_len]
+    raise NotImplementedError(f"TorchTitan score centering does not support cp_layout={cp_layout!r}")
+
+
 def _response_to_packed_rows(response_values: torch.Tensor, data: TensorDict) -> torch.Tensor:
     """Lay per-response-token values over the packed rows that predict them, zero elsewhere.
 
@@ -424,6 +484,8 @@ def score_centering_logits_processor(
     cp_layout: str = "zigzag",
     local_cp_size: Optional[int] = None,
     pad_to_length_bucket: Optional[int] = None,
+    cp_rank: Optional[int] = None,
+    pad_size: Optional[int] = None,
 ) -> dict[str, torch.Tensor]:
     """Per-token centering term from the trainer logits, in the engine's logits-processor slot.
 
@@ -435,8 +497,13 @@ def score_centering_logits_processor(
             With ``loss_type="ppo_clip"`` also the per-response-token ``advantages``.
         config: Actor configuration, used for ``strategy`` and ``policy_loss.rollout_correction``.
         data_format: "thd" or "bshd". Only "thd" is supported.
-        quant_align_size, pad_to_length_bucket, cp_layout, local_cp_size: how the Megatron engine packed
-            the student inputs, so the sampler heads are packed into the same rows as ``student_logits``.
+        student_topk_log_probs: Precomputed trainer log-probs at aligned sampler ids, instead of logits.
+        quant_align_size, min_local_rows: Megatron packing constraints.
+        cp_layout, local_cp_size: Context parallel layout and size. TorchTitan shards the entire
+            padded pack using "headtail" or "contiguous" and receives full-vocabulary logits.
+        pad_to_length_bucket: Static packed-length alignment, before sequence sharding.
+        cp_rank: TorchTitan context parallel rank, required when local_cp_size > 1.
+        pad_size: Exact TorchTitan global right-padding, overriding bucket-based inference.
 
     Returns:
         Dict with, each of shape (1, nnz/sp):
@@ -484,8 +551,16 @@ def score_centering_logits_processor(
         if advantages is not None:
             advantages = advantages.values().unsqueeze(0)
 
-        if pad_to_length_bucket is not None:
+        cp_size = 1
+        static_pad_size = 0
+        if config.strategy == "torchtitan":
+            cp_size = 1 if local_cp_size is None else local_cp_size
+            static_pad_size = _torchtitan_pad_size(
+                topk_ids.shape[1], cp_size, cp_rank, cp_layout, pad_size, pad_to_length_bucket
+            )
+        elif pad_to_length_bucket is not None:
             static_pad_size = (-topk_ids.shape[1]) % pad_to_length_bucket
+        if static_pad_size:
             topk_ids = _pad_packed_rows(topk_ids, static_pad_size)
             topk_log_probs = _pad_packed_rows(
                 topk_log_probs, static_pad_size, value=-math.log(topk_log_probs.shape[-1])
@@ -495,7 +570,15 @@ def score_centering_logits_processor(
             if advantages is not None:
                 advantages = _pad_packed_rows(advantages, static_pad_size)
 
-        sp_size = get_ulysses_sequence_parallel_world_size()
+        if cp_size > 1:
+            topk_ids = _slice_torchtitan_cp_tensor(topk_ids, cp_size, cp_rank, cp_layout)
+            topk_log_probs = _slice_torchtitan_cp_tensor(topk_log_probs, cp_size, cp_rank, cp_layout)
+            if receipt is not None:
+                support_complete = _slice_torchtitan_cp_tensor(support_complete, cp_size, cp_rank, cp_layout)
+            if advantages is not None:
+                advantages = _slice_torchtitan_cp_tensor(advantages, cp_size, cp_rank, cp_layout)
+
+        sp_size = 1 if config.strategy == "torchtitan" else get_ulysses_sequence_parallel_world_size()
         if sp_size > 1:
             sp_pad_size = (-topk_ids.shape[1]) % sp_size
             topk_ids = _pad_packed_rows(topk_ids, sp_pad_size)
@@ -522,6 +605,11 @@ def score_centering_logits_processor(
     if student_topk_log_probs is None:
         if student_logits is None:
             raise ValueError("Either student_logits or student_topk_log_probs must be provided")
+        if config.strategy == "torchtitan" and student_logits.shape[:2] != topk_ids.shape[:2]:
+            raise ValueError(
+                f"student_logits packed shape {student_logits.shape[:2]} must match the aligned "
+                f"rollout_topk_ids shape {topk_ids.shape[:2]}"
+            )
         train_head_log_probs = topk_log_probs_from_logits(
             student_logits.squeeze(0), topk_ids.squeeze(0), process_group=process_group
         )
@@ -560,24 +648,26 @@ def score_centering_ppo_loss(
     cp_layout: str = "zigzag",
     local_cp_size: Optional[int] = None,
     pad_to_length_bucket: Optional[int] = None,
+    cp_rank: Optional[int] = None,
+    pad_size: Optional[int] = None,
 ):
     """Actor loss function used both for the logits processor and the final policy loss.
-    - student_logits is not None, compute the centering term in the logits processor.
-    - student_logits is None, compute the final policy loss.
 
     Args:
         config: Actor configuration.
         model_output: Model output, including log_probs and sc_correction.
         data: Micro input batch, contains the nested rollout top-k head.
         dp_group: Data parallel group for ``ppo_loss``.
-        student_logits: (1, nnz/sp, V).
+        student_logits: Temperature-scaled local logits, shape (1, local_rows, V).
+        student_topk_log_probs: Precomputed local top-k log-probs, instead of logits.
         data_format: "thd" or "bshd". Only "thd" is supported.
-        quant_align_size, pad_to_length_bucket, cp_layout, local_cp_size: how the Megatron engine packed
-            the student inputs, see ``score_centering_logits_processor``.
+        quant_align_size, min_local_rows: Megatron packing constraints.
+        pad_to_length_bucket, cp_layout, local_cp_size: Packed sequence alignment and CP settings.
+        cp_rank, pad_size: TorchTitan CP rank and exact global right-padding.
 
     Returns:
-        student_logits is not None: dict from ``score_centering_logits_processor``.
-        student_logits is None: the (loss, metrics) tuple from ``ppo_loss``.
+        With logits or top-k log-probs, the dict from ``score_centering_logits_processor``.
+        Otherwise the (loss, metrics) tuple from ``ppo_loss``.
     """
     if student_logits is not None or student_topk_log_probs is not None:
         return score_centering_logits_processor(
@@ -591,6 +681,8 @@ def score_centering_ppo_loss(
             pad_to_length_bucket=pad_to_length_bucket,
             cp_layout=cp_layout,
             local_cp_size=local_cp_size,
+            cp_rank=cp_rank,
+            pad_size=pad_size,
         )
     rollout_correction = config.policy_loss.get("rollout_correction", None) or {}
     if rollout_correction.get("score_centering", False) and "sc_correction" not in model_output:
