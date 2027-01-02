@@ -515,6 +515,64 @@ class AgentLoopBase(ABC):
             f"Increase rollout.prompt_length or set data.truncation to 'left'/'right'/'middle'."
         )
 
+    @staticmethod
+    def _clip_token_version_spans(
+        spans: list[tuple[int, int, int]],
+        max_length: int,
+    ) -> list[tuple[int, int, int]]:
+        """Clip half-open ``(start, end, version)`` spans to ``[0, max_length)``."""
+        limit = max(0, int(max_length))
+        clipped: list[tuple[int, int, int]] = []
+        for start, end, version in spans:
+            s = max(0, int(start))
+            e = min(limit, int(end))
+            if e > s:
+                clipped.append((s, e, int(version)))
+        return clipped
+
+    @staticmethod
+    def _merge_turn_token_version_spans(
+        existing: list[tuple[int, int, int]],
+        extra_fields: dict[str, Any],
+        turn_offset: int,
+        appended_token_count: int,
+    ) -> list[tuple[int, int, int]]:
+        """Shift and append one turn's version spans onto ``existing``, coalescing adjacent versions."""
+        merged = list(existing)
+        if appended_token_count <= 0:
+            return merged
+
+        def _append(start: int, end: int, version: int) -> None:
+            if end <= start:
+                return
+            version_int = int(version)
+            if merged and merged[-1][1] == start and merged[-1][2] == version_int:
+                merged[-1] = (merged[-1][0], end, version_int)
+            else:
+                merged.append((start, end, version_int))
+
+        # Preserve an explicitly empty span list (e.g. unversioned tokens
+        # followed by a 0-token retry with scalar global_steps) rather than
+        # falling back to the legacy scalar version path.
+        raw_spans = extra_fields.get("token_version_spans")
+        if raw_spans is not None:
+            for start, end, version in raw_spans:
+                s = max(0, min(int(start), appended_token_count))
+                e = max(0, min(int(end), appended_token_count))
+                if e > s:
+                    _append(turn_offset + s, turn_offset + e, version)
+            return merged
+
+        global_steps = extra_fields.get("global_steps")
+        if global_steps is None:
+            min_gs = extra_fields.get("min_global_steps")
+            max_gs = extra_fields.get("max_global_steps")
+            if min_gs is not None and min_gs == max_gs:
+                global_steps = min_gs
+        if global_steps is not None:
+            _append(turn_offset, turn_offset + appended_token_count, global_steps)
+        return merged
+
     @abstractmethod
     async def run(self, sampling_params: dict[str, Any], **kwargs) -> AgentLoopOutput:
         """Run agent loop to interact with LLM server and environment.
@@ -1244,6 +1302,7 @@ class AgentLoopWorker:
             "tool_rewards",
             "min_global_steps",
             "max_global_steps",
+            "token_version_spans",
             "extras",
         }
         all_keys = set(key for input_item in inputs for key in input_item.extra_fields) | default_extra_keys
