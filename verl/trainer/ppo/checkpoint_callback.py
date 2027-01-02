@@ -49,15 +49,14 @@ class CheckpointCallback:
     def on_save(self, trainer, global_step: int, checkpoint_dir: str, async_save: bool = False, **kwargs) -> None:
         """Event called after a checkpoint save.
 
-        Not called when a save step raises. With ``async_save=True`` (Megatron
-        asynchronous checkpointing), worker-side writes may still be in flight
-        when this fires and ``latest_checkpointed_iteration.txt`` has not been
-        written, so the checkpoint must not be assumed durable yet.
+        Skipped when a save raises or a coordinated attempt has already failed.
+        With ``async_save=True``, writes may still be in progress. Coordinated
+        saves publish the directory only at commit, which may occur after this hook.
 
         Args:
             trainer: The trainer instance performing the save.
             global_step: The training step that was checkpointed.
-            checkpoint_dir: The local ``global_step_{N}`` directory that was written.
+            checkpoint_dir: The intended local ``global_step_{N}`` directory.
             async_save: Whether the checkpoint was saved asynchronously.
             **kwargs: Reserved for future context.
         """

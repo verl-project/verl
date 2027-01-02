@@ -310,24 +310,44 @@ def get_checkpoint_tracker_filename(root_path: str):
     return os.path.join(root_path, "latest_checkpointed_iteration.txt")
 
 
-def find_latest_ckpt_path(path, directory_format="global_step_{}"):
-    """Return the most recent checkpoint directory based on a tracker file."""
+def find_latest_ckpt_path(
+    path,
+    directory_format="global_step_{}",
+    *,
+    required_artifact_kinds=None,
+    required_roles=None,
+    required_contents=None,
+    required_contents_by_role=None,
+):
+    """Return the most recent recoverable checkpoint directory.
+
+    Compare valid committed epochs and the tracker-confirmed legacy checkpoint
+    by step. A tracker cannot override a rejected manifest. Stale or corrupted
+    tracker files are repaired best-effort for unfiltered lookups. Role-specific
+    content requirements never move the global tracker to an older step.
+    """
     import torch.distributed
 
     if path is None:
         return None
 
-    tracker_file = get_checkpoint_tracker_filename(path)
-    if not os.path.exists(tracker_file):
-        if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
-            print(f"Checkpoint tracker file does not exist: {tracker_file}")
-        return None
+    from verl.utils.misc.checkpoint_discovery import discover_latest_checkpoint
 
-    with open(tracker_file, "rb") as f:
-        iteration = int(f.read().decode())
-    ckpt_path = os.path.join(path, directory_format.format(iteration))
-    if not os.path.exists(ckpt_path):
-        print("Checkpoint does not exist: %s", ckpt_path)
+    ckpt_path = discover_latest_checkpoint(
+        path,
+        directory_format=directory_format,
+        required_artifact_kinds=required_artifact_kinds,
+        required_roles=required_roles,
+        required_contents=required_contents,
+        required_contents_by_role=required_contents_by_role,
+        # A role-specific restore may select an older epoch than the global tracker.
+        repair_tracker=required_contents_by_role is None,
+    )
+    if ckpt_path is None:
+        tracker_file = get_checkpoint_tracker_filename(path)
+        if not os.path.exists(tracker_file):
+            if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+                print(f"Checkpoint tracker file does not exist: {tracker_file}")
         return None
 
     print("Found checkpoint: %s", ckpt_path)

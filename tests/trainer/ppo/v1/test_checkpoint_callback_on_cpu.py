@@ -20,6 +20,7 @@ from omegaconf import OmegaConf
 
 from verl.trainer.ppo.checkpoint_callback import CheckpointCallback
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
+from verl.utils.misc.fs import find_latest_ckpt_path
 
 
 class _StubTrainer(PPOTrainer):
@@ -92,12 +93,53 @@ def test_save_fires_on_save_after_worker_save(tmp_path):
 def test_async_save_fires_on_save_with_flag(tmp_path):
     events = []
     trainer = _make_trainer(tmp_path, events, async_save=True)
+    trainer.config.actor_rollout_ref.actor.strategy = "megatron"
 
     trainer._save_checkpoint()
 
     expected_dir = os.path.join(str(tmp_path), "global_step_3")
     assert events[-1] == ("on_save", 3, expected_dir, True)
     assert not os.path.exists(os.path.join(str(tmp_path), "latest_checkpointed_iteration.txt"))
+
+
+@pytest.mark.parametrize("use_critic, critic_async", [(True, True), (True, False), (False, True)])
+def test_legacy_megatron_critic_controls_callback_and_tracker(tmp_path, use_critic, critic_async):
+    events = []
+    trainer = _make_trainer(tmp_path, events)
+    trainer.config.actor_rollout_ref.actor.strategy = "megatron"
+    trainer.config.critic = {"strategy": "megatron", "checkpoint": {"async_save": critic_async}}
+    trainer.use_critic = use_critic
+    trainer.critic_wg = MagicMock()
+    tracker = tmp_path / "latest_checkpointed_iteration.txt"
+    tracker.write_text("2")
+
+    trainer._save_checkpoint()
+
+    pending = use_critic and critic_async
+    assert trainer.critic_wg.save_checkpoint.called == use_critic
+    assert events[-1] == ("on_save", 3, str(tmp_path / "global_step_3"), pending)
+    assert tracker.read_text() == ("2" if pending else "3")
+
+
+@pytest.mark.parametrize("role", ["actor", "critic"])
+def test_legacy_veomni_async_flag_still_publishes_synchronous_save(tmp_path, role):
+    events = []
+    trainer = _make_trainer(tmp_path, events)
+    trainer.config.actor_rollout_ref.actor.strategy = "megatron"
+    trainer.config.critic = {"strategy": "megatron", "checkpoint": {"async_save": False}}
+    trainer.use_critic = True
+    trainer.critic_wg = MagicMock()
+    cfg = trainer.config.actor_rollout_ref.actor if role == "actor" else trainer.config.critic
+    cfg.strategy = "veomni"
+    cfg.checkpoint.async_save = True
+
+    trainer._save_checkpoint()
+
+    trainer.critic_wg.save_checkpoint.assert_called_once()
+    step = str(tmp_path / "global_step_3")
+    assert (tmp_path / "latest_checkpointed_iteration.txt").read_text() == "3"
+    assert find_latest_ckpt_path(str(tmp_path)) == step
+    assert events[-1] == ("on_save", 3, step, False)
 
 
 def test_on_save_not_fired_on_worker_failure(tmp_path):

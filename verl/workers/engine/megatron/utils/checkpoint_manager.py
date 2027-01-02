@@ -16,8 +16,12 @@ import json
 import logging
 import os
 import random
-from dataclasses import fields, is_dataclass
+import threading
+import time
+import traceback
+from dataclasses import fields, is_dataclass, replace
 from enum import Enum
+from queue import Empty
 
 import megatron.core
 import numpy as np
@@ -198,6 +202,12 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         self.peft_cls = peft_cls
         self.use_megatron_fsdp = use_megatron_fsdp
         self.rank = torch.distributed.get_rank()
+        self._coord_lock = threading.Lock()
+        self._coord_receipts: dict[str, object] = {}
+        # Own the coordinated FIFO so polling the Actor cannot consume a
+        # colocated Critic's failure (or a legacy save's callback).
+        self._coord_queue = None
+        self._coord_calls: dict[int, tuple[str, tuple]] = {}
 
         # ``use_dist_checkpointing`` selects Megatron shards for the ``model``
         # slot; HF weights always go through ``bridge`` when requested by
@@ -891,20 +901,10 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         )
         metadata = self._load_content_metadata(metadata_source)
 
-        # Model sharded state dict is shared across the model-load and
-        # optimizer-load metadata inputs, so build it once when either path
-        # needs it. The dist_ckpt model load and the HF+PEFT load both read
-        # Megatron shards, so either branch requires the sharded SD.
-        model_sharded_state_dict = None
-        if (
-            self.should_load_optimizer
-            or self.should_load_dist_ckpt_model
-            or (self.should_load_hf_model and self.peft_cls is not None)
-        ):
-            model_sharded_state_dict = self._build_model_sharded_state_dict(metadata)
-
-        # ── Load model weights ──────────────────────────────────────────────
+        # Build a model layout only for a sharded model read. Optimizer
+        # loading needs its own clean layout after any model read.
         if self.should_load_dist_ckpt_model or (self.should_load_hf_model and self.peft_cls is not None):
+            model_sharded_state_dict = self._build_model_sharded_state_dict(metadata)
             model_sd = self._maybe_filter_peft_state_dict(dict(model_sharded_state_dict))
             loaded_model = load_dist_checkpointing(
                 sharded_state_dict=model_sd,
@@ -933,7 +933,10 @@ class MegatronCheckpointManager(BaseCheckpointManager):
 
         # ── Load optimizer / LR scheduler ───────────────────────────────────
         if self.should_load_optimizer:
-            optim_sd = self._build_optimizer_state_dict(model_sharded_state_dict, metadata, is_loading=True)
+            # Rebuild model sharded metadata cleanly after model load, because
+            # load_dist_checkpointing mutates nested ShardedTensor entries in place.
+            optim_model_sd = self._build_model_sharded_state_dict(metadata)
+            optim_sd = self._build_optimizer_state_dict(optim_model_sd, metadata, is_loading=True)
             loaded_optim = load_dist_checkpointing(
                 sharded_state_dict=optim_sd,
                 ckpt_dir=optim_dist_path,
@@ -1032,7 +1035,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
                 default=lambda o: o.to_dict() if hasattr(o, "to_dict") else o,
             )
 
-    def _save_dist_checkpoint(self, dist_checkpoint_path: str, state_dict: dict):
+    def _save_dist_checkpoint(self, dist_checkpoint_path: str, state_dict: dict, result_queues: list | None = None):
         """Persist ``state_dict`` via Megatron dist_checkpointing.
 
         Writes one self-contained ``torch_dist`` directory under
@@ -1051,6 +1054,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
             ckpt_path=dist_checkpoint_path,
             async_save=self.checkpoint_config.async_save,
             content_metadata=sharded_sd_metadata,
+            result_queues=result_queues,
         )
 
         if not self.checkpoint_config.async_save:
@@ -1059,7 +1063,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
 
         return async_save_request
 
-    def _schedule_dist_checkpoint_saves(self, items: list[tuple[str, dict]]) -> list:
+    def _schedule_dist_checkpoint_saves(self, items: list[tuple[str, dict]], result_queues: list | None = None) -> list:
         """Schedule one dist_checkpointing save per non-empty state dict.
 
         ``items`` is an ordered list of ``(path, state_dict)`` pairs.  Empty
@@ -1072,7 +1076,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         for path, state_dict in items:
             if not state_dict:
                 continue
-            req = self._save_dist_checkpoint(path, state_dict)
+            req = self._save_dist_checkpoint(path, state_dict, result_queues)
             if req is not None:
                 async_requests.append(req)
         return async_requests
@@ -1085,6 +1089,12 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         global_step: int,
         max_ckpt_to_keep,
         saved_any_dist_ckpt: bool,
+        coordinated: bool = False,
+        staging_root: str | None = None,
+        run_id: str | None = None,
+        attempt_id: str | None = None,
+        role: str = "actor",
+        storage_domain: str = "local",
     ) -> None:
         """Run post-write bookkeeping: manifest, HDFS upload, tracker, retention.
 
@@ -1094,60 +1104,157 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         runs exactly once per save, after every per-content write has
         completed on every rank.
         """
-        log_with_rank(f"Checkpoint save completed for {local_path}", rank=self.rank, logger=logger)
+        try:
+            log_with_rank(f"Checkpoint save completed for {local_path}", rank=self.rank, logger=logger)
 
-        # Write the contents manifest last so its presence indicates a
-        # fully-complete save (including async dist_checkpointing writes).
-        self._write_checkpoint_manifest(local_path, global_step, saved_any_dist_ckpt)
+            # Write the contents manifest last so its presence indicates a
+            # fully-complete save (including async dist_checkpointing writes).
+            self._write_checkpoint_manifest(local_path, global_step, saved_any_dist_ckpt)
 
-        if self.rank == 0 and hdfs_path is not None:
-            log_with_rank(f"Uploading checkpoint to {hdfs_path}", rank=self.rank, logger=logger)
-            from verl.utils.misc import hdfs_io
+            if not coordinated and self.rank == 0 and hdfs_path is not None:
+                log_with_rank(f"Uploading checkpoint to {hdfs_path}", rank=self.rank, logger=logger)
+                from verl.utils.misc import hdfs_io
 
-            hdfs_io.makedirs(hdfs_path, exist_ok=True)
-            # Upload the entire checkpoint directory as a single recursive
-            # copy.  This keeps HDFS and local layouts identical (model/,
-            # optimizer/, extra/, manifest, transformer_config.json).
-            hdfs_io.copy(src=local_path, dst=hdfs_path, dirs_exist_ok=True)
+                hdfs_io.makedirs(hdfs_path, exist_ok=True)
+                # Upload the entire checkpoint directory as a single recursive
+                # copy.  This keeps HDFS and local layouts identical (model/,
+                # optimizer/, extra/, manifest, transformer_config.json).
+                hdfs_io.copy(src=local_path, dst=hdfs_path, dirs_exist_ok=True)
 
-        if self.checkpoint_config.async_save and self.rank == 0:
-            log_with_rank(
-                f"Update latest_checkpointed_iteration.txt to step {global_step}",
-                rank=self.rank,
-                logger=logger,
-            )
-            local_latest_checkpointed_iteration = os.path.join(
-                os.path.dirname(os.path.dirname(local_path)), "latest_checkpointed_iteration.txt"
-            )
-            with open(local_latest_checkpointed_iteration, "w") as f:
-                f.write(str(global_step))
+            if not coordinated:
+                if self.checkpoint_config.async_save and self.rank == 0:
+                    log_with_rank(
+                        f"Update latest_checkpointed_iteration.txt to step {global_step}",
+                        rank=self.rank,
+                        logger=logger,
+                    )
+                    local_latest_checkpointed_iteration = os.path.join(
+                        os.path.dirname(os.path.dirname(local_path)), "latest_checkpointed_iteration.txt"
+                    )
+                    with open(local_latest_checkpointed_iteration, "w") as f:
+                        f.write(str(global_step))
 
-        self.register_checkpoint(local_path, max_ckpt_to_keep)
+                self.register_checkpoint(local_path, max_ckpt_to_keep)
+            elif attempt_id is not None and run_id is not None:
+                from verl.workers.engine.checkpoint_lifecycle import (
+                    SaveStage,
+                    WorkerSaveReceipt,
+                    compute_file_artifact,
+                    fsync_tree,
+                )
 
-    def _dispatch_finalize(self, async_requests: list, finalize_save_fn) -> None:
-        """Run ``finalize_save_fn`` now, or after all async writes complete.
+                arts = []
+                if self.rank == 0:
+                    # Only the manifest owner scans the shared tree. Peers must
+                    # neither race its tmp-file rename nor wait if the write fails.
+                    fsync_tree(local_path)
+                    root = staging_root or os.path.dirname(local_path)
+                    for dirpath, _dirnames, filenames in os.walk(local_path):
+                        for fname in sorted(filenames):
+                            arts.append(compute_file_artifact(os.path.join(dirpath, fname), root))
+                rec = WorkerSaveReceipt(
+                    run_id=run_id,
+                    attempt_id=attempt_id,
+                    global_step=global_step,
+                    role=role,
+                    rank=self.rank,
+                    world_size=self.world_size,
+                    storage_domain=storage_domain,
+                    stage=SaveStage.PERSISTED,
+                    files=tuple(arts),
+                    persisted_ts_ns=time.monotonic_ns(),
+                )
+                with self._coord_lock:
+                    self._coord_receipts[attempt_id] = rec
+        except Exception as exc:
+            if coordinated and attempt_id is not None and run_id is not None:
+                from verl.workers.engine.checkpoint_lifecycle import SaveStage, WorkerSaveReceipt
 
-        When ``async_save`` is enabled and at least one dist_checkpointing
-        request was scheduled, attach the finalize callback to the **last**
-        request and enqueue every request on Megatron's ``AsyncCallsQueue``.
-        The queue processes requests in FIFO order within a rank and
-        all-reduces between each to keep ranks in sync, so attaching to the
-        last request guarantees ``finalize_save_fn`` runs only after every
-        per-content write has completed on every rank.
+                rec = WorkerSaveReceipt(
+                    run_id=run_id,
+                    attempt_id=attempt_id,
+                    global_step=global_step,
+                    role=role,
+                    rank=self.rank,
+                    world_size=self.world_size,
+                    storage_domain=storage_domain,
+                    stage=SaveStage.FAILED,
+                    persisted_ts_ns=time.monotonic_ns(),
+                    error_type=type(exc).__name__,
+                    error_message=str(exc),
+                    remote_traceback=traceback.format_exc(),
+                    failed_stage="megatron_finalize",
+                )
+                with self._coord_lock:
+                    self._coord_receipts[attempt_id] = rec
+            else:
+                raise
 
-        In all other cases (sync save, or async save with nothing to write)
-        the callback fires immediately on the calling thread.
+    @staticmethod
+    def _run_chained_async_fns(prepared_calls: list) -> None:
+        for fn, args, kwargs in prepared_calls:
+            if fn is not None:
+                fn(*args, **kwargs)
+
+    def _dispatch_finalize(
+        self,
+        async_requests: list,
+        finalize_save_fn,
+        *,
+        attempt_id: str | None = None,
+        result_queues: list | None = None,
+    ) -> None:
+        """Run one finalizer after all contents of this save have completed.
+
+        Coordinated saves use private per-content queues even when roles or
+        epochs overlap. Coalescing keeps a single native writer per attempt.
         """
         if self.checkpoint_config.async_save and async_requests:
-            async_requests[-1].add_finalize_fn(finalize_save_fn)
-            from megatron.core.dist_checkpointing.strategies.base import async_calls
+            from megatron.core.dist_checkpointing.strategies.async_utils import AsyncCallsQueue, AsyncRequest
 
-            for req in async_requests:
-                async_calls.schedule_async_request(req)
+            if len(async_requests) == 1:
+                request = async_requests[0]
+            else:
+                prepared_calls = []
+                combined_finalize_fns = []
+                for req in async_requests:
+                    fn_args = list(req.async_fn_args)
+                    if getattr(req, "preload_fn", None) is not None:
+                        fn_args[1] = req.preload_fn()
+                    prepared_calls.append((req.async_fn, tuple(fn_args), dict(req.async_fn_kwargs or {})))
+                    combined_finalize_fns.extend(req.finalize_fns)
+                request = AsyncRequest(
+                    async_fn=self._run_chained_async_fns,
+                    async_fn_args=(prepared_calls,),
+                    finalize_fns=combined_finalize_fns,
+                )
+            request.add_finalize_fn(finalize_save_fn)
+            if attempt_id is None:
+                from megatron.core.dist_checkpointing.strategies.base import async_calls
+
+                async_calls.schedule_async_request(request)
+            else:
+                if self._coord_queue is None:
+                    self._coord_queue = AsyncCallsQueue()
+                call_idx = self._coord_queue.schedule_async_request(request)
+                self._coord_calls[call_idx] = (attempt_id, tuple(result_queues or ()))
         else:
             finalize_save_fn()
 
-    def save_checkpoint(self, local_path: str, hdfs_path: str = None, global_step: int = 0, max_ckpt_to_keep=None):
+    def save_checkpoint(
+        self,
+        local_path: str,
+        hdfs_path: str = None,
+        global_step: int = 0,
+        max_ckpt_to_keep=None,
+        *,
+        coordinated: bool = False,
+        staging_root: str | None = None,
+        run_id: str | None = None,
+        attempt_id: str | None = None,
+        role: str = "actor",
+        storage_domain: str = "local",
+    ):
         """Save a Megatron checkpoint under ``local_path`` (layout schema v2).
 
         Contents are split across three sibling directories so each piece can
@@ -1173,7 +1280,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         """
         self.previous_global_step = global_step
 
-        if not self.checkpoint_config.async_save:
+        if not coordinated and not self.checkpoint_config.async_save:
             self.ensure_checkpoint_capacity(max_ckpt_to_keep)
 
         local_path = local_mkdir_safe(local_path)
@@ -1239,12 +1346,14 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         # Preserve a stable schedule order (model → optimizer → extra) so the
         # async finalize callback (attached to the last request by
         # ``_dispatch_finalize``) only fires after all three writes complete.
+        result_queues: list | None = [] if coordinated and self.checkpoint_config.async_save else None
         async_requests = self._schedule_dist_checkpoint_saves(
             [
                 (get_model_dist_checkpoint_path(local_path), model_state_dict),
                 (get_optimizer_dist_checkpoint_path(local_path), optimizer_state_dict),
                 (get_extra_dist_checkpoint_path(local_path), extra_state_dict),
-            ]
+            ],
+            result_queues=result_queues,
         )
 
         # ── 2. HF config / tokenizer (rank 0) ───────────────────────────────
@@ -1268,6 +1377,20 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         # finalize callback fires immediately for that path even though we
         # still need to record that a dist_ckpt was written.
         saved_any_dist_ckpt = fsdp_saved or bool(model_state_dict or optimizer_state_dict or extra_state_dict)
+        if coordinated and attempt_id is not None and run_id is not None:
+            from verl.workers.engine.checkpoint_lifecycle import SaveStage, WorkerSaveReceipt
+
+            with self._coord_lock:
+                self._coord_receipts[attempt_id] = WorkerSaveReceipt(
+                    run_id=run_id,
+                    attempt_id=attempt_id,
+                    global_step=global_step,
+                    role=role,
+                    rank=self.rank,
+                    world_size=self.world_size,
+                    storage_domain=storage_domain,
+                    stage=SaveStage.SOURCE_FROZEN,
+                )
         self._dispatch_finalize(
             async_requests,
             lambda: self._finalize_save(
@@ -1276,5 +1399,99 @@ class MegatronCheckpointManager(BaseCheckpointManager):
                 global_step=global_step,
                 max_ckpt_to_keep=max_ckpt_to_keep,
                 saved_any_dist_ckpt=saved_any_dist_ckpt,
+                coordinated=coordinated,
+                staging_root=staging_root,
+                run_id=run_id,
+                attempt_id=attempt_id,
+                role=role,
+                storage_domain=storage_domain,
             ),
+            attempt_id=attempt_id if coordinated and run_id is not None else None,
+            result_queues=result_queues,
         )
+        if coordinated and attempt_id is not None:
+            with self._coord_lock:
+                return self._coord_receipts.get(attempt_id)
+
+    def _finalize_ready_calls(self) -> None:
+        """Collect completed native writes without waiting for a live writer."""
+        from torch.distributed.checkpoint import CheckpointException
+
+        from verl.workers.engine.checkpoint_lifecycle import SaveStage
+
+        queue = self._coord_queue
+        if queue is None or not self._coord_calls:
+            return
+        try:
+            completed = queue.maybe_finalize_async_calls(blocking=False)
+        except (CheckpointException, Exception) as exc:
+            # CheckpointException inherits directly from BaseException. MCore
+            # pops a finished call before running its finalize functions. If a
+            # finalizer raises, earlier successes in the batch are not returned.
+            consumed = len(self._coord_calls) - queue.get_num_unfinalized_calls()
+            if consumed <= 0:
+                # The queue did not release a writer. Never report it stopped.
+                raise
+            for _ in range(consumed - 1):
+                del self._coord_calls[next(iter(self._coord_calls))]
+            failed_idx = next(iter(self._coord_calls))
+            attempt_id, result_queues = self._coord_calls[failed_idx]
+            with self._coord_lock:
+                receipt = self._coord_receipts[attempt_id]
+                if receipt.stage != SaveStage.SOURCE_FROZEN:
+                    # A failure after our finalizer is a queue/collective error.
+                    del self._coord_calls[failed_idx]
+                    raise
+                self._coord_receipts[attempt_id] = replace(
+                    receipt,
+                    stage=SaveStage.FAILED,
+                    failed_stage="megatron_native_finalize",
+                    error_type=type(exc).__name__,
+                    error_message=str(exc),
+                    remote_traceback=traceback.format_exc(),
+                )
+            # MCore has joined the writer on all ranks. Each nonempty content
+            # produced one result. The failed finalizer may have consumed its
+            # own result, but later finalizers never ran. Discard only this
+            # attempt's leftovers without running metadata or success hooks.
+            try:
+                for results in result_queues:
+                    try:
+                        results.get_nowait()
+                    except Empty:
+                        pass
+            finally:
+                del self._coord_calls[failed_idx]
+        else:
+            for call_idx in completed:
+                del self._coord_calls[call_idx]
+
+    def poll_async_saves(self, attempt_ids: list[str]):
+        """Finalize ready calls and return receipts for the requested attempts."""
+        self._finalize_ready_calls()
+        with self._coord_lock:
+            return [self._coord_receipts[aid] for aid in attempt_ids if aid in self._coord_receipts]
+
+    @staticmethod
+    def _continue_waiting(pending: bool, expired: bool) -> bool:
+        """All ranks must enter the next collective poll together or leave together."""
+        dist = torch.distributed
+        if not dist.is_initialized() or dist.get_world_size() == 1:
+            return pending and not expired
+        device = "cpu" if dist.get_backend() == "gloo" else get_device_name()
+        flags = torch.tensor([int(pending), int(expired)], dtype=torch.int, device=device)
+        dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+        return bool(flags[0].item()) and not flags[1].item()
+
+    def wait_async_saves(self, attempt_ids: list[str], timeout_s: float | None = None):
+        """Poll until completion or a shared deadline. Timeout leaves active receipts frozen."""
+        from verl.workers.engine.checkpoint_lifecycle import SaveStage
+
+        deadline = None if timeout_s is None else time.monotonic() + max(0.0, timeout_s)
+        while True:
+            receipts = self.poll_async_saves(attempt_ids)
+            pending = any(receipt.stage == SaveStage.SOURCE_FROZEN for receipt in receipts)
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if not self._continue_waiting(pending, remaining is not None and remaining <= 0):
+                return receipts
+            time.sleep(0.01 if remaining is None else min(0.01, remaining))

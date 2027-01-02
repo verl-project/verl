@@ -85,8 +85,20 @@ checkpoint:
   # What to include when loading checkpoints
   load_contents: ${.save_contents}
 
-  # Whether to save checkpoints asynchronously. Only effective for Megatron as of now.
+  # Whether to save checkpoints asynchronously.
   async_save: False
+
+  # Enable driver-coordinated atomic epoch commit via COMMIT.json
+  coordinated_commit: False
+
+  # Error policy for async checkpoints: "fail_fast" or "log_and_keep_last"
+  async_error_policy: fail_fast
+
+  # Maximum concurrent in-flight async checkpoint epochs
+  max_in_flight_epochs: 1
+
+  # Timeout in seconds when draining in-flight saves on normal shutdown
+  drain_timeout_s: 120.0
 
 # profile the critic model in `update_critic`
 profiler:

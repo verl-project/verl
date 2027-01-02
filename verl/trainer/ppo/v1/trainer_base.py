@@ -508,10 +508,17 @@ class PPOTrainer(ABC):
         Args:
             streaming_dataloader: Actor owning async train data iteration and replay sampling.
         """
+        training_failed = False
         try:
             self._fit(streaming_dataloader)
+        except BaseException:
+            training_failed = True
+            raise
         finally:
-            self.close_dataloaders()
+            try:
+                self._drain_checkpoint_coordinator(on_exception=training_failed)
+            finally:
+                self.close_dataloaders()
 
     def _fit(self, streaming_dataloader):
         """Run the training loop; fit owns custom reader cleanup."""
@@ -610,6 +617,8 @@ class PPOTrainer(ABC):
                     ):
                         with marked_timer("save_checkpoint", self.timing_raw, color="green"):
                             self._save_checkpoint()
+                    elif getattr(self, "_ckpt_coordinator", None) is not None:
+                        self._ckpt_coordinator.poll()
 
                     # Weight synchronization runs in this hook. Keep this step's profiler
                     # and rank/step selection active until the update has completed.
@@ -1040,7 +1049,12 @@ class PPOTrainer(ABC):
             if not os.path.isabs(checkpoint_folder):
                 working_dir = os.getcwd()
                 checkpoint_folder = os.path.join(working_dir, checkpoint_folder)
-            global_step_folder = find_latest_ckpt_path(checkpoint_folder)  # None if no latest
+            from verl.workers.engine.checkpoint_lifecycle import TrainerCheckpointCoordinator
+
+            global_step_folder = find_latest_ckpt_path(
+                checkpoint_folder,
+                required_contents_by_role=TrainerCheckpointCoordinator.restore_requirements(self),
+            )
             if global_step_folder is None:
                 logger.info("Training from scratch")
                 return
@@ -1084,8 +1098,28 @@ class PPOTrainer(ABC):
 
         self._resume_checkpoint_dir = global_step_folder
 
+    def _get_checkpoint_coordinator(self):
+        coord = getattr(self, "_ckpt_coordinator", None)
+        if coord is None:
+            from verl.workers.engine.checkpoint_lifecycle import TrainerCheckpointCoordinator
+
+            coord = TrainerCheckpointCoordinator(self)
+            self._ckpt_coordinator = coord
+        return coord
+
+    def _drain_checkpoint_coordinator(self, timeout_s: Optional[float] = None, on_exception: bool = False) -> None:
+        coord = getattr(self, "_ckpt_coordinator", None)
+        if coord is not None:
+            coord.drain(timeout_s=timeout_s, on_exception=on_exception)
+
     def _save_checkpoint(self):
         """Save actor, critic, and dataloader checkpoints to local (and optionally remote) storage."""
+        from verl.workers.engine.checkpoint_lifecycle import TrainerCheckpointCoordinator
+
+        if TrainerCheckpointCoordinator.is_enabled(self):
+            self._get_checkpoint_coordinator().save_checkpoint(critic_role=str(Role.Critic))
+            return
+
         from verl.utils.misc.fs import local_mkdir_safe
 
         local_global_step_folder = os.path.abspath(
@@ -1140,10 +1174,8 @@ class PPOTrainer(ABC):
             )
         )
 
-        # write latest checkpointed iteration tracker for atomic resume
-        actor_ckpt_cfg = self.config.actor_rollout_ref.actor.get("checkpoint", {})
-        if actor_ckpt_cfg.get("async_save", False):
-            logger.info("skip write latest_checkpointed_iteration.txt when async_save is True")
+        if TrainerCheckpointCoordinator.uses_legacy_async_save(self):
+            logger.info("Leaving tracker publication to the asynchronous Megatron worker")
             self.checkpoint_callback.on_save(
                 trainer=self,
                 global_step=self.global_steps,

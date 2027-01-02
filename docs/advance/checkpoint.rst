@@ -3,7 +3,7 @@
 Using Checkpoints to Support Fault Tolerance Training
 =====================================================
 
-Last updated: 08/24/2026.
+Last updated: 12/30/2026.
 
 There could be training errors or machine failure during the whole RLHF training process, 
 so it is recommended to enable checkpoints to minimize your loss.
@@ -43,7 +43,7 @@ Checkpoint Callback
 
 Set ``trainer.checkpoint_callback_class`` to the fully qualified class name of a
 ``verl.trainer.ppo.checkpoint_callback.CheckpointCallback`` subclass to run custom
-code after each trainer checkpoint save,
+code when the trainer requests a checkpoint,
 for example uploading checkpoints to object storage, registering them in a model
 registry, or triggering evaluations.
 The interface mirrors the ``on_save`` event of the HuggingFace ``transformers``
@@ -64,16 +64,20 @@ keyword arguments:
 
     class MyCheckpointCallback(CheckpointCallback):
         def on_save(self, trainer, global_step, checkpoint_dir, async_save=False, **kwargs):
-            upload_to_my_storage(checkpoint_dir, step=global_step)
+            if not async_save:
+                upload_to_my_storage(checkpoint_dir, step=global_step)
 
 Hook semantics:
 
-- ``on_save`` is called after the save of a ``global_step_{N}`` directory and
-  only fires when the save path completed without raising. With
-  ``async_save=True`` (Megatron asynchronous checkpointing), worker-side writes
-  may still be in flight when ``on_save`` fires and
-  ``latest_checkpointed_iteration.txt`` has not been written, so do not assume
-  the checkpoint is durable yet.
+- With synchronous saving, ``on_save`` receives the completed checkpoint directory.
+  With ``async_save=True``, writes may still be in progress. Coordinated saves
+  publish ``global_step_{N}`` only at commit, so ``checkpoint_dir`` may not exist
+  when the hook runs. The trainer does not call the hook again at commit.
+  The flag covers both the Actor and any active Critic. The example skips
+  uploads even when only a legacy Megatron Critic saves asynchronously.
+  On the legacy path, only Megatron workers publish the tracker asynchronously.
+  For synchronous engines such as VeOmni, the driver writes the tracker before
+  calling the hook with ``async_save=False``.
 - The hook runs only on the driver process, after the worker-group RPCs.
   Per-rank hooks inside the FSDP/Megatron checkpoint managers are not covered.
 - Exceptions raised by the hook propagate and abort training. Wrap the hook
@@ -466,3 +470,47 @@ a distributed accelerator environment is still required for conversion collectiv
 
     This may increase CPU memory usage and lead to OOM issues for large models.
     We recommend using the default dp-reshardable format in most cases.
+
+Two-Stage Async Checkpoint Lifecycle & Atomic Commit (Opt-In)
+-------------------------------------------------------------
+
+For Megatron, set ``checkpoint.coordinated_commit=True`` to enable staging,
+``COMMIT.json``, and whole-epoch retention. With only ``checkpoint.async_save=True``,
+Megatron uses its legacy asynchronous save path. For FSDP and FSDP2, either
+option requests coordination. Each participating engine must implement the
+requested save mode. The trainer rejects missing adapters before staging an epoch.
+
+The Actor or Critic can opt in for the whole epoch. If both opt in, set the same
+``async_error_policy`` on both. The smaller ``max_in_flight_epochs`` and
+``drain_timeout_s`` limits apply. The roles share one wait deadline. Megatron
+ranks stop polling together on timeout. A writer that is still running retains
+its ``SOURCE_FROZEN`` receipt. Native write failures produce ``FAILED`` receipts
+and follow the configured error policy. The trainer skips ``on_save`` for
+attempts that have already failed.
+
+The Driver coordinates the two stages (``SOURCE_FROZEN -> PERSISTED -> COMMITTED / FAILED``).
+
+- All participants write strictly into a private sibling staging directory ``.staging/<attempt_id>/``
+  before the sole Driver publisher writes ``COMMIT.json`` and performs an atomic sibling
+  ``os.rename`` to ``global_step_<N>``.
+- ``find_latest_ckpt_path()`` selects the highest numeric step among valid manifests
+  and the legacy checkpoint named by ``latest_checkpointed_iteration.txt``. A legacy
+  directory has no ``COMMIT.json``. A damaged or incompatible manifest disqualifies
+  the step even when the tracker points to it. For checkpoints with a manifest,
+  auto-resume checks each active role's ``load_contents``. Plain Megatron-Bridge
+  weights support both ``model`` and ``hf_model`` when distributed checkpointing
+  and PEFT are disabled. Auto-resume requires full HF weights for these labels.
+  For unindexed Bridge exports, discovery checks all top-level safetensors
+  recorded in ``COMMIT.json``, including names such as ``consolidated.safetensors``.
+  Each numbered shard set must be complete.
+  Configuration files and adapter exports alone do not qualify. Optimizer and
+  extra state must still match the request.
+  A tracker-selected legacy checkpoint bypasses these checks. Loading it can
+  fail if it lacks requested state such as the optimizer.
+- If the root directory sync fails after the rename, the driver preserves both
+  the renamed directory and the last confirmed checkpoint. A later successful
+  sync lets the driver verify the manifest and include that step in retention.
+- Retention GC retires expired committed steps atomically via ``.trash/`` only after the new
+  epoch is committed and never removes the latest committed step or in-flight/remote-pinned steps.
+- Defaults remain ``async_save=False`` and ``coordinated_commit=False`` for 100% backward
+  compatibility.

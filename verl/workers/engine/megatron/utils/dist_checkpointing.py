@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
+
 import megatron.core
 import torch
 from megatron.core import dist_checkpointing, mpu
@@ -26,15 +28,41 @@ from megatron.core.dist_checkpointing.strategies.torch import (
 from packaging import version
 
 
+class _IsolatedSaveStrategy(TorchDistSaveShardedStrategy):
+    """Bind the writer and its finalizer to the same private result queue."""
+
+    def __init__(self, result_queues: list):
+        super().__init__(backend="torch_dist", version=1)
+        self._result_queues = result_queues
+
+    def _get_save_and_finalize_callbacks(self, writer, save_state_dict_ret, *args, **kwargs):
+        # MCore 0.15 and 0.19 assign a process-wide Manager queue during
+        # planning. Replace it BEFORE MCore captures the writer's arguments.
+        # A rank with no local buckets has no result to send or receive.
+        if writer.results_queue is not None:
+            manager = getattr(writer.results_queue, "_manager", None)
+            if manager is None:
+                raise RuntimeError("Cannot isolate Megatron checkpoint write results without a managed queue")
+            writer.results_queue = manager.Queue()
+            self._result_queues.append(writer.results_queue)
+        return super()._get_save_and_finalize_callbacks(writer, save_state_dict_ret, *args, **kwargs)
+
+
 def save_dist_checkpointing(
     sharded_state_dict,
     ckpt_path,
     async_save=False,
     content_metadata=None,
+    *,
+    result_queues: list | None = None,
 ):
     validate_sharding_integrity = True
     # Get checkpointing strategies
-    save_strategy = TorchDistSaveShardedStrategy(backend="torch_dist", version=1)
+    save_strategy = (
+        _IsolatedSaveStrategy(result_queues)
+        if result_queues is not None
+        else TorchDistSaveShardedStrategy(backend="torch_dist", version=1)
+    )
     save_strategy = FullyParallelSaveStrategyWrapper(
         save_strategy, mpu.get_data_parallel_group(with_context_parallel=True)
     )
@@ -47,6 +75,10 @@ def save_dist_checkpointing(
         async_sharded_save=async_save,
         validate_access_integrity=validate_sharding_integrity,
     )
+    # Newer MCore defaults to NVRx when installed. Coordinated finalization
+    # uses MCore's AsyncCallsQueue, so select the matching writer explicitly.
+    if result_queues is not None and "async_strategy" in inspect.signature(dist_checkpointing.save).parameters:
+        save_kwargs["async_strategy"] = "mcore"
     if content_metadata is not None:
         if mcore_ge_014:
             save_kwargs["content_metadata"] = content_metadata
