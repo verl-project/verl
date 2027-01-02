@@ -77,6 +77,19 @@ def test_example_mirror_accepts_real_hydra_defaults_without_a_manual_centering_m
     assert rollout_cfg.top_k == top_k
 
 
+def test_torchtitan_score_centering_with_context_parallel_padding():
+    config = _compose_score_centering_config(
+        [
+            "model_engine=torchtitan",
+            "actor_rollout_ref.rollout.name=vllm",
+            "actor_rollout_ref.actor.torchtitan.context_parallel_size=2",
+            "actor_rollout_ref.actor.torchtitan.pad_to_length=true",
+        ]
+    )
+    assert config.actor_rollout_ref.actor.strategy == "torchtitan"
+    _validate_score_centering_config(config)
+
+
 @pytest.mark.parametrize("top_k", [-1, 0])
 def test_sglang_score_centering_rejects_unbounded_truncation(top_k):
     config = _compose_score_centering_config(

@@ -283,8 +283,7 @@ class TorchTitanEngine(BaseEngine):
             is_collect = is_collect and (pp_mesh.get_local_rank() == self.parallel_dims.pp - 1)
         # CP: outputs are on CP rank 0
         if self.parallel_dims.cp > 1:
-            cp_mesh = self.parallel_dims.get_optional_mesh("cp")
-            is_collect = is_collect and (cp_mesh.get_local_rank() == 0)
+            is_collect = is_collect and (self.get_context_parallel_rank() == 0)
         return is_collect
 
     def initialize(self):
@@ -368,30 +367,40 @@ class TorchTitanEngine(BaseEngine):
         mesh = self.parallel_dims.get_optional_mesh("cp")
         return None if mesh is None else mesh.get_group()
 
+    def get_context_parallel_rank(self) -> int:
+        mesh = self.parallel_dims.get_optional_mesh("cp")
+        return 0 if mesh is None else mesh.get_local_rank()
+
+    def _get_context_parallel_layout(self) -> str:
+        load_balancer_type = self.trainer.config.parallelism.context_parallel_load_balancer
+        if load_balancer_type == "headtail":
+            return "headtail"
+        if load_balancer_type is None:
+            return "contiguous"
+        raise NotImplementedError(f"context_parallel_load_balancer={load_balancer_type!r} is not supported")
+
     def _get_data_parallel_mesh(self):
         """Data-parallel mesh (dp_replicate x dp_shard). Excludes cp: CP ranks share the same samples."""
         return self.parallel_dims.get_optional_mesh("batch")
 
-    def _get_packed_pad_size(self, packed_length: int) -> int:
+    def _get_packed_pad_size(self, packed_length: int, *, score_centering: bool = False) -> int:
         """Right-padding for a packed micro-batch.
 
         Rounds up to the next ``pad_to_length_bucket`` boundary when ``pad_to_length`` is set, and to a
-        multiple of ``2 * cp`` under context parallelism (the head-tail load balancer splits the
-        sequence into ``2 * cp`` equal chunks).
+        multiple of ``2 * cp`` under context parallelism. Contiguous score centering only needs
+        one chunk per rank.
         """
         alignment = self.engine_config.pad_to_length_bucket if self.engine_config.pad_to_length else 1
         if self.parallel_dims.cp_enabled:
-            alignment = math.lcm(alignment, 2 * self.parallel_dims.cp)
+            chunks_per_rank = 1 if score_centering and self._get_context_parallel_layout() == "contiguous" else 2
+            alignment = math.lcm(alignment, chunks_per_rank * self.parallel_dims.cp)
         return ceildiv(packed_length, alignment) * alignment - packed_length
 
     def _gather_context_parallel(self, tensor: torch.Tensor, seq_len: int) -> torch.Tensor:
         """All-gather a per-token tensor sharded along dim 0 by CP and restore the original token order."""
-        load_balancer_type = self.trainer.config.parallelism.context_parallel_load_balancer
         load_balancer = None
-        if load_balancer_type == "headtail":
+        if self._get_context_parallel_layout() == "headtail":
             load_balancer = _HeadTailLoadBalancer(seq_len, self.parallel_dims.cp, tensor.device)
-        elif load_balancer_type is not None:
-            raise NotImplementedError(f"context_parallel_load_balancer={load_balancer_type!r} is not supported")
         gathered = ContextParallelGather.apply(tensor, self.get_context_parallel_group())
         if load_balancer is not None:
             gathered = gathered[load_balancer._generate_indices(restore=True)[0]]
@@ -765,6 +774,37 @@ class EngineTrainModeCtx(BaseEngineCtx):
 class TorchTitanEngineWithLMHead(TorchTitanEngine):
     """TorchTitan engine implementation for language models with LM head."""
 
+    def _local_pad_size(self, pad_size: int, local_length: int) -> int:
+        """Count padding in this rank's chunks, numbered from the end of the global pack."""
+        if not self.parallel_dims.cp_enabled:
+            return pad_size
+        rank = self.get_context_parallel_rank()
+        size = self.parallel_dims.cp
+        if self._get_context_parallel_layout() == "headtail":
+            chunk_size = local_length // 2
+            chunks_from_end = (2 * size - 1 - rank, rank)
+        else:
+            chunk_size = local_length
+            chunks_from_end = (size - 1 - rank,)
+        return sum(min(chunk_size, max(0, pad_size - i * chunk_size)) for i in chunks_from_end)
+
+    def _pack_temperature(self, temperature: torch.Tensor, input_ids: torch.Tensor, pad_size: int) -> torch.Tensor:
+        """Expand per-sample temperatures in the same packed row order as the local labels."""
+        if temperature.shape != (input_ids.shape[0],):
+            raise ValueError(f"Expected one temperature per sample ({input_ids.shape[0]}), got {temperature.shape}")
+        packed = verl_F.expand_as_nested(temperature.to(torch.float32), input_ids).values().unsqueeze(0)
+        packed, _ = pad_packed_inputs(packed, None, pad_size, pad_value=1.0)
+        if self.parallel_dims.cp_enabled:
+            cp_size = self.parallel_dims.cp
+            rank = self.get_context_parallel_rank()
+            if self._get_context_parallel_layout() == "headtail":
+                balancer = _HeadTailLoadBalancer(packed.size(1), cp_size, packed.device)
+                indices = balancer._generate_indices(restore=False)[0].chunk(cp_size)[rank]
+                packed = packed.index_select(1, indices)
+            else:
+                packed = packed.chunk(cp_size, dim=1)[rank]
+        return packed.squeeze(0)
+
     def prepare_model_inputs(self, micro_batch: TensorDict):
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
         if not use_remove_padding:
@@ -784,11 +824,18 @@ class TorchTitanEngineWithLMHead(TorchTitanEngine):
             position_ids = position_ids.values().unsqueeze(0)
 
         labels = torch.roll(input_ids, shifts=-1, dims=1)
-        pad_size = self._get_packed_pad_size(input_ids.size(-1))
+        score_centering = tu.get_non_tensor_data(data=micro_batch, key="score_centering", default=False)
+        pad_size = self._get_packed_pad_size(input_ids.size(-1), score_centering=score_centering)
         input_ids, position_ids = pad_packed_inputs(input_ids, position_ids, pad_size)
         labels, _ = pad_packed_inputs(labels, None, pad_size)
         output_args["pad_size"] = pad_size
         output_args["padded_seq_len"] = input_ids.size(-1)
+        if score_centering:
+            temperature = micro_batch["temperature"]
+            if isinstance(temperature, torch.Tensor) and temperature.ndim > 0:
+                output_args["temperature_rmpad"] = self._pack_temperature(
+                    temperature, micro_batch["input_ids"], pad_size
+                )
         attn_type = self.engine_config.attn_type
         attention_mask = get_attention_masks(
             input_batch=input_ids,
@@ -820,33 +867,70 @@ class TorchTitanEngineWithLMHead(TorchTitanEngine):
         output_args["labels"] = labels
         return input_ids, extra_inputs, extra_kwargs, output_args
 
-    def prepare_model_outputs(self, logits, output_args, micro_batch: TensorDict):
+    def prepare_model_outputs(self, logits, output_args, micro_batch: TensorDict, logits_processor_func=None):
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
         if not use_remove_padding:
             raise ValueError("TorchTitanEngineWithLMHead only supports `use_remove_padding=True`.")
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
         assert pad_mode == DatasetPadMode.NO_PADDING, f"pad_mode {pad_mode} not supported"
 
-        temperature = micro_batch["temperature"]
         calculate_entropy = tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False)
-        labels = output_args["labels"]
-        model_output = {}
+        score_centering = tu.get_non_tensor_data(data=micro_batch, key="score_centering", default=False)
+        if score_centering and logits_processor_func is None:
+            raise RuntimeError("score centering is enabled but logits_processor_func was not provided.")
 
         input_ids = micro_batch["input_ids"]
         cu_seqlens = input_ids.offsets()
-        labels = labels.squeeze(0)
+        pad_size = output_args["pad_size"]
+        temperature = micro_batch["temperature"]
         logits_rmpad = logits.squeeze(0)
-        # PyTorch's autograd doesn't allow in-place modification of views when gradients need to flow back
-        logits_rmpad = logits_rmpad / temperature
+        if score_centering:
+            if isinstance(logits_rmpad, DTensor):
+                logits_rmpad = logits_rmpad.full_tensor()
+            if isinstance(temperature, torch.Tensor) and temperature.ndim > 0:
+                packed = output_args.get("temperature_rmpad")
+                if packed is None:
+                    packed = self._pack_temperature(temperature, input_ids, pad_size)
+                temperature = packed.unsqueeze(-1)
+        if not score_centering or isinstance(temperature, torch.Tensor) or temperature != 1.0:
+            logits_rmpad = logits_rmpad / temperature
+        if score_centering and pad_size:
+            # Zero padded logits out-of-place so NaN/inf padding never enters softmax backward
+            # (preventing 0 * NaN = NaN), while keeping autograd attached even on all-padding CP ranks.
+            local_pad = self._local_pad_size(pad_size, logits_rmpad.size(0))
+            if local_pad:
+                valid_rows = torch.arange(logits_rmpad.size(0), device=logits_rmpad.device) < (
+                    logits_rmpad.size(0) - local_pad
+                )
+                logits_rmpad = torch.where(valid_rows.unsqueeze(-1), logits_rmpad, 0.0)
 
-        inplace_backward = True
-        if calculate_entropy:
-            inplace_backward = False
-        log_probs = logprobs_from_logits(
+        # Both entropy and score centering need the original scaled logits during backward.
+        inplace_backward = not (calculate_entropy or score_centering)
+        model_output = {}
+        model_output["log_probs"] = logprobs_from_logits(
             logits=logits_rmpad,
-            labels=labels,
+            labels=output_args["labels"].squeeze(0),
             inplace_backward=inplace_backward,
         )
+
+        if score_centering:
+            cp_kwargs = {}
+            if self.parallel_dims.cp_enabled:
+                cp_kwargs = dict(
+                    local_cp_size=self.parallel_dims.cp,
+                    cp_rank=self.get_context_parallel_rank(),
+                    cp_layout=self._get_context_parallel_layout(),
+                )
+            outputs = logits_processor_func(
+                student_logits=logits_rmpad.unsqueeze(0), data=micro_batch, pad_size=pad_size, **cp_kwargs
+            )
+            for key, value in outputs.items():
+                value = value.squeeze(0)
+                if value.shape != (logits_rmpad.shape[0],):
+                    raise ValueError(
+                        f"Expected one {key} per local logit row ({logits_rmpad.shape[0]}), got {value.shape}"
+                    )
+                model_output[key] = value
 
         if calculate_entropy:
             if not self.engine_config.entropy_checkpointing:
@@ -860,23 +944,15 @@ class TorchTitanEngineWithLMHead(TorchTitanEngine):
             else:
                 entropy_rmpad = torch.utils.checkpoint.checkpoint(self.compute_entropy_from_logits, logits_rmpad)
 
-        if self.parallel_dims.cp_enabled:
-            log_probs = self._gather_context_parallel(log_probs, output_args["padded_seq_len"])
-            if calculate_entropy:
-                entropy_rmpad = self._gather_context_parallel(entropy_rmpad, output_args["padded_seq_len"])
-        pad_size = output_args["pad_size"]
-        if pad_size:
-            log_probs = log_probs[:-pad_size]
-            if calculate_entropy:
-                entropy_rmpad = entropy_rmpad[:-pad_size]
+            model_output["entropy"] = entropy_rmpad
 
-        log_probs = torch.nested.nested_tensor_from_jagged(log_probs.squeeze(0), cu_seqlens)
-        if calculate_entropy:
-            entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
-
-        model_output["log_probs"] = log_probs
-        if calculate_entropy:
-            model_output["entropy"] = entropy
+        # Padding is a suffix of the global pack only after undoing the CP permutation.
+        for key, value in model_output.items():
+            if self.parallel_dims.cp_enabled:
+                value = self._gather_context_parallel(value, output_args["padded_seq_len"])
+            if pad_size:
+                value = value[:-pad_size]
+            model_output[key] = torch.nested.nested_tensor_from_jagged(value, cu_seqlens)
 
         return model_output
 
@@ -888,7 +964,9 @@ class TorchTitanEngineWithLMHead(TorchTitanEngine):
         with torch.autocast(device_type=device_name, dtype=torch.bfloat16):
             logits = self.model_forward_step(inputs=input_ids, extra_inputs=extra_inputs, extra_kwargs=extra_kwargs)
 
-            model_output = self.prepare_model_outputs(logits=logits, output_args=output_args, micro_batch=micro_batch)
+            model_output = self.prepare_model_outputs(
+                logits=logits, output_args=output_args, micro_batch=micro_batch, logits_processor_func=loss_function
+            )
 
             if loss_function is not None:
                 loss, metrics = loss_function(

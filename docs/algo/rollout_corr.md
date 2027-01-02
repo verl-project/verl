@@ -228,6 +228,7 @@ actor_rollout_ref:
 - `tests/trainer/ppo/test_rollout_corr.py` - Unit tests for IS/RS mechanisms
 - `tests/trainer/ppo/test_rollout_corr_integration.py` - Integration tests
 - `tests/trainer/ppo/test_score_centering_on_cpu.py` - Unit tests for Score Centering estimators and validation rules
+- `tests/trainer/ppo/test_score_centering_torchtitan_on_cpu.py` - TorchTitan padding, context parallelism, and gradient parity tests
 - `tests/trainer/ppo/test_qwen3_30b_a3b_score_centering_recipe_on_cpu.py` - Config, `VAL_ONLY` evaluation, and `EOSNaiveRewardManager` tests for the 32K recipe
 
 ## Configuration Parameters
@@ -312,7 +313,8 @@ Subtract the expected score under the sampler from every token's score
   the sampler, and rejecting sampled tokens afterwards breaks it
 - Requires `rollout_is` to be `None` or `"token"` (raises `ValueError` for `"sequence"`) and `rollout_is_batch_normalize=False`
 - Requires `actor_rollout_ref.rollout.topk_log_probs > 0` (sampler top-k log-probs)
-- V1 trainer (`trainer.use_v1: true`) with FSDP (`fsdp`/`fsdp2`), VeOmni (`veomni`), or Megatron (`megatron`) actor; supports `use_fused_kernels: true` with `fused_kernel_options.impl_backend` set to `tilelang` or `triton` on CUDA GPUs and Ascend NPUs; incompatible with distillation; single-turn agent loop only
+- V1 trainer (`trainer.use_v1: true`) with an FSDP (`fsdp`/`fsdp2`), VeOmni (`veomni`), Megatron (`megatron`), or TorchTitan (`torchtitan`) actor. Requires a single-turn agent loop and is incompatible with distillation.
+- Backends that implement fused LM heads support `use_fused_kernels: true` with `fused_kernel_options.impl_backend` set to `tilelang` or `triton` on CUDA GPUs and Ascend NPUs.
 
 Score centering automatically tries to align with the actual sampling support. When the
 rollout provider verifies that the recorded head covers it, the trainer is normalized over
@@ -701,9 +703,9 @@ algorithm:
   `actor_rollout_ref.model.use_fused_kernels: true` with
   `actor_rollout_ref.model.fused_kernel_options.impl_backend` set to `triton` or `tilelang` on CUDA GPUs and Ascend NPUs; use `false` for fused
   backends (such as `liger`) that cannot return log-probs for the recorded top-k labels
-- Static `pad_to_length` is supported on FSDP, VeOmni, and Megatron; the sampler heads and router-replay tensors use
+- Static `pad_to_length` is supported on FSDP, VeOmni, Megatron, and TorchTitan. The sampler heads and router-replay tensors use
   the same bucket padding as the student rows. Megatron dynamic context parallelism (`dynamic_context_parallel: true`) remains unsupported
-- FSDP, VeOmni, or Megatron actor on the V1 trainer; single-turn agent loop only. Under Megatron tensor parallelism the head log-probs are normalized over the vocab-parallel shards
+- FSDP, VeOmni, Megatron, or TorchTitan actor on the V1 trainer. Single-turn agent loop only. Under Megatron tensor parallelism the head log-probs are normalized over the vocab-parallel shards
 - Head payload: `8k` bytes per padded prompt+response position on the driver (`k=128`: 1 KB
   per position), plus one boolean completeness receipt per position
 - The trainer evaluates the head log-probs in chunks of 4096 positions, with an fp32 workspace of roughly `4096 × vocab × 4` bytes

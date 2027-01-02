@@ -1,6 +1,6 @@
 # Recipe: Score Centering
 
-Last updated: 12/08/2026.
+Last updated: 01/02/2027.
 
 This page presents end-to-end **Score Centering** ([Marek & Ryabinin, 2026](https://arxiv.org/abs/2609.20807)) recipes in `verl`. See the [Rollout Correction Guide](rollout_corr.md) for configuration keys and metrics.
 
@@ -23,6 +23,7 @@ This page presents end-to-end **Score Centering** ([Marek & Ryabinin, 2026](http
 #### 1.3 RL Algorithm
 
 - **Advantage estimator**: RLOO (`adv_estimator=rloo`).
+- Score Centering supports `fsdp`, `fsdp2`, `veomni`, `megatron`, and `torchtitan` actors. TorchTitan supports `pad_to_length` with both head-tail and contiguous context parallelism.
 - **Score Centering** (`score_centering=True`, `topk_log_probs=128`): Configured via `SC_MODE`:
   - **`sc`**: Score Centering (`rollout_is=null`).
   - **`sc_tis`**: Score Centering + token-level TIS (`rollout_is=token`, `rollout_is_threshold=2.0`).

@@ -222,7 +222,7 @@ def test_score_centering_config_accepts_sampling_parameters_without_a_manual_cen
     )
 
 
-@pytest.mark.parametrize("strategy", ["fsdp", "fsdp2", "veomni", "megatron"])
+@pytest.mark.parametrize("strategy", ["fsdp", "fsdp2", "veomni", "megatron", "torchtitan"])
 def test_score_centering_config_accepts_supported_actor_strategies(strategy):
     _validate_score_centering_config(_config(**{"actor_rollout_ref.actor.strategy": strategy}))
 
@@ -252,7 +252,7 @@ def test_score_centering_config_skips_checks_when_off():
         (dict(algorithm_rc={"loss_type": "ppo_clp"}, actor_rc={"loss_type": "ppo_clp"}), "loss_type"),
         ({"actor_rollout_ref.actor.policy_loss.loss_mode": "vanilla"}, "loss_mode"),
         (dict(actor_rc={"rollout_is_threshold": 3.0}), "match"),
-        ({"actor_rollout_ref.actor.strategy": "torchtitan"}, "strategy"),
+        ({"actor_rollout_ref.actor.strategy": "automodel"}, "strategy"),
         ({"actor_rollout_ref.rollout.name": "trtllm"}, "vllm or sglang"),
         ({"actor_rollout_ref.rollout.topk_log_probs": 0}, "topk_log_probs"),
         ({"actor_rollout_ref.rollout.temperature": 0}, "temperature"),
