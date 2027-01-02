@@ -13,9 +13,10 @@
 # limitations under the License.
 """On-wire schema for delta sync: per-parameter manifest, flush container, checksum.
 
-One layout: a uint8 positions blob (``indices`` encoding -- int32 or int64
+Default layout: a uint8 positions blob (``indices`` encoding -- int32 or int64
 absolute positions) plus a parameter-dtype values tensor, described by a
 per-parameter manifest. Values are sent verbatim in the parameter's dtype.
+The optional gap_xor_zstd layout uses two byte streams with per-piece fallback.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from typing import Literal
 
 import torch
 
-DeltaEncodingName = Literal["indices"]
+DeltaEncodingName = Literal["indices", "gap_xor_zstd"]
 
 
 # ---------- diff ----------------------------------------------------------
@@ -47,6 +48,23 @@ class DeltaParam:
     pos_width: int  # 4 or 8 bytes per absolute position
     val_start: int
     val_end: int
+
+    @property
+    def nnz(self) -> int:
+        return self.val_end - self.val_start
+
+
+@dataclass
+class ByteStreamParam(DeltaParam):
+    """Both offset ranges are bytes. End minus start gives each wire length."""
+
+    encoding: DeltaEncodingName
+    pos_raw_bytes: int
+    val_raw_bytes: int
+
+    @property
+    def nnz(self) -> int:
+        return self.val_raw_bytes // getattr(torch, self.dtype).itemsize
 
 
 def checksum(positions: torch.Tensor, values: torch.Tensor) -> int:
@@ -84,6 +102,8 @@ class DeltaFlush:
 
     @property
     def nnz(self) -> int:
+        if self.encoding == "gap_xor_zstd":
+            return sum(p.nnz for p in self.params)
         return self.values_gpu.numel()
 
     @property

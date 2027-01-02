@@ -31,7 +31,9 @@ Wire contract (what the delta checkpoint engine sends per flush):
   byte offsets ``pos_start:pos_end``; ``pos_width`` selects int32 or int64
   absolute positions).
 * ``__values__``  — the changed values in the flush's (uniform) dtype;
-  per-param slices are element offsets ``val_start:val_end``.
+  per-param slices are element offsets ``val_start:val_end``. With
+  ``gap_xor_zstd``, both streams use byte offsets and each piece declares
+  compressed XOR or raw absolute values.
 
 Register at server launch (verl config)::
 
@@ -84,6 +86,12 @@ def apply_delta(model: torch.nn.Module, named_tensors: Iterable[tuple[str, torch
         return
 
     encoding = spec["encoding"]
+    if encoding == "gap_xor_zstd":
+        from verl.checkpoint_engine.delta_sync.gap_xor_zstd import apply_flush
+
+        apply_flush(model, positions, values, spec["params"])
+        return
+
     with _masked_copy():
         chunk: list[tuple[str, torch.Tensor]] = []
         chunk_bytes = 0

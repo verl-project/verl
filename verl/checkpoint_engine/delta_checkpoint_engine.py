@@ -41,7 +41,8 @@ Data ladder (sender side, steady) -- the names in this file anchor to these::
     --_GatherQueue--> per-SLOT delta on rank 0 --_bucket_*--> _FlushPiece
     --_FlushBucket--> FLUSH (DeltaFlush) --_publish_flush--> wire
 
-Wire encodings: ``indices`` (int32/int64 positions + values; every steady sync) and
+Wire encodings: ``indices`` (int32/int64 positions + values; default),
+``gap_xor_zstd`` (opt-in SGLang byte streams with a rank-zero CPU mirror) and
 ``values`` (values only; the seed). The values meta tag is ``"dense"`` for
 protocol continuity with the receiver's delta_loader.
 
@@ -67,7 +68,7 @@ from verl.utils.distributed.device import get_device_name, get_torch_device, is_
 from verl.utils.distributed.net_utils import get_free_port
 
 from .base import CheckpointEngineRegistry
-from .delta_sync.encode import DeltaFlush, DeltaParam
+from .delta_sync.encode import DeltaEncodingName, DeltaFlush, DeltaParam
 from .delta_sync.encode import checksum as _checksum
 from .delta_sync.sparse_gather import gather_slot_entries_to_rank0
 from .nccl_checkpoint_engine import MasterMetadata, NCCLCheckpointEngine, WorkerMetadata
@@ -246,8 +247,9 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
     Reuses NCCLCheckpointEngine's group/zmq machinery but moves only changed
     positions+values: each actor rank keeps a pinned-CPU snapshot of only *its*
     shard, byte-diffs the shard, and only the changed ``(position, value)`` pairs
-    are gathered to rank 0 and streamed to the rollout side -- no rank ever holds
-    a full-model snapshot.
+    are gathered to rank 0 and streamed to the rollout side. The default indices
+    wire needs no full-model snapshot. Opting into gap_xor_zstd stores the
+    previous HF export on rank 0's CPU to compute XOR after gathering.
 
     ``send_weights`` takes the TRAINING ENGINE and drives the sync itself: the
     seed (first sync) streams the backend's full ``get_per_tensor_param()``
@@ -255,9 +257,9 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
     steady sync consumes the backend's HF delta export
     ``get_per_tensor_param_delta_shard()`` — per-parameter FINAL-HF-coordinate
     entries ``(slots, dtype_str, counts, hf_idx, hf_val, gather_group)``. Naming,
-    to-HF conversion, diff and snapshot all live on the backend side (see
-    :mod:`verl.workers.engine.utils`); this engine only batches, gathers,
-    buckets and ships, and so serves any backend that can produce HF deltas.
+    to-HF conversion, diff and shard snapshots live on the backend side (see
+    :mod:`verl.workers.engine.utils`); this engine batches, gathers,
+    encodes and ships, and so serves any backend that can produce HF deltas.
     """
 
     # Cap on changed elements per DeltaParam entry. The receiver-side decode
@@ -429,10 +431,15 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         logger.info("delta recv v=%s flushes=%d (yielded to server adapter)", global_steps, applied)
 
     def __init__(
-        self, *args, encoding: str = "indices", batch_gather: int = 32, verify_every: int = 0, **kwargs
+        self, *args, encoding: DeltaEncodingName = "indices", batch_gather: int = 32, verify_every: int = 0, **kwargs
     ) -> None:
         super().__init__(*args, **kwargs)
-        assert encoding == "indices", f"delta_sharded ships only the 'indices' position encoding; got {encoding!r}"
+        if encoding == "gap_xor_zstd":
+            from .delta_sync.gap_xor_zstd import GapXorZstd
+
+            self._codec = GapXorZstd()
+        elif encoding != "indices":
+            raise ValueError(f"unsupported delta encoding: {encoding!r}")
         self.encoding = encoding
         # SGLang supports verify_every > 0; vLLM rejects it at startup.
         self.verify_every = int(verify_every)
@@ -450,16 +457,19 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         return self._steady_count % self.verify_every == 0
 
     def _assemble_flush(self, per_param: list[_FlushPiece]) -> DeltaFlush:
-        """Build one DeltaFlush (indices encoding) from rank 0's gathered per-param deltas.
+        """Build one DeltaFlush from rank 0's gathered per-param deltas.
 
         ``per_param``: :class:`_FlushPiece` entries whose ``idx`` are within-parameter
         flat positions (== what the receiver decodes).
 
-        Positions stay on the GPU end to end (per-piece uint8 views -> one cat);
+        By default, positions stay on the GPU end to end (per-piece uint8 views -> one cat);
         the wire broadcasts from the GPU anyway, and a host round-trip here
         (``.cpu().numpy().tobytes()`` + join) dominated the whole send at scale
         (~2.4s/sync at 7B steady state, ~83s on the full seed).
         """
+        if self.encoding == "gap_xor_zstd":
+            return self._codec.assemble(per_param)
+
         idx_pieces: list[torch.Tensor] = []
         val_pieces: list[torch.Tensor] = []
         params: list[DeltaParam] = []
@@ -561,6 +571,8 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
                 del tensor
                 continue
             flat = tensor.contiguous().reshape(-1)
+            if not verify and self.encoding == "gap_xor_zstd":
+                self._codec.seed(name, flat)
             total_elems += int(flat.numel())
             bkt.add(_ValuesPiece(name, str(flat.dtype).replace("torch.", ""), list(tensor.shape), flat), flat.nbytes)
 
@@ -631,7 +643,8 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         wire_bytes = 0
 
         def _publish_steady(flush, is_last: bool) -> None:
-            nonlocal n_flushes
+            nonlocal n_flushes, wire_bytes
+            wire_bytes += flush.wire_bytes
             self._publish_flush(flush, first=False, is_last=is_last)
             n_flushes += 1
 
@@ -647,12 +660,11 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
             aidx: torch.Tensor | None,
             aval: torch.Tensor | None,
         ) -> None:
-            nonlocal total_elems, changed_elems, wire_bytes
+            nonlocal total_elems, changed_elems
             total_elems += int(full_numel)
             if aidx is None or aidx.numel() == 0:
                 return
             changed_elems += int(aidx.numel())
-            wire_bytes += int(aidx.numel()) * (_position_dtype(full_numel).itemsize + aval.element_size())
             _bucket_sliced(bkt, name, dtype_str, full_shape, aidx, aval)
 
         gq = _GatherQueue(batch_k, self.bucket_size, is_r0, _bucket_slot_delta)
