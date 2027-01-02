@@ -16,12 +16,15 @@ Tests for the metric utilities in verl.trainer.ppo.metric_utils.
 """
 
 import unittest
+from itertools import permutations
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
 
+from verl import DataProto
 from verl.trainer.ppo.metric_utils import (
+    RewardMonitor,
     bootstrap_metric,
     calc_maj_val,
     compute_data_metrics,
@@ -285,6 +288,126 @@ class TestMetric(unittest.TestCase):
 
         self.assertEqual(result["custom_metric"], 2.0)
         self.assertEqual(result["list_metric"], 5.0)
+
+
+class TestRewardMonitor(unittest.TestCase):
+    """Verify the independent rolling histories used by the V1 reward monitor."""
+
+    @staticmethod
+    def batch(values, mask=None):
+        advantages = torch.tensor([values], dtype=torch.float32)
+        response_mask = torch.ones_like(advantages) if mask is None else torch.tensor([mask])
+        return DataProto.from_dict(tensors={"advantages": advantages, "response_mask": response_mask})
+
+    def test_window_validation(self):
+        for window in (-1, 1, 2, 3.5, True, "3"):
+            with self.subTest(window=window), self.assertRaisesRegex(ValueError, "reward_monitor_window"):
+                RewardMonitor(window)
+
+    def test_trends_require_a_complete_window_from_one_source(self):
+        monitor = RewardMonitor(4)
+        for step in range(4):
+            metrics = {
+                "actor/reward_kl_penalty": 0.25 * step**2 + 2 * step,
+                "actor/kl_loss": 1.0,
+                "actor/entropy": 3 - 0.2 * step,
+                "actor/entropy_loss": 1.0,
+            }
+            result = monitor.update(metrics, self.batch([-1, 1]))
+            if step < 3:
+                self.assertEqual(result, {})
+        self.assertAlmostEqual(result["reward_monitor/kl_acceleration"], 0.5)
+        self.assertAlmostEqual(result["reward_monitor/entropy_slope"], -0.2)
+
+        # Neither the lag between policies nor a partial series is a reference KL trend.
+        for step in range(4):
+            metrics = {"actor/ppo_kl": step**2, "rollout_corr/kl": step**2, "actor/entropy_loss": step}
+            metrics["actor/kl_loss"] = float("nan") if step == 0 else step
+            result = monitor.update(metrics, self.batch([-1, 1]))
+            self.assertNotIn("reward_monitor/kl_acceleration", result)
+            self.assertEqual(result["reward_monitor/advantage_w1"], 0.0)
+        self.assertAlmostEqual(result["reward_monitor/entropy_slope"], 1.0)
+
+    def test_wasserstein_uses_previous_steps_with_equal_weight(self):
+        monitor = RewardMonitor(3)
+        for values in ([-2, 2], [0] * 8, [-1, 1]):
+            self.assertEqual(monitor.update({}, self.batch(values)), {})
+
+        # All four distributions have mean zero. The cost to move the previous
+        # three to a point mass at zero is (2 + 0 + 1) / 3, regardless of lengths.
+        masked = self.batch([0, float("nan")], mask=[1, 0])
+        self.assertAlmostEqual(monitor.update({}, masked)["reward_monitor/advantage_w1"], 1.0)
+        self.assertAlmostEqual(monitor.update({}, masked)["reward_monitor/advantage_w1"], 1 / 3)
+
+    def test_wasserstein_compares_with_the_pooled_distribution(self):
+        monitor = RewardMonitor(4)
+        for value in (-1, -1, 1, 1):
+            monitor.update({}, self.batch([value]))
+        # The mixture matches even though no individual historical step does.
+        result = monitor.update({}, self.batch([1, -1]))
+        self.assertEqual(result["reward_monitor/advantage_w1"], 0.0)
+
+    def test_wasserstein_detects_rare_symmetric_tails(self):
+        monitor = RewardMonitor(3)
+        zero = self.batch([0])
+        for _ in range(3):
+            monitor.update({}, zero)
+
+        # Both tails fall between the outermost quantiles and the endpoints.
+        # The mean stays zero, but the mean absolute advantage changes.
+        rare = self.batch([-8, 8] + [0] * 1022 + [1000], mask=[1] * 1024 + [0])
+        self.assertAlmostEqual(monitor.update({}, rare)["reward_monitor/advantage_w1"], 16 / 1024)
+        # A long historical step still has just one third of the weight.
+        self.assertAlmostEqual(monitor.update({}, zero)["reward_monitor/advantage_w1"], 16 / 1024 / 3)
+
+    def test_wasserstein_detects_a_rare_sign_change(self):
+        monitor = RewardMonitor(3)
+        for _ in range(3):
+            monitor.update({}, self.batch([8] + [0] * 1023))
+        # The absolute moments match, but the signed mean changes.
+        result = monitor.update({}, self.batch([-8] + [0] * 1023))
+        self.assertAlmostEqual(result["reward_monitor/advantage_w1"], 16 / 1024)
+
+    def test_wasserstein_is_invariant_to_token_and_history_order(self):
+        large = 2.0**100
+        orders = sorted(set(permutations([-large, large, 1, 1])))
+        singletons = {x: self.batch([x]) for x in orders[0]}
+        for history in orders:
+            for current in orders:
+                monitor = RewardMonitor(4)
+                for x in history:
+                    monitor.update({}, singletons[x])
+                result = monitor.update({}, self.batch(current))
+                self.assertEqual(result["reward_monitor/advantage_w1"], 0.0, (history, current))
+
+    def test_wasserstein_retains_small_changes_across_steps_with_large_tails(self):
+        large = 2.0**100
+        # All sampled quantiles are zero. Each extreme has mass 1/2048 on both
+        # sides. Rounding each step's mean before pooling loses the small terms.
+        for old, new, expected in [(1, [1, 1], 0.0), (1, [2, 2], 1 / 1024), (0, [-1, 1], 1 / 1024)]:
+            monitor = RewardMonitor(4)
+            for x in [-large, large, -large, large]:
+                monitor.update({}, self.batch([x, old] + [0] * 1022))
+            current = self.batch([-large, large] + new + [0] * 2044)
+            self.assertEqual(monitor.update({}, current)["reward_monitor/advantage_w1"], expected, (old, new))
+
+    def test_large_finite_advantages_do_not_overflow_the_distance(self):
+        monitor = RewardMonitor(3)
+        large = torch.finfo(torch.float32).max
+        for _ in range(3):
+            monitor.update({}, self.batch([-large]))
+        self.assertEqual(monitor.update({}, self.batch([large]))["reward_monitor/advantage_w1"], 2 * large)
+
+    def test_invalid_advantages_restart_only_their_own_window(self):
+        for invalid in (self.batch([1], mask=[0]), self.batch([1, float("inf")])):
+            monitor = RewardMonitor(3)
+            valid = self.batch([1])
+            for step, batch in enumerate([valid] * 3 + [invalid] + [valid] * 3):
+                result = monitor.update({"actor/entropy": step}, batch)
+                self.assertNotIn("reward_monitor/advantage_w1", result)
+                if step >= 2:
+                    self.assertAlmostEqual(result["reward_monitor/entropy_slope"], 1.0)
+            self.assertEqual(monitor.update({}, valid)["reward_monitor/advantage_w1"], 0.0)
 
 
 class TestComputeDataMetrics(unittest.TestCase):
