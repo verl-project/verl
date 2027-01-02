@@ -250,18 +250,28 @@ def test_agent_loop_output_rejects_incomplete_provider_evidence_records():
         output.as_dict()
 
 
-def test_agent_loop_output_as_dict_rejects_multi_turn_rollout_topk():
+def test_agent_loop_output_as_dict_allows_multi_turn_rollout_topk():
     output = AgentLoopOutput(
-        prompt_ids=[1],
-        response_ids=[2, 3],
-        response_mask=[1, 1],
+        prompt_ids=[1, 2],
+        response_ids=[10, 11, 20, 30],
+        response_mask=[1, 1, 0, 1],
         num_turns=4,
         metrics=AgentLoopMetrics(),
-        extra_fields={"response_topk_ids": [[2, 9], [3, 8]], "response_topk_log_probs": [[-0.1, -2.0], [-0.2, -1.5]]},
+        extra_fields={
+            "response_topk_ids": [[10, 9], [11, 8], [0, 1], [30, 7]],
+            "response_topk_log_probs": [[-0.1, -2.0], [-0.2, -1.5], [-0.6931472, -0.6931472], [-0.3, -1.2]],
+            "response_support_complete": [True, False, True, True],
+        },
     )
 
-    with pytest.raises(ValueError, match="single-turn"):
-        output.as_dict()
+    fields = output.as_dict()
+    # Prompt length 2, response length 4 -> full length 6; response heads live at rows 1..4.
+    assert fields["rollout_topk_ids"].shape == (6, 2)
+    assert fields["rollout_topk_ids"][0].tolist() == [0, 1]
+    assert fields["rollout_topk_ids"][1:5].tolist() == [[10, 9], [11, 8], [0, 1], [30, 7]]
+    assert fields["rollout_topk_ids"][5].tolist() == [0, 1]
+    assert fields["rollout_support_complete"].tolist() == [True, True, False, True, True, True]
+    assert fields["extra_fields"] == {}
 
 
 def test_agent_loop_output_as_dict_rejects_misaligned_rollout_topk():

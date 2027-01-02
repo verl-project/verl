@@ -16,7 +16,12 @@ import os
 from typing import Any
 from uuid import uuid4
 
-from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopOutput, register
+from verl.experimental.agent_loop.agent_loop import (
+    AgentLoopBase,
+    AgentLoopOutput,
+    align_response_topk,
+    register,
+)
 from verl.utils.logger.rollout_trace import rollout_trace_op
 from verl.utils.profiler import simple_timer
 from verl.workers.rollout.replica import TokenOutput
@@ -94,6 +99,18 @@ class SingleTurnAgentLoop(AgentLoopBase):
         response_ids = merge_result.token_ids[-len(response_mask) :] if response_mask else []
         prompt_ids = merge_result.token_ids[: len(merge_result.token_ids) - len(response_mask)]
 
+        extra_fields = dict(output.extra_fields)
+        response_topk_ids, response_topk_log_probs, response_support_complete = align_response_topk(
+            merge_result,
+            assistant_topk_ids=extra_fields.get("response_topk_ids", None),
+            assistant_topk_log_probs=extra_fields.get("response_topk_log_probs", None),
+            assistant_support_complete=extra_fields.get("response_support_complete", None),
+        )
+        if response_topk_ids is not None:
+            extra_fields["response_topk_ids"] = response_topk_ids[: self.response_length]
+            extra_fields["response_topk_log_probs"] = response_topk_log_probs[: self.response_length]
+            extra_fields["response_support_complete"] = response_support_complete[: self.response_length]
+
         output: AgentLoopOutput = AgentLoopOutput(
             prompt_ids=prompt_ids,
             response_ids=response_ids[: self.response_length],
@@ -109,7 +126,7 @@ class SingleTurnAgentLoop(AgentLoopBase):
             mm_processor_output=mm_processor_output,
             num_turns=2,
             metrics=metrics,
-            extra_fields=output.extra_fields,
+            extra_fields=extra_fields,
         )
 
         # keeping the schema consistent with tool_agent_loop

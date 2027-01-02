@@ -29,6 +29,7 @@ and is designed to be fully replaceable by other agent frameworks such as:
 
 import asyncio
 import logging
+import math
 import os
 import random
 from abc import ABC, abstractmethod
@@ -63,6 +64,7 @@ from verl.utils.tokenizer import (
     collapse_vision_tokens,
     get_processor_token_id,
 )
+from verl.utils.tokenizer.continuous_token import MergeResult, response_alignment_edits
 from verl.utils.tokenizer.continuous_token_check import verify_continuous_token_builder
 from verl.utils.tokenizer.continuous_token_wiring import create_continuous_token_builder
 from verl.workers.config import (
@@ -73,6 +75,218 @@ from verl.workers.rollout.llm_server import LLMServerClient
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+ROLLOUT_TOPK_EXTRA_KEYS = (
+    "response_topk_ids",
+    "response_topk_log_probs",
+    "response_support_complete",
+)
+
+
+def _dummy_response_topk(num_rows: int, k: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build dummy uniform top-k heads for non-assistant (inserted/context) response tokens."""
+    ids = np.broadcast_to(np.arange(k, dtype=np.int32), (num_rows, k)).copy()
+    log_probs = np.full((num_rows, k), -math.log(k), dtype=np.float32)
+    complete = np.ones(num_rows, dtype=np.bool_)
+    return ids, log_probs, complete
+
+
+def _as_strict_bool_1d(values: Any, expected_len: int) -> np.ndarray:
+    """Convert provider support-completeness flags to a 1-D bool ndarray without int/float coercion."""
+    if isinstance(values, torch.Tensor):
+        if values.dtype != torch.bool or values.shape != (expected_len,):
+            raise ValueError("sampler support coverage must have one bool per response token")
+        return values.detach().cpu().numpy()
+    if isinstance(values, np.ndarray):
+        if values.dtype != np.bool_ or values.shape != (expected_len,):
+            raise ValueError("sampler support coverage must have one bool per response token")
+        return values
+    if isinstance(values, list | tuple):
+        if len(values) != expected_len or not all(isinstance(v, bool | np.bool_) for v in values):
+            raise ValueError("sampler support coverage must have one bool per response token")
+        return np.asarray(values, dtype=np.bool_)
+    tensor = torch.as_tensor(values)
+    if tensor.dtype != torch.bool or tensor.shape != (expected_len,):
+        raise ValueError("sampler support coverage must have one bool per response token")
+    return tensor.detach().cpu().numpy()
+
+
+class ResponseTopKBuffer:
+    """Sampler top-k heads for the response side of one rollout, kept as merge-sized chunks.
+
+    Applies the same edits as ``ContinuousTokenBuilder.align_response_metadata``
+    (``response_alignment_edits``) so heads stay row-aligned with ``response_mask``.
+    Keeping chunks instead of one growing array makes a T-turn trajectory copy
+    O(prompt + response) rather than O(T * response); ``arrays`` concatenates once.
+
+    Non-assistant rows (CT-inserted boundary tokens and context/tool-response
+    tokens) receive uniform dummy heads with ``support_complete=True``. Nothing
+    was sampled there, so ``response_mask == 0`` removes them from loss and
+    metrics; marking them complete keeps them out of the trainer's
+    approximate-support fallback instead of flagging support that was never owed.
+    """
+
+    __slots__ = ("_complete", "_ids", "_length", "_log_probs", "_width")
+
+    def __init__(self, width: int | None = None) -> None:
+        if width is not None and width <= 0:
+            raise ValueError("sampler top-k width must be positive")
+        self._ids: list[np.ndarray] = []
+        self._log_probs: list[np.ndarray] = []
+        self._complete: list[np.ndarray] = []
+        self._length = 0
+        self._width = width
+
+    def __len__(self) -> int:
+        return self._length
+
+    @classmethod
+    def from_arrays(
+        cls,
+        topk_ids: Any,
+        topk_log_probs: Any,
+        support_complete: Any = None,
+    ) -> "ResponseTopKBuffer":
+        """Seed a buffer from already-accumulated heads, e.g. to align a single merge."""
+        buffer = cls()
+        if topk_ids is not None:
+            buffer._append(*buffer._prepare_turn(topk_ids, topk_log_probs, support_complete))
+        return buffer
+
+    def apply(
+        self,
+        merge_result: MergeResult,
+        *,
+        assistant_topk_ids: Any = None,
+        assistant_topk_log_probs: Any = None,
+        assistant_support_complete: Any = None,
+    ) -> None:
+        """Fold one Continuous Token merge into the accumulated heads."""
+        if (assistant_topk_ids is None) != (assistant_topk_log_probs is None):
+            raise ValueError("assistant_topk_ids and assistant_topk_log_probs must be provided together")
+
+        turn = None
+        if assistant_topk_ids is not None:
+            # The turn's heads fix the head width before any boundary row needs a dummy head.
+            turn = self._prepare_turn(assistant_topk_ids, assistant_topk_log_probs, assistant_support_complete)
+        elif merge_result.kind == "assistant" and merge_result.appended_token_count:
+            raise ValueError("assistant top-k heads are required for assistant Continuous Token alignment")
+
+        for edit, count in response_alignment_edits(merge_result):
+            if edit == "trim":
+                self._trim(count)
+            elif edit == "assistant":
+                if len(turn[0]) != count:
+                    raise ValueError(
+                        "assistant top-k head length must match appended assistant token count, "
+                        f"got {len(turn[0])} and {merge_result.appended_token_count}"
+                    )
+                self._append(*turn)
+            else:
+                self._append(*_dummy_response_topk(count, self._require_width()))
+
+    def arrays(self, limit: int | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Concatenate the accumulated chunks once, optionally truncated to the first ``limit`` rows."""
+        width = self._width or 0
+        ids = self._concat(self._ids, (0, width), np.int32)
+        log_probs = self._concat(self._log_probs, (0, width), np.float32)
+        complete = self._concat(self._complete, (0,), np.bool_)
+        if limit is not None:
+            ids, log_probs, complete = ids[:limit], log_probs[:limit], complete[:limit]
+        return ids, log_probs, complete
+
+    @staticmethod
+    def _concat(chunks: list[np.ndarray], empty_shape: tuple[int, ...], dtype: Any) -> np.ndarray:
+        if not chunks:
+            return np.empty(empty_shape, dtype=dtype)
+        return chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
+
+    def _prepare_turn(
+        self,
+        topk_ids: Any,
+        topk_log_probs: Any,
+        support_complete: Any,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Validate one turn's provider heads and establish the head width."""
+        ids = np.asarray(topk_ids, dtype=np.int32)
+        log_probs = np.asarray(topk_log_probs, dtype=np.float32)
+        if ids.ndim != 2 or log_probs.ndim != 2 or ids.shape != log_probs.shape or ids.shape[1] <= 0:
+            raise ValueError(f"Invalid sampler top-k head shapes: ids={ids.shape}, log_probs={log_probs.shape}")
+        if self._width is None:
+            self._width = ids.shape[1]
+        elif ids.shape[1] != self._width:
+            raise ValueError(f"sampler top-k width changed across turns: expected {self._width}, got {ids.shape[1]}")
+        if support_complete is None:
+            complete = np.zeros(ids.shape[0], dtype=np.bool_)
+        else:
+            complete = _as_strict_bool_1d(support_complete, ids.shape[0])
+        return ids, log_probs, complete
+
+    def _require_width(self) -> int:
+        if self._width is None:
+            raise ValueError("response top-k heads are required for context Continuous Token alignment")
+        return self._width
+
+    def _append(self, ids: np.ndarray, log_probs: np.ndarray, complete: np.ndarray) -> None:
+        if not len(ids):
+            return
+        self._ids.append(ids)
+        self._log_probs.append(log_probs)
+        self._complete.append(complete)
+        self._length += len(ids)
+
+    def _trim(self, count: int) -> None:
+        remaining = count
+        while remaining > 0 and self._ids:
+            tail = len(self._ids[-1])
+            if tail <= remaining:
+                remaining -= tail
+                self._length -= tail
+                self._ids.pop()
+                self._log_probs.pop()
+                self._complete.pop()
+            else:
+                keep = tail - remaining
+                self._ids[-1] = self._ids[-1][:keep]
+                self._log_probs[-1] = self._log_probs[-1][:keep]
+                self._complete[-1] = self._complete[-1][:keep]
+                self._length -= remaining
+                remaining = 0
+
+
+def align_response_topk(
+    merge_result: MergeResult,
+    response_topk_ids: Optional[np.ndarray] = None,
+    response_topk_log_probs: Optional[np.ndarray] = None,
+    response_support_complete: Optional[np.ndarray] = None,
+    *,
+    assistant_topk_ids: Any = None,
+    assistant_topk_log_probs: Any = None,
+    assistant_support_complete: Any = None,
+) -> tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+    """Align sampler top-k heads and support receipts after a single Continuous Token merge.
+
+    Applies the same edits as ``ContinuousTokenBuilder.align_response_metadata``;
+    see ``ResponseTopKBuffer`` for the dummy-row and support-coverage rules.
+    Multi-turn loops should accumulate with a ``ResponseTopKBuffer`` instead, so
+    each turn only touches its own rows.
+    """
+    if (response_topk_ids is None) != (response_topk_log_probs is None):
+        raise ValueError("response_topk_ids and response_topk_log_probs must be provided together")
+    if (assistant_topk_ids is None) != (assistant_topk_log_probs is None):
+        raise ValueError("assistant_topk_ids and assistant_topk_log_probs must be provided together")
+    if response_topk_ids is None and assistant_topk_ids is None:
+        return None, None, None
+
+    buffer = ResponseTopKBuffer.from_arrays(response_topk_ids, response_topk_log_probs, response_support_complete)
+    buffer.apply(
+        merge_result,
+        assistant_topk_ids=assistant_topk_ids,
+        assistant_topk_log_probs=assistant_topk_log_probs,
+        assistant_support_complete=assistant_support_complete,
+    )
+    return buffer.arrays()
+
 
 DEFAULT_ROUTING_CACHE_SIZE = 10000
 
@@ -166,8 +380,6 @@ class AgentLoopOutput(BaseModel):
         if response_topk_ids is not None and response_topk_log_probs is not None:
             from verl.trainer.ppo.score_centering import pad_rollout_topk
 
-            if self.num_turns > 2:
-                raise ValueError("rollout.topk_log_probs supports the single-turn agent loop only.")
             if len(response_topk_ids) != output["responses"].size(0):
                 raise ValueError(
                     f"sampler top-k heads cover {len(response_topk_ids)} tokens, "
