@@ -48,6 +48,7 @@ from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import BucketedWei
 from verl.workers.rollout.vllm.utils.engram import (
     has_unpreserved_device_engram_params,
     is_engram_table_param,
+    load_dsv41_engram_rows,
     sync_engram_weights,
 )
 from verl.workers.rollout.vllm.utils.weight_update_utils import (
@@ -541,6 +542,7 @@ class vLLMColocateWorkerExtension:
             self.add_lora(lora_request)
             logger.info(f"vLLM load weights, loaded_params: {len(weights)}")
         else:
+            weights, engram_loaded = load_dsv41_engram_rows(weights, self.model_runner.model)
             param_updates, buffer_updates, named_buffers = split_buffer_updates(self.model_runner.model, weights)
             if param_updates:
                 from verl.workers.rollout.vllm.patch.npu_patch import normalize_npu_mxfp4_weight_names
@@ -555,7 +557,10 @@ class vLLMColocateWorkerExtension:
                         names.update(n for n, _ in model.named_buffers())
                         model.load_weights((resolve_weight_name(model, n, names), t) for n, t in model_updates)
             loaded_buffers = self._apply_buffer_updates_all_models(buffer_updates, named_buffers)
-            logger.info(f"vLLM load weights, loaded_params: {len(param_updates)}, loaded_buffers: {loaded_buffers}")
+            logger.info(
+                f"vLLM load weights, loaded_params: {len(param_updates) + len(engram_loaded)}, "
+                f"loaded_buffers: {loaded_buffers}"
+            )
 
     def _get_zmq_handle(self) -> str:
         """Get ZMQ handle for communication.
