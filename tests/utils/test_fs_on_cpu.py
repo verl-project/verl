@@ -15,6 +15,8 @@
 import os
 from pathlib import Path
 
+import pytest
+
 import verl.utils.misc.fs as fs
 
 
@@ -92,3 +94,47 @@ def test_always_recopy_flag(tmp_path, monkeypatch):
     # Subsequent normal call (always_recopy=False)
     fs.copy_to_local(hdfs_path, cache_dir=test_cache)
     assert copy_call_count == 2  # Should not increment
+
+
+@pytest.mark.parametrize("cached_before", [False, True], ids=["first_download", "repair_of_incomplete_cache"])
+def test_failed_directory_copy_is_not_cached(tmp_path, monkeypatch, cached_before):
+    """hdfs_io.copy returns False on failure; the files copied before it must not be taken for the whole model."""
+    hdfs_path = "hdfs://test/path/model"
+    all_files = ["config.json", "model-00001.safetensors", "model-00002.safetensors"]
+    healthy = True
+
+    def fake_copy(src: str, dst: str, *args, **kwargs):
+        os.makedirs(dst, exist_ok=True)
+        for name in all_files if healthy else all_files[:1]:
+            (Path(dst) / name).write_text(name)
+        return healthy
+
+    monkeypatch.setattr(fs, "copy", fake_copy)
+
+    if cached_before:
+        local_path = fs.copy_to_local(hdfs_path, cache_dir=tmp_path)
+        os.remove(os.path.join(local_path, all_files[-1]))
+
+    healthy = False
+    with pytest.raises(RuntimeError, match="Failed to copy"):
+        fs.copy_to_local(hdfs_path, cache_dir=tmp_path)
+
+    healthy = True
+    local_path = fs.copy_to_local(hdfs_path, cache_dir=tmp_path)
+    assert set(all_files) <= set(os.listdir(local_path))
+
+
+def test_failed_file_copy_is_not_cached(tmp_path, monkeypatch):
+    hdfs_path = "hdfs://test/path/train.parquet"
+    healthy = False
+
+    def fake_copy(src: str, dst: str, *args, **kwargs):
+        Path(dst).write_text("complete" if healthy else "par")
+        return healthy
+
+    monkeypatch.setattr(fs, "copy", fake_copy)
+    with pytest.raises(RuntimeError, match="Failed to copy"):
+        fs.copy_to_local(hdfs_path, cache_dir=tmp_path)
+
+    healthy = True
+    assert Path(fs.copy_to_local(hdfs_path, cache_dir=tmp_path)).read_text() == "complete"
