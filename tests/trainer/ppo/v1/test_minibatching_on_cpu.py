@@ -641,3 +641,24 @@ def test_window_helpers_preserve_boundaries_and_order_ends():
     # Within a single 4-item share on 1 rank, smaller workloads sit at both ends: [w0, w2, w3, w1].
     single_rank = get_window_balanced_layout([10, 40, 20, 30], [[0, 1, 2, 3]], k_partitions=1)
     assert [workloads[i] for i in single_rank[0][0]] == [10, 30, 40, 20]
+
+
+@pytest.mark.parametrize("mesh", ["actor", "train"])
+@pytest.mark.parametrize("mode", ["fixed_sample", "fixed_trajectory"])
+@pytest.mark.parametrize("shuffle", [True, False])
+def test_rejected_windows_follow_global_membership(mesh, mode, shuffle, stub_padding):
+    trainer = _trainer(_minibatching_config(mode=mode, shuffle=shuffle, epochs=3))
+    trainer.config.critic.shuffle = shuffle
+    trainer.config.critic.ppo_epochs = 3
+    batch = _batch([f"p{i}_0_0" for i in range(15)])
+    # One surviving row on one DP rank. The last window also contains padding.
+    batch.extra_info["rollout_rs_kept_rows"] = [True] + [False] * 14
+    kept = 0
+    for view in _batches(trainer, batch, mesh=mesh):
+        info = view.extra_info
+        assert "rollout_rs_kept_rows" not in info
+        windows = _global_minibatches(view, info["global_mini_batch_sizes"])
+        expected = [batch.keys[0] not in window for window in windows] * info["epochs"]
+        assert info["rejected_mini_batches"] == expected
+        kept += expected.count(False)
+    assert kept == 3

@@ -342,6 +342,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
         layouts derive boundaries from ``mini_batch_size`` and may shuffle rows.
         """
         mini_batches, num_optimizer_updates = self._make_mini_batches(data)
+        rejected = tu.pop(data, key="rejected_mini_batches", default=None)
+        if rejected is not None and len(rejected) != num_optimizer_updates:
+            raise ValueError("Expected one rejection flag per optimizer mini-batch")
         disable_auto_offload = tu.pop(data, key="disable_auto_offload", default=False)
         # Older callers dispatch all their PPO epochs in one RPC.
         is_last_epoch_dispatch = tu.pop(data, key="is_last_epoch_dispatch", default=True)
@@ -353,21 +356,27 @@ class TrainingWorker(Worker, DistProfilerExtension):
             update_outputs = []
 
             for update_index, mini_batch in enumerate(mini_batches):
+                skip = rejected is not None and rejected[update_index]
                 global_token_num = None
-                if "input_ids" in mini_batch:
+                if not skip and "input_ids" in mini_batch:
                     local_token_counts = mini_batch["input_ids"].offsets().diff().tolist()
                     dp_group = self.engine.get_data_parallel_group()
                     token_counts_by_rank = [None] * torch.distributed.get_world_size(dp_group)
                     torch.distributed.all_gather_object(token_counts_by_rank, local_token_counts, dp_group)
                     global_token_num = list(chain.from_iterable(token_counts_by_rank))
-                tu.assign_non_tensor_data(mini_batch, "global_token_num", global_token_num)
-                tu.assign_non_tensor(
-                    mini_batch,
-                    update_lr_scheduler=is_last_epoch_dispatch and update_index == num_optimizer_updates - 1,
-                    disable_auto_offload=True,
-                )
+                update_lr = is_last_epoch_dispatch and update_index == num_optimizer_updates - 1
                 with torch.profiler.record_function(f"mini_batch{update_index}"):
-                    update_output = self.train_batch(mini_batch)
+                    if skip:
+                        # Zero gradients still move Adam moments and parameters. Only the
+                        # outer PPO learning rate schedule advances on a rejected window.
+                        metrics = {"loss": 0.0, "grad_norm": 0.0, "mfu": 0.0}
+                        if update_lr:
+                            metrics["lr"] = self.engine.lr_scheduler_step()
+                        update_output = tu.get_tensordict({}, {"metrics": metrics})
+                    else:
+                        tu.assign_non_tensor_data(mini_batch, "global_token_num", global_token_num)
+                        tu.assign_non_tensor(mini_batch, update_lr_scheduler=update_lr, disable_auto_offload=True)
+                        update_output = self.train_batch(mini_batch)
                 # Keep profiler scheduling aligned with optimizer mini-batches.
                 self.profiler.step()
                 update_outputs.append(update_output)

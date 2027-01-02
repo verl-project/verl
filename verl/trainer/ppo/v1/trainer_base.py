@@ -1723,6 +1723,7 @@ class PPOTrainer(ABC):
         if not num_rows or any(tag.get("is_padding", False) for tag in batch.tags):
             raise ValueError("Dispatch requires a non-empty batch of real trajectories")
         metadata = {**(batch.extra_info or {}), **extra_info}
+        kept_rows = metadata.pop("rollout_rs_kept_rows", None)
         group_size = metadata.get("force_group_size", 1)
         if type(group_size) is not int or group_size < 1 or num_rows % group_size:
             raise ValueError(f"Cannot dispatch {num_rows} real rows with force_group_size={group_size!r}")
@@ -1813,6 +1814,11 @@ class PPOTrainer(ABC):
                     global_mini_batch_sizes=[len(window) for window in windows],
                     global_mini_batch_padding_counts=[sum(i >= num_rows for i in window) for window in windows],
                 )
+                if kept_rows is not None:
+                    # Decide before sharding. A locally empty rank must still join its peers,
+                    # and synthetic rows must never make a rejected window trainable.
+                    rejected = [not any(kept_rows[i] for i in window if i < num_rows) for window in windows]
+                    dispatch_info["rejected_mini_batches"] = rejected * dispatch_info["epochs"]
             if metrics is not None and epoch == 0:
                 metrics.update(
                     log_seqlen_unbalance(
@@ -2048,7 +2054,11 @@ class PPOTrainer(ABC):
             output["loss_mask"] = output["response_mask"]
         output = TensorDict(output, batch_size=len(batch))
 
-        return tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=output)
+        updated = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=output)
+        if rollout_correction and rollout_corr_config.get("rollout_rs") is not None:
+            # Actor and critic can have different window boundaries and epoch permutations.
+            updated.extra_info["rollout_rs_kept_rows"] = data.batch["response_mask"].any(dim=-1).tolist()
+        return updated
 
     def _update_critic(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Update the critic network."""
