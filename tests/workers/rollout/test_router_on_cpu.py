@@ -422,3 +422,64 @@ class TestGetRouterHandlePrecedence:
 
         assert len(launched) == 1
         assert launched[0].global_load_balancer.get_status()["active_servers"] == 0
+
+
+class _RemoteMethod:
+    """Minimal ``.remote()`` shim, so a balancer can be exercised without an actor."""
+
+    def __init__(self, fn, is_async: bool = True):
+        self._fn = fn
+        self._is_async = is_async
+        self.calls: list[tuple[tuple, dict]] = []
+
+    def remote(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        if not self._is_async:
+            return self._fn(*args, **kwargs)
+
+        async def _invoke():
+            return self._fn(*args, **kwargs)
+
+        return _invoke()
+
+
+class _FakeBalancer:
+    """In-process stand-in for a standalone balancer actor."""
+
+    def __init__(self, servers):
+        self.balancer = GlobalRequestLoadBalancer(servers=servers)
+        self.acquire_server = _RemoteMethod(self.balancer.acquire_server)
+        self.get_server_handle = _RemoteMethod(self.balancer.get_server_handle)
+        self.require_acquire_fields = _RemoteMethod(self.balancer.require_acquire_fields)
+        self.require_release_fields = _RemoteMethod(self.balancer.require_release_fields)
+        self.release_server = _RemoteMethod(self.balancer.release_server, is_async=False)
+
+
+class TestStandaloneHandleBorrowing:
+    """A standalone balancer must not return a borrowed handle on every acquire.
+
+    Returning a handle the actor does not own leaves one Ray borrow record per
+    call and grows the balancer for the lifetime of the job (issue #9652). The
+    balancer is driven in-process here; the Ray actor boundary only adds the
+    serialization that this test avoids.
+    """
+
+    def test_acquire_returns_no_handle(self):
+        handle = object()
+        lb = GlobalRequestLoadBalancer(servers={"s0": handle})
+        server_id, borrowed = lb.acquire_server("req-1")
+        assert server_id == "s0"
+        assert borrowed is None
+        assert lb.get_server_handle("s0") is handle
+
+    def test_client_fetches_each_server_handle_once(self):
+        handle = object()
+        lb = _FakeBalancer({"s0": handle})
+        client = LLMServerClient(config=OmegaConf.create({}), load_balancer_handle=lb)
+        for i in range(5):
+            server_id, got = asyncio.run(client._acquire_server(f"req-{i}"))
+            assert server_id == "s0"
+            assert got is handle
+        # One borrow for the whole client, not one per request.
+        assert len(lb.get_server_handle.calls) == 1
+        assert client._server_handles == {"s0": handle}
