@@ -200,19 +200,28 @@ class RLHFDataset(Dataset):
             tokenizer = self.tokenizer
             processor = self.processor
             prompt_key = self.prompt_key
+            schemas_by_name = {schema["function"]["name"]: schema for schema in self.tool_schemas or []}
+
+            def template_kwargs(doc: dict) -> dict:
+                kwargs = dict(self.apply_chat_template_kwargs)
+                schemas = self.tool_schemas
+                if schemas is None:
+                    return kwargs
+                selection = (doc.get("extra_info") or {}).get("tool_selection")
+                if schemas_by_name and selection is not None and len(selection) > 0:
+                    schemas = [schemas_by_name[name] for name in dict.fromkeys(selection) if name in schemas_by_name]
+                    if processor is not None and not schemas:
+                        return kwargs
+                kwargs["tools"] = schemas
+                return kwargs
 
             if processor is not None:
 
                 def doc2len(doc) -> int:
                     try:
                         messages = self._build_messages(doc, key=self.prompt_key)
-                        # pass tool schemas if available so the processor can format prompts
-                        apply_kwargs = dict(**self.apply_chat_template_kwargs)
-                        if self.tool_schemas is not None:
-                            apply_kwargs["tools"] = self.tool_schemas
-
                         raw_prompt = self.processor.apply_chat_template(
-                            messages, add_generation_prompt=True, tokenize=False, **apply_kwargs
+                            messages, add_generation_prompt=True, tokenize=False, **template_kwargs(doc)
                         )
                         images, videos, audios = self._process_multi_modal_info(
                             messages, self.image_patch_size, self.config
@@ -247,9 +256,7 @@ class RLHFDataset(Dataset):
 
                 def doc2len(doc) -> int:
                     try:
-                        apply_kwargs = dict(**self.apply_chat_template_kwargs)
-                        if self.tool_schemas is not None:
-                            apply_kwargs["tools"] = self.tool_schemas
+                        apply_kwargs = template_kwargs(doc)
 
                         # Keep explicit tokenization to avoid transformers version default changes.
                         apply_kwargs.pop("tokenize", None)

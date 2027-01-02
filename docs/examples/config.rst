@@ -3,7 +3,7 @@
 Config Explanation
 ===================
 
-Last updated: 12/13/2026.
+Last updated: 12/31/2026.
 
 ppo_trainer.yaml for RL FSDP Backend
 -------------------------------------
@@ -70,7 +70,13 @@ Data
 - ``data.shuffle``: Whether to shuffle the data in the dataloader.
 - ``data.seed``: An integer seed to use when shuffling the data. If not set or set to
   `null`, the data shuffling will not be seeded, resulting in a different data order on each run.
-- ``data.filter_overlong_prompts``: Default don't filter.
+- ``data.filter_overlong_prompts``: When enabled, ``RLHFDataset`` drops prompts
+  longer than ``data.max_prompt_length`` tokens. Disabled by default.
+  For text and multimodal prompts, the filter counts only the tool schemas
+  named in the row's ``extra_info.tool_selection``. For example, ``["search"]``
+  counts the ``search`` schema but not other configured tools. The filter ignores
+  unknown names and counts each tool once. A missing, null or empty selection
+  includes all configured tools.
 - ``data.filter_overlong_prompts_workers``: For large-scale dataset, filtering
   overlong prompts could be timeconsuming. You cat set the ``filter_overlong_prompts_workers``
   to use multiprocessing for speed up. Default to 1.
