@@ -264,7 +264,8 @@ def _check_boundary(
         merge_result = builder.merge_context_tokens(messages[:start], messages[:end], runtime_ids, tools=tools)
     except Exception as exc:
         return BoundaryResult(case, "skipped", f"{type(exc).__name__}: {exc}")
-    return _classify(builder.tokenizer, case, runtime_ids, merge_result, expected_ids)
+    trailing_ids = turn_ids[len(runtime_ids) :]
+    return _classify(builder.tokenizer, case, runtime_ids, merge_result, expected_ids, trailing_ids)
 
 
 def _simulate_generation(
@@ -272,11 +273,11 @@ def _simulate_generation(
 ) -> list[int]:
     """Return the runtime stream after the model generated the assistant turn and stopped.
 
-    Generation stops at the stop token, so template text rendered after it (such as
+    Generation stops at the first stop token after the prompt. Later template text (such as
     Qwen's trailing newline) is never part of the runtime stream.
     """
     if turn_ids[: len(prompt_ids)] == prompt_ids:
-        for index in range(len(turn_ids) - 1, len(prompt_ids) - 1, -1):
+        for index in range(len(prompt_ids), len(turn_ids)):
             if turn_ids[index] in stop_token_ids:
                 return turn_ids[: index + 1]
         # Templates such as GLM's close an assistant turn with the next message's role token,
@@ -288,26 +289,59 @@ def _simulate_generation(
 
 
 def _classify(
-    tokenizer: Any, case: str, runtime_ids: list[int], merge_result: MergeResult, expected_ids: list[int]
+    tokenizer: Any,
+    case: str,
+    runtime_ids: list[int],
+    merge_result: MergeResult,
+    expected_ids: list[int],
+    trailing_ids: list[int] | None = None,
 ) -> BoundaryResult:
     merged_ids = merge_result.token_ids
     if merged_ids == expected_ids:
         return BoundaryResult(case, "match")
 
+    # With an unchanged prefix, compare at the actual junction. Aligning from the end
+    # could mistake a missing second copy of the stop token for a history rewrite.
+    kept = max(len(runtime_ids) - merge_result.removed_prefix_token_count, 0)
+    if kept > 0 and merged_ids[:kept] == expected_ids[:kept]:
+        index = _first_difference(expected_ids, merged_ids)
+        whitespace_only = _squash(tokenizer.decode(expected_ids)) == _squash(tokenizer.decode(merged_ids))
+        detail = _describe(tokenizer, expected_ids, index, merged_ids, index)
+        return BoundaryResult(case, "boundary", detail, whitespace_only)
+
     # Anchor on the last runtime token the merge kept: from there on, the stream is what
     # the builder produced for the junction and the appended messages, so it must be the
     # tail of the single-pass render even when the template re-renders earlier turns.
-    anchor = max(len(runtime_ids) - merge_result.removed_prefix_token_count - 1, 0)
+    anchor = max(kept - 1, 0)
     tail = merged_ids[anchor:]
-    offset = max(len(expected_ids) - len(tail), 0)
+    turn_end = []
+    if trailing_ids and kept > 0 and not merge_result.removed_prefix_token_count:
+        turn_end = [runtime_ids[-1], *trailing_ids]
+
+    offset = _tail_offset(expected_ids, tail, turn_end)
     if expected_ids[offset:] == tail:
         index = _first_difference(expected_ids, merged_ids)
         return BoundaryResult(case, "history", _describe(tokenizer, expected_ids, index, merged_ids, index))
 
+    # Extra whitespace in the delta can move the apparent junction. Realign after
+    # stripping it so a repeated stop in the separator cannot hide a missing one.
+    expected_text = _squash(tokenizer.decode(expected_ids))
+    tail_text = _squash(tokenizer.decode(tail))
+    turn_end_text = _squash(tokenizer.decode(turn_end)) if turn_end else ""
+    text_offset = _tail_offset(expected_text, tail_text, turn_end_text)
+    whitespace_only = expected_text[text_offset:] == tail_text
     index = _first_difference(expected_ids[offset:], tail)
-    whitespace_only = _squash(tokenizer.decode(expected_ids)).endswith(_squash(tokenizer.decode(tail)))
     detail = _describe(tokenizer, expected_ids, offset + index, merged_ids, anchor + index)
     return BoundaryResult(case, "boundary", detail, whitespace_only)
+
+
+def _tail_offset(expected: list[int] | str, tail: list[int] | str, turn_end: list[int] | str) -> int:
+    """A matching suffix may start inside a repeated stop. Prefer the first complete turn ending spanning it."""
+    offset = max(len(expected) - len(tail), 0)
+    for start in range(max(0, offset - len(turn_end) + 1), offset):
+        if expected[start : start + len(turn_end)] == turn_end:
+            return start
+    return offset
 
 
 def _stop_token_ids(tokenizer: Any, generation_config: Any | None) -> set[int]:

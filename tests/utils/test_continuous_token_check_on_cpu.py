@@ -18,7 +18,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from verl.utils.tokenizer.continuous_token import ContinuousTokenBuilder, MergeResult
 from verl.utils.tokenizer.continuous_token_check import (
+    _classify,
     _simulate_generation,
     _stop_token_ids,
     check_continuous_token_builder,
@@ -35,13 +37,14 @@ class _ChatMLTokenizer:
     ``separator`` follows every ``<|im_end|>`` (``tool_free_separator`` instead when no
     tools are passed). Assistant reasoning renders as a ``<think>`` block; with
     ``thinking`` the last assistant turn also gets an empty one, so earlier turns
-    re-render once later messages are appended (like Qwen3). ``fail_on_tools`` and
+    re-render once later messages are appended (like Qwen3). ``drop_history_reasoning``
+    also removes nonempty reasoning from earlier turns. ``fail_on_tools`` and
     ``fail_without_tools`` make every render with or without tools raise.
     """
 
     name_or_path = "unit-test/chatml"
     eos_token_id = 1001
-    _SPECIAL = {"<|im_start|>": 1000, "<|im_end|>": 1001}
+    _SPECIAL = {"<|im_start|>": 1000, "<|im_end|>": 1001, "<|endoftext|>": 1002}
 
     def __init__(
         self,
@@ -49,6 +52,7 @@ class _ChatMLTokenizer:
         separator="\n",
         tool_free_separator=None,
         thinking=False,
+        drop_history_reasoning=False,
         fail_on_tools=False,
         fail_without_tools=False,
         generation_prompt="<|im_start|>assistant\n",
@@ -56,6 +60,7 @@ class _ChatMLTokenizer:
         self.separator = separator
         self.tool_free_separator = separator if tool_free_separator is None else tool_free_separator
         self.thinking = thinking
+        self.drop_history_reasoning = drop_history_reasoning
         self.fail_on_tools = fail_on_tools
         self.fail_without_tools = fail_without_tools
         self.generation_prompt = generation_prompt
@@ -92,6 +97,8 @@ class _ChatMLTokenizer:
             content = message.get("content", "")
             if message["role"] == "assistant":
                 reasoning = message.get("reasoning_content")
+                if self.drop_history_reasoning and index < len(messages) - 1:
+                    reasoning = None
                 if reasoning or (self.thinking and index == len(messages) - 1):
                     content = f"<think>{reasoning or ''}</think>{content}"
                 for call in message.get("tool_calls", []):
@@ -134,15 +141,90 @@ def test_dropped_separator_raises_in_strict_mode():
     assert "tokenization_sanity_check_mode=disable" in message
 
 
-def test_ignore_strippable_tolerates_whitespace_only_mismatch(caplog):
+@pytest.mark.parametrize("thinking", [False, True])
+def test_ignore_strippable_tolerates_whitespace_only_mismatch(caplog, thinking):
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
-        _verify(_ChatMLTokenizer(), mode="ignore_strippable", hf_model_type="llama")
+        _verify(_ChatMLTokenizer(thinking=thinking), mode="ignore_strippable", hf_model_type="llama")
     assert "tolerated by ignore_strippable" in caplog.text
 
 
 def test_ignore_strippable_still_raises_on_token_mismatch():
     with pytest.raises(ValueError, match="does not reproduce the chat template"):
         _verify(_ChatMLTokenizer(separator="#"), mode="ignore_strippable", hf_model_type="llama")
+
+
+@pytest.mark.parametrize("separator", ["<|endoftext|>", "<|im_end|>"])
+@pytest.mark.parametrize("mode", ["strict", "ignore_strippable"])
+def test_missing_second_stop_token_is_a_boundary_mismatch(separator, mode):
+    # Generation stops at <|im_end|>. The default builder doesn't restore the template's second stop token.
+    tokenizer = _ChatMLTokenizer(separator=separator)
+    builder = create_continuous_token_builder(tokenizer, hf_model_type="llama")
+    with pytest.raises(ValueError, match="chat.merge_at3.user"):
+        verify_continuous_token_builder(
+            builder, mode=mode, hf_model_type="llama", generation_config=SimpleNamespace(eos_token_id=[1001, 1002])
+        )
+
+
+@pytest.mark.parametrize(
+    ("separator", "hf_model_type", "drop_history_reasoning"),
+    [
+        ("<|im_end|>", "llama", False),
+        ("<|im_end|>", "llama", True),
+        ("<|im_end|>\n", "llama", False),
+        ("<|im_end|>\n", "qwen3", False),
+        ("<|endoftext|><|im_end|>", "llama", False),
+    ],
+)
+@pytest.mark.parametrize("mode", ["strict", "ignore_strippable"])
+def test_missing_stop_after_history_rewrite(separator, hf_model_type, drop_history_reasoning, mode):
+    tokenizer = _ChatMLTokenizer(separator=separator, thinking=True, drop_history_reasoning=drop_history_reasoning)
+    tokenizer.eos_token_id = [1001, 1002]
+    # The plain chat loses its <think> block. A failure only in chat_reasoning would mask a false pass.
+    with pytest.raises(ValueError, match=r"chat\.merge_at3\.user"):
+        _verify(tokenizer, mode=mode, hf_model_type=hf_model_type)
+
+
+def _builder_with_context_prefix(separator, prefix):
+    class ContextPrefixBuilder(ContinuousTokenBuilder):
+        def _tokenize_single_non_tool(self, *args, **kwargs):
+            # The prefix belongs to the context delta, so it isn't recorded in inserted_token_ids.
+            return self.tokenizer.encode(prefix) + super()._tokenize_single_non_tool(*args, **kwargs)
+
+    tokenizer = _ChatMLTokenizer(separator=separator, thinking=True, drop_history_reasoning=True, fail_on_tools=True)
+    return ContextPrefixBuilder(tokenizer)
+
+
+@pytest.mark.parametrize(
+    ("separator", "prefix"),
+    [
+        ("<|im_end|>", "\n"),
+        ("<|im_end|>\n", "\n"),
+        ("<|im_end|>", "\n\n"),
+        ("<|im_end|>", " \t\n"),
+        ("<|im_end|><|im_end|>", "<|im_end|>\n\n"),
+    ],
+)
+@pytest.mark.parametrize("mode", ["strict", "ignore_strippable"])
+def test_missing_stop_with_whitespace_in_context_delta(separator, prefix, mode):
+    builder = _builder_with_context_prefix(separator, prefix)
+    with pytest.raises(ValueError, match=r"chat\.merge_at3\.user"):
+        verify_continuous_token_builder(builder, mode=mode, hf_model_type="llama", generation_config=None)
+    results = check_continuous_token_builder(builder, stop_token_ids={1001})
+    assert {(r.status, r.whitespace_only) for r in results if r.case.startswith("chat")} == {("boundary", False)}
+
+
+def test_ignore_strippable_tolerates_extra_whitespace_around_restored_stop():
+    builder = _builder_with_context_prefix("<|im_end|>", "\n\n<|im_end|>\t ")
+    with pytest.raises(ValueError, match=r"chat\.merge_at3\.user"):
+        verify_continuous_token_builder(builder, mode="strict", hf_model_type="llama", generation_config=None)
+    verify_continuous_token_builder(builder, mode="ignore_strippable", hf_model_type="llama", generation_config=None)
+
+
+@pytest.mark.parametrize("removed", [1, 4])
+def test_history_rewrite_without_retained_tokens(removed):
+    merged = MergeResult(token_ids=[100, 101], appended_token_count=2, removed_prefix_token_count=removed)
+    result = _classify(_ChatMLTokenizer(), "chat", [1001], merged, [99, 100, 101])
+    assert result.status == "history"
 
 
 def test_history_rewrite_only_warns(caplog):
@@ -218,6 +300,8 @@ def test_unknown_mode_raises():
     [
         # The stop token closes the assistant turn; the template newline after it is not generated.
         ([1, 2], [1, 2, 3, 9, 10], [1, 2, 3, 9, 10, 4], [1, 2, 3, 9]),
+        # Ignore stops in the prompt, then stop at the first one in the generated turn.
+        ([9, 2], [9, 2, 3, 9, 9], [9, 2, 3, 9, 9, 4], [9, 2, 3, 9]),
         # GLM style: the turn has no stop token, the model stops on the next message's role token.
         ([1, 2], [1, 2, 3], [1, 2, 3, 9, 4], [1, 2, 3, 9]),
     ],
