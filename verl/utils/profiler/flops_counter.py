@@ -779,7 +779,7 @@ ESTIMATE_FUNC = {
     "gemma3_text": _estimate_gemma3_flops,
     "seed_oss": _estimate_qwen2_flops,
     "apertus": _estimate_apertus_flops,
-    "glm4v": _estimate_qwen2_flops,
+    "glm4v": _estimate_qwen3_vl_flops,
     "gpt_oss": _estimate_gpt_oss_flops,
     "mimo": _estimate_qwen2_flops,
     "hy_v3": _estimate_hy_v3_flops,
