@@ -181,22 +181,15 @@ class NaiveRouter:
             self._release_worker(worker_url)
 
     def _select_worker(self, request_id: bytes | None = None) -> str:
-        """Select the least-loaded worker.
+        """Route by request body in deterministic mode, otherwise by current load.
 
-        Under ``full_determinism`` (signalled by a non-None ``request_id`` derived
-        from the request body), tie-break among equally-loaded workers with
-        ``binascii.crc32(request_id)`` so the same request always routes to the same
-        worker across runs — otherwise each replica may diverge in floating-point state.
-        crc32 is platform-independent and does not rely on PYTHONHASHSEED.
+        Map the body to a slot in the full replica list. The least-loaded
+        subset can change with the timing of unrelated requests.
         """
-        min_count = min(self.request_counts.values())
-        candidates = [url for url, c in self.request_counts.items() if c == min_count]
-        if len(candidates) == 1:
-            url = candidates[0]
-        elif request_id is not None:
-            url = candidates[binascii.crc32(request_id) % len(candidates)]
+        if request_id is not None:
+            url = self.worker_urls[binascii.crc32(request_id) % len(self.worker_urls)]
         else:
-            url = candidates[0]
+            url = min(self.request_counts, key=self.request_counts.__getitem__)
         self.request_counts[url] += 1
         return url
 
