@@ -18,6 +18,9 @@ from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from typing import Any, Literal
 
+import torch
+
+from verl.utils.distributed.device import is_torch_npu_available
 from verl.workers.qat.quant_config import (
     is_all_mxfp8_config,
     qat_modes_for_config,
@@ -132,8 +135,11 @@ def set_default_sglang_quantization_backends(
     quantization_config: Mapping[str, Any] | None,
     engine_kwargs: dict[str, Any],
 ) -> None:
-    """Default supported FP8/MXFP8/MXFP4 backends to DeepGEMM."""
+    """Default supported FP8/MXFP8/MXFP4 backends to DeepGEMM on NVIDIA GPUs."""
     if quantization_config is None or _is_nvfp4_quantization(quantization_config):
+        return
+    # DeepGEMM is NVIDIA-only; ROCm picks AITER/Triton kernels and Ascend uses SGLang's NPU kernels.
+    if torch.version.hip is not None or is_torch_npu_available(check_device=False):
         return
     for option in ("fp8_gemm_runner_backend", "moe_runner_backend"):
         engine_kwargs.setdefault(option, "deep_gemm")
