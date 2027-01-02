@@ -1010,6 +1010,123 @@ def test_salt_barrier_timeout_fails_closed(monkeypatch):
     asyncio.run(main())
 
 
+def test_salt_barrier_timeout_restores_previous_gate(monkeypatch):
+    monkeypatch.setattr(vllm_async_server, "_GATE_BARRIER_TIMEOUT_S", 0.05)
+
+    async def main():
+        server = _make_server()
+        server.config = RolloutConfig(name="vllm", external_kv_cache_invalidation="salt")
+        server._admitting = 1
+
+        with pytest.raises(RuntimeError, match="barrier timed out"):
+            await server.abort_all_requests()
+
+        # The engine was never paused, so the gate must be exactly as it was before.
+        assert server.engine.pause_calls == 0
+        assert server._submission_paused is False
+        assert server._rejecting is False
+        assert server._resume_event.is_set()
+
+    asyncio.run(main())
+
+
+def test_cancelled_barrier_restores_previous_gate(monkeypatch):
+    monkeypatch.setattr(vllm_async_server, "_GATE_BARRIER_TIMEOUT_S", 60.0)
+
+    async def main():
+        server = _make_server()
+        server.config = RolloutConfig(name="vllm", external_kv_cache_invalidation="salt")
+        server._admitting = 1
+
+        task = asyncio.create_task(server.abort_all_requests())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Cancelled before pause_generation(): no engine state changed, reopen the gate.
+        assert server.engine.pause_calls == 0
+        assert server._submission_paused is False
+        assert server._rejecting is False
+        assert server._resume_event.is_set()
+
+    asyncio.run(main())
+
+
+def test_pause_failure_resumes_engine_and_restores_gate():
+    async def main():
+        server = _make_server()
+
+        async def fail_pause(**kwargs):
+            server.engine.pause_calls += 1
+            raise RuntimeError("pause failed")
+
+        server.engine.pause_generation = fail_pause
+
+        with pytest.raises(RuntimeError, match="pause failed"):
+            await server.abort_all_requests()
+
+        # A pause that raised may have left the engine paused: resume it, then reopen.
+        assert server.engine.pause_calls == 1
+        assert server.engine.resume_calls == 1
+        assert server._submission_paused is False
+        assert server._rejecting is False
+        assert server._resume_event.is_set()
+
+    asyncio.run(main())
+
+
+def test_pause_failure_keeps_gate_closed_when_resume_fails():
+    async def main():
+        server = _make_server()
+
+        async def fail_pause(**kwargs):
+            raise RuntimeError("pause failed")
+
+        async def fail_resume():
+            server.engine.resume_calls += 1
+            raise RuntimeError("resume failed")
+
+        server.engine.pause_generation = fail_pause
+        server.engine.resume_generation = fail_resume
+
+        with pytest.raises(RuntimeError, match="pause failed"):
+            await server.abort_all_requests()
+
+        # The engine may still be paused, so admitting requests would be unsafe.
+        assert server.engine.resume_calls == 1
+        assert server._submission_paused is True
+        assert server._resume_event.is_set() is False
+
+    asyncio.run(main())
+
+
+def test_failed_second_abort_keeps_already_closed_gate():
+    async def main():
+        server = _make_server()
+        await server.abort_all_requests()
+        assert server._submission_paused is True
+
+        async def fail_pause(**kwargs):
+            raise RuntimeError("pause failed")
+
+        async def fail_resume():
+            raise RuntimeError("resume failed")
+
+        server.engine.pause_generation = fail_pause
+        server.engine.resume_generation = fail_resume
+
+        with pytest.raises(RuntimeError, match="pause failed"):
+            await server.abort_all_requests(reject_request=True)
+
+        # Restore the snapshot (closed, not rejecting), not the pre-first-abort open state.
+        assert server._submission_paused is True
+        assert server._rejecting is False
+        assert server._resume_event.is_set() is False
+
+    asyncio.run(main())
+
+
 class _SleepEngine:
     def __init__(self):
         self.sleep_calls = []
