@@ -73,3 +73,67 @@ def test_fsdp2_lora_base_export_stays_sharded(tmp_path):
         nprocs=world_size,
         join=True,
     )
+
+
+def _merged_export_worker(rank, world_size, rendezvous_file):
+    from copy import deepcopy
+    from unittest.mock import patch
+
+    from verl.workers.engine.fsdp import transformer_impl
+
+    dist.init_process_group("gloo", init_method=rendezvous_file, rank=rank, world_size=world_size)
+    try:
+        mesh = init_device_mesh("cpu", (world_size,))
+        torch.manual_seed(42)
+        model = peft.get_peft_model(_TinyModel(), peft.LoraConfig(r=2, lora_alpha=4, target_modules=["proj"]))
+        proj = model.base_model.model.proj
+        with torch.no_grad():
+            proj.lora_B["default"].weight.normal_()
+        expected = deepcopy(model).merge_and_unload().state_dict()
+        fully_shard(model.base_model.model, mesh=mesh)
+        fully_shard(model, mesh=mesh)
+        original = proj.base_layer.weight.to_local().detach().clone()
+
+        engine = transformer_impl.FSDPEngine.__new__(transformer_impl.FSDPEngine)
+        engine.module = model
+        engine._is_offload_param = False
+        engine._is_lora = True
+        with (
+            patch.object(transformer_impl, "get_device_id", return_value=torch.device("cpu")),
+            patch.object(transformer_impl, "log_gpu_memory_usage"),
+        ):
+            stream, _ = engine._get_hf_export_per_tensor_param()
+            try:
+                name, weight = next(stream)
+                assert name == "proj.weight"
+                torch.testing.assert_close(weight, expected[name].bfloat16(), rtol=0, atol=0)
+                # A paused or abandoned consumer must never leave the training model merged.
+                assert not proj.merged
+                torch.testing.assert_close(proj.base_layer.weight.to_local(), original, rtol=0, atol=0)
+            finally:
+                stream.close()
+
+            stream, _ = engine._get_hf_export_per_tensor_param()
+            exported = dict(stream)
+            assert list(exported) == list(expected)
+            for name, value in expected.items():
+                torch.testing.assert_close(exported[name], value.bfloat16(), rtol=0, atol=0)
+            assert not proj.merged
+            torch.testing.assert_close(proj.base_layer.weight.to_local(), original, rtol=0, atol=0)
+
+            # A state_dict hook can change a key after named_modules() has seen it.
+            def rename_projection(module, state, prefix, metadata):
+                state["renamed.weight"] = state.pop("base_model.model.proj.base_layer.weight")
+
+            model.register_state_dict_post_hook(rename_projection)
+            stream, _ = engine._get_hf_export_per_tensor_param()
+            renamed = dict(stream)
+            torch.testing.assert_close(renamed["renamed.weight"], expected["proj.weight"].bfloat16(), rtol=0, atol=0)
+            torch.testing.assert_close(proj.base_layer.weight.to_local(), original, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_fsdp2_merged_lora_export_keeps_training_weights_intact(tmp_path):
+    world_size = 2
+    mp.spawn(_merged_export_worker, args=(world_size, (tmp_path / "merged_rdzv").as_uri()), nprocs=world_size)
