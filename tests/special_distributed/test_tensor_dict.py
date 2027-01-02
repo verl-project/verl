@@ -131,6 +131,32 @@ def test_vocab_parallel_entropy():
     chunked_entropy.backward(grad_output.view(batch_size, seqlen))
     torch.testing.assert_close(vocab_parallel_logits.grad, unchunked_grad)
 
+    # A large common offset used to make entropy negative and flip the gradient at the maximum.
+    logits = torch.tensor([[0.0, -80.0, -17.0, -96.0]], dtype=torch.float64)
+    logits = (logits + torch.tensor([[0.0], [1000.0]])).requires_grad_()
+    target_entropy = -(logits.softmax(dim=-1) * logits.log_softmax(dim=-1)).sum(dim=-1)
+    target_entropy.sum().backward()
+
+    shard = logits.detach().chunk(2, dim=-1)[tp_rank].float().to(get_device_name())
+    vocab_parallel_logits = shard.clone().requires_grad_()
+    output_entropy = vocab_parallel_entropy(vocab_parallel_logits)
+    output_entropy.sum().backward()
+
+    assert torch.all(output_entropy >= 0)
+    # In FP32, 1 + exp(-17) rounds to 1.
+    torch.testing.assert_close(output_entropy.cpu().double(), target_entropy, atol=5e-8, rtol=0)
+    target_grad = logits.grad.chunk(2, dim=-1)[tp_rank]
+    torch.testing.assert_close(vocab_parallel_logits.grad.cpu().double(), target_grad, atol=1e-10, rtol=1e-5)
+    torch.testing.assert_close(vocab_parallel_logits, shard, atol=0, rtol=0)
+
+    # Subtracting the maximum from the finite FP16 mask overflows to -inf.
+    logits = torch.tensor([[16.0, 15.0, 15.0, -65504.0]], dtype=torch.float16, device=get_device_name())
+    vocab_parallel_logits = logits.chunk(2, dim=-1)[tp_rank].requires_grad_()
+    output_entropy = vocab_parallel_entropy(vocab_parallel_logits)
+    output_entropy.sum().backward()
+    assert torch.isfinite(output_entropy).all()
+    assert torch.isfinite(vocab_parallel_logits.grad).all()
+
     if mpu.get_tensor_model_parallel_rank() == 0:
         print("test_vocab_parallel_entropy passes")
 
