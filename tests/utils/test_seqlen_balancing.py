@@ -22,10 +22,17 @@ from verl.utils.tensor.model import create_random_mask
 from verl.utils.tensor.seqlen_balancing import (
     ceildiv,
     get_reverse_idx,
+    get_seqlen_balanced_partitions,
     prepare_dynamic_batch,
     rearrange_micro_batches,
     restore_dynamic_batch,
 )
+
+
+def test_single_partition_preserves_input_order():
+    lengths = [9, 3, 9, 2, 7, 1]
+    for equal_size in (True, False):
+        assert get_seqlen_balanced_partitions(lengths, 1, equal_size) == [list(range(len(lengths)))]
 
 
 def test_seqlen_balancing():
