@@ -395,3 +395,47 @@ async def test_deterministic_sessions_are_stable_across_uids_and_distinct_across
     ids, seeds = zip(*(first + others), strict=True)
     assert len(set(ids)) == len(set(seeds)) == 16
     assert params == {"temperature": 1.0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prescored", [False, True])
+@pytest.mark.parametrize("lengths", [(2,), (2, 4)])
+async def test_text_queue_rows_preserve_positions_and_rewards(monkeypatch, prescored, lengths):
+    from transformers.feature_extraction_utils import BatchFeature
+
+    class TextProcessor:
+        def __init__(self):
+            self.calls = 0
+
+        def __call__(self, *, input_ids, **kwargs):
+            self.calls += 1
+            return BatchFeature({"input_ids": [input_ids], "token_type_ids": [[0] * len(input_ids)]})
+
+    worker = _DummyWorker(topk_log_probs=0)
+    worker.processor = TextProcessor()
+    worker.tokenizer = None
+    worker.mm_processor_kwargs = {}
+
+    async def score(data):
+        return {"reward_score": 0.75, "reward_extra_info": {}}
+
+    worker.reward_loop_worker_handles = [SimpleNamespace(compute_score=SimpleNamespace(remote=score))]
+    outputs = []
+    for length in lengths:
+        output = _output({})
+        output.response_ids = list(range(11, 11 + length))
+        output.response_mask = [1] * length
+        output.mm_processor_kwargs = {}
+        outputs.append(output)
+    if prescored:
+        outputs[-1].reward_score = 0.25
+        outputs[-1].extra_fields["reward_extra_info"] = {}
+
+    fields = await _postprocess(monkeypatch, worker, outputs if len(outputs) > 1 else outputs[0], validate=False)
+    assert worker.processor.calls == len(lengths)
+    for i, length in enumerate(lengths):
+        assert fields["input_ids"][i].tolist() == [101, 102, 103, *range(11, 11 + length)]
+        assert fields["position_ids"][i].tolist() == list(range(3 + length))
+        assert fields["multi_modal_inputs"][i]["token_type_ids"].tolist() == [[0] * (3 + length)]
+        assert fields["loss_mask"][i].tolist() == [1] * length
+        assert fields["rm_scores"][i].tolist() == [0.0] * (length - 1) + [0.25 if prescored else 0.75]
