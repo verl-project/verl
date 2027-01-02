@@ -228,6 +228,9 @@ def compute_advantage(
         for name, value in (("non_tensor_batch", data.non_tensor_batch), ("batch", data.batch)):
             if adv_estimator in (AdvantageEstimator.GDPO, "gdpo") or _accepts_metadata_keyword(adv_estimator_fn, name):
                 adv_kwargs[name] = value
+        if adv_estimator in (AdvantageEstimator.CODAPO, "codapo"):
+            adv_kwargs["old_log_probs"] = data.batch["old_log_probs"]
+            adv_kwargs["norm_adv_by_std_in_grpo"] = norm_adv_by_std_in_grpo
         # Add sum_pi_squared for Optimal Token Baseline
         if adv_estimator in (AdvantageEstimator.OPTIMAL_TOKEN_BASELINE, AdvantageEstimator.TIR_OPTIMAL_TOKEN_BASELINE):
             # Check if sum_pi_squared is available
