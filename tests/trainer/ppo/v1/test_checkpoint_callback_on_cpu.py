@@ -44,6 +44,7 @@ def _make_trainer(tmp_path, events, async_save=False):
     trainer.trainer_mode = "sync"
     trainer.global_steps = 3
     trainer.use_critic = False
+    trainer._learning_signal_monitor = None
     trainer.config = OmegaConf.create(
         {
             "data": {"custom_dataloader": None},
