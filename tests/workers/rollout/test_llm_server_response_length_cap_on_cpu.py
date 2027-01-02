@@ -164,6 +164,16 @@ async def test_explicit_caller_budget_wins(server, limit_key):
 
 
 @pytest.mark.asyncio
+async def test_larger_validation_budget_survives_partial_rollout_resumes(server):
+    budget = RESPONSE_LENGTH + 512
+    params = {"max_tokens": budget}
+    output = await _generate(_config(include_async_training=False), 136, params)
+    assert len(output.token_ids) == budget
+    assert server.grants == [(136 + n, budget - n) for n in range(0, budget, server.abort_every)]
+    assert params == {"max_tokens": budget}
+
+
+@pytest.mark.asyncio
 async def test_config_without_rollout_section_is_tolerated(server):
     """Lightweight callers and tests pass a config stub; the client must fall back to the server
     default rather than raising."""
