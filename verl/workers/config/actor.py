@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -34,6 +35,7 @@ from .rollout_correction import RolloutCorrectionConfig
 __all__ = [
     "PolicyLossConfig",
     "TriageConfig",
+    "FipoConfig",
     "RouterReplayConfig",
     "ActorConfig",
     "FSDPActorConfig",
@@ -118,6 +120,51 @@ class TriageConfig(BaseConfig):
 
 
 @dataclass
+class FipoConfig(BaseConfig):
+    """Configuration for Future-KL Influenced Policy Optimization (https://arxiv.org/abs/2603.19835).
+
+    Args:
+        decay_rate (float): Half-life of a future token's contribution, in tokens.
+        clip_range (Optional[float]): Influence clipping radius around one, or None to disable range clipping.
+        clip_high_only (bool): Keep the lower bound at one instead of allowing attenuation.
+        safety_threshold (Optional[float]): Ratio above which to cap negative-advantage weights, or None to disable.
+        safety_min_weight (float): Minimum weight when the safety cap applies.
+        dual_clip_participation_mask (bool): Exclude ratios above clip_ratio_c from the discounted sum.
+        max_future_kl (float): Absolute limit on Future-KL before exponentiation.
+        chunk_size (int): Number of tokens per block in the reverse recurrence.
+    """
+
+    decay_rate: float = 32.0
+    clip_range: Optional[float] = 0.2
+    clip_high_only: bool = True
+    safety_threshold: Optional[float] = 2.0
+    safety_min_weight: float = 0.8
+    dual_clip_participation_mask: bool = True
+    max_future_kl: float = 20.0
+    chunk_size: int = 128
+
+    def __post_init__(self):
+        for name in ("decay_rate", "clip_range", "safety_threshold", "safety_min_weight", "max_future_kl"):
+            value = getattr(self, name)
+            if value is None and name in ("clip_range", "safety_threshold"):
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"FIPO {name} must be a finite number.")
+        if self.decay_rate <= 0 or self.max_future_kl <= 0:
+            raise ValueError("FIPO decay_rate and max_future_kl must be positive.")
+        if self.clip_range is not None and self.clip_range < 0:
+            raise ValueError("FIPO clip_range must be non-negative.")
+        if self.safety_threshold is not None and self.safety_threshold <= 0:
+            raise ValueError("FIPO safety_threshold must be positive.")
+        if not 0 <= self.safety_min_weight <= 1:
+            raise ValueError("FIPO safety_min_weight must be in [0, 1].")
+        if not isinstance(self.clip_high_only, bool) or not isinstance(self.dual_clip_participation_mask, bool):
+            raise ValueError("FIPO clip_high_only and dual_clip_participation_mask must be booleans.")
+        if isinstance(self.chunk_size, bool) or not isinstance(self.chunk_size, int) or self.chunk_size <= 0:
+            raise ValueError("FIPO chunk_size must be a positive integer.")
+
+
+@dataclass
 class PolicyLossConfig(BaseConfig):
     """Configuration for policy loss computation.
 
@@ -125,7 +172,7 @@ class PolicyLossConfig(BaseConfig):
 
     Args:
         loss_mode (str): Registered policy loss name. Options: 'vanilla', 'dppo_tv', 'dppo_kl', 'gspo', 'sapo',
-            'gpg', 'clip_cov', 'kl_cov', 'geo_mean', 'dro', 'cispo', 'triage', and 'bypass_mode'.
+            'gpg', 'clip_cov', 'kl_cov', 'geo_mean', 'dro', 'cispo', 'triage', 'fipo', and 'bypass_mode'.
         clip_cov_ratio (float): Ratio of tokens to be clipped for clip-cov loss.
         clip_cov_lb (float): Lower bound for clip-cov loss.
         clip_cov_ub (float): Upper bound for clip-cov loss.
@@ -134,6 +181,7 @@ class PolicyLossConfig(BaseConfig):
         dro_beta (Optional[float]): Quadratic log-ratio penalty for DRO. Required when loss_mode is 'dro'.
         rollout_correction (RolloutCorrectionConfig): Configuration for rollout correction.
         triage (TriageConfig): Gate and Repair settings, used when loss_mode is 'triage'.
+        fipo (FipoConfig): Future-KL influence settings, used when loss_mode is 'fipo'.
     """
 
     loss_mode: str = "vanilla"
@@ -145,6 +193,7 @@ class PolicyLossConfig(BaseConfig):
     dro_beta: Optional[float] = None
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
     triage: TriageConfig = field(default_factory=TriageConfig)
+    fipo: FipoConfig = field(default_factory=FipoConfig)
 
 
 @dataclass

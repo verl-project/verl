@@ -100,6 +100,16 @@ actor_rollout_ref:
         repair_gap_threshold: -0.03
         repair_huber_beta: 0.022360679775
         repair_coef: 0.015
+      fipo:
+        _target_: verl.workers.config.FipoConfig
+        decay_rate: 32.0
+        clip_range: 0.2
+        clip_high_only: true
+        safety_threshold: 2.0
+        safety_min_weight: 0.8
+        dual_clip_participation_mask: true
+        max_future_kl: 20.0
+        chunk_size: 128
     clip_ratio_c: 3.0
     loss_agg_mode: token-mean
     loss_scale_factor: null

@@ -23,7 +23,7 @@ __all__ = ["register_adv_est", "get_adv_estimator_fn", "AdvantageEstimator"]
 from collections import defaultdict
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, TypeVar
 
 import numpy as np
 import torch
@@ -32,6 +32,7 @@ from tensordict import TensorDict
 
 import verl.utils.tensor.torch_functional as verl_F
 from verl.trainer.config import AlgoConfig
+from verl.trainer.ppo.fipo import compute_fipo_influence, get_fipo_config
 from verl.trainer.ppo.triage import (
     compute_gate_weights,
     compute_repair_penalty,
@@ -56,6 +57,7 @@ PolicyLossFn = Callable[
     tuple[torch.Tensor, dict[str, Any]],
 ]
 
+_PolicyLoss = TypeVar("_PolicyLoss", bound=PolicyLossFn)
 PrepareMiniBatchFn = Callable[[TensorDict, ActorConfig, torch.distributed.ProcessGroup | None, int], dict[str, Any]]
 
 
@@ -73,7 +75,7 @@ POLICY_LOSS_SPECS: dict[str, PolicyLossSpec] = {}
 
 def register_policy_loss(
     name: str, *, extra_tensor_fields: tuple[str, ...] = (), prepare_mini_batch: PrepareMiniBatchFn | None = None
-) -> Callable[[PolicyLossFn], PolicyLossFn]:
+) -> Callable[[_PolicyLoss], _PolicyLoss]:
     """Register a policy loss function with the given name.
 
     Args:
@@ -86,7 +88,7 @@ def register_policy_loss(
         function: Decorator function that registers the policy loss function.
     """
 
-    def decorator(func: PolicyLossFn) -> PolicyLossFn:
+    def decorator(func: _PolicyLoss) -> _PolicyLoss:
         POLICY_LOSS_REGISTRY[name] = func
         POLICY_LOSS_SPECS[name] = PolicyLossSpec(extra_tensor_fields, prepare_mini_batch)
         return func
@@ -1169,6 +1171,11 @@ def compute_rewards(token_level_scores, old_log_prob, ref_log_prob, kl_ratio):
     return token_level_scores - kl * kl_ratio
 
 
+def _nonzero_count(count: int | torch.Tensor) -> int | torch.Tensor:
+    """Keep empty batches traceable and give them a zero contribution instead of 0/0."""
+    return count.clamp_min(1) if isinstance(count, torch.Tensor) else max(count, 1)
+
+
 def agg_loss(
     loss_mat: torch.Tensor,
     loss_mask: torch.Tensor,
@@ -1204,13 +1211,7 @@ def agg_loss(
             if dp_size > 1:
                 raise ValueError("(global) batch_num_tokens is required when dp_size > 1")
             batch_num_tokens = loss_mask.sum()
-        # A fully masked batch (e.g. every token rejected by rollout sampling) contributes a zero loss
-        # instead of 0/0. The clamp keeps the division traceable.
-        if isinstance(batch_num_tokens, torch.Tensor):
-            batch_num_tokens = batch_num_tokens.clamp(min=1)
-        else:
-            batch_num_tokens = max(batch_num_tokens, 1)
-        loss = verl_F.masked_sum(loss_mat, loss_mask) / batch_num_tokens * dp_size
+        loss = verl_F.masked_sum(loss_mat, loss_mask) / _nonzero_count(batch_num_tokens) * dp_size
     elif loss_agg_mode == "token-sum":
         # DDP/FSDP average gradients across data-parallel ranks. Scaling each
         # rank's local token sum by dp_size makes the reduced gradient equal to
@@ -1223,11 +1224,10 @@ def agg_loss(
             if dp_size > 1:
                 raise ValueError("global_batch_size is required when dp_size > 1")
             global_batch_size = seq_mask.sum()
-        loss = verl_F.masked_sum(seq_losses, seq_mask) / global_batch_size * dp_size  # seq-mean
+        loss = verl_F.masked_sum(seq_losses, seq_mask) / _nonzero_count(global_batch_size) * dp_size  # seq-mean
         if loss_agg_mode == "seq-mean-token-sum-norm":
             if loss_scale_factor is None:
-                horizon = loss_mask.shape[-1]
-                loss_scale_factor = horizon
+                loss_scale_factor = max(loss_mask.shape[-1], 1)
             loss /= loss_scale_factor
     elif loss_agg_mode == "seq-mean-token-mean":
         seq_mask = torch.sum(loss_mask, dim=-1)  # per-sequence token count
@@ -1237,7 +1237,7 @@ def agg_loss(
             if dp_size > 1:
                 raise ValueError("global_batch_size is required when dp_size > 1")
             global_batch_size = seq_mask.sum()
-        loss = verl_F.masked_sum(seq_losses, seq_mask) / global_batch_size * dp_size  # seq-mean
+        loss = verl_F.masked_sum(seq_losses, seq_mask) / _nonzero_count(global_batch_size) * dp_size  # seq-mean
     else:
         raise ValueError(f"Invalid loss_agg_mode: {loss_agg_mode}")
 
@@ -1320,7 +1320,7 @@ def compute_policy_loss(
     return pg_loss, pg_clipfrac, ppo_kl, pg_clipfrac_lower
 
 
-def ppo_clip_ratios(config: ActorConfig) -> tuple[float, float, float]:
+def ppo_clip_ratios(config: ActorConfig | DictConfig) -> tuple[float, float, float]:
     """Resolve the clip ranges of the PPO-clip loss.
 
     Args:
@@ -1331,22 +1331,26 @@ def ppo_clip_ratios(config: ActorConfig) -> tuple[float, float, float]:
         lower or upper range falls back to ``clip_ratio``.
     """
     clip_ratio = config.clip_ratio  # Clipping parameter ε for standard PPO. See https://arxiv.org/abs/1707.06347.
-    clip_ratio_low = config.clip_ratio_low if config.clip_ratio_low is not None else clip_ratio
-    clip_ratio_high = config.clip_ratio_high if config.clip_ratio_high is not None else clip_ratio
+    clip_ratio_low = config.get("clip_ratio_low")
+    clip_ratio_high = config.get("clip_ratio_high")
     clip_ratio_c = config.get(  # Lower bound of the ratio for dual-clip PPO. See https://arxiv.org/pdf/1912.09729.
         "clip_ratio_c", 3.0
     )
-    return clip_ratio_low, clip_ratio_high, clip_ratio_c
+    return (
+        clip_ratio_low if clip_ratio_low is not None else clip_ratio,
+        clip_ratio_high if clip_ratio_high is not None else clip_ratio,
+        clip_ratio_c,
+    )
 
 
-@register_policy_loss("vanilla")  # type: ignore[arg-type]
+@register_policy_loss("vanilla")
 def compute_policy_loss_vanilla(
     old_log_prob: torch.Tensor,
     log_prob: torch.Tensor,
     advantages: torch.Tensor,
     response_mask: torch.Tensor,
     loss_agg_mode: str = "token-mean",
-    config: Optional[ActorConfig] = None,
+    config: ActorConfig | DictConfig | None = None,
     rollout_is_weights: torch.Tensor | None = None,
     metrics_as_tensors: bool = False,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
@@ -1422,7 +1426,7 @@ def compute_policy_loss_vanilla(
         pg_losses = pg_losses * rollout_is_weights
 
     pg_loss = agg_loss(
-        loss_mat=pg_losses, loss_mask=response_mask, loss_agg_mode=loss_agg_mode, **config.global_batch_info
+        loss_mat=pg_losses, loss_mask=response_mask, loss_agg_mode=loss_agg_mode, **config.get("global_batch_info", {})
     )
 
     pg_metrics = {
@@ -1432,6 +1436,96 @@ def compute_policy_loss_vanilla(
     }
     if not metrics_as_tensors:
         pg_metrics = {key: value.item() for key, value in pg_metrics.items()}
+    return pg_loss, pg_metrics
+
+
+@register_policy_loss("fipo")
+def compute_policy_loss_fipo(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_agg_mode: str = "token-mean",
+    config: ActorConfig | DictConfig | None = None,
+    rollout_is_weights: torch.Tensor | None = None,
+    metrics_as_tensors: bool = False,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Weight PPO-clip by detached Future-KL influence (https://arxiv.org/abs/2603.19835).
+
+    The influence multiplies any rollout correction before the usual PPO loss reduction.
+    FIPO diagnostics always use token means, independently of the policy loss aggregation mode.
+
+    Args:
+        old_log_prob (torch.Tensor): Old policy log-probabilities of shape (batch_size, response_length).
+        log_prob (torch.Tensor): Current policy log-probabilities, same shape as old_log_prob.
+        advantages (torch.Tensor): Per-token advantages, same shape as old_log_prob.
+        response_mask (torch.Tensor): Valid response tokens, same shape as old_log_prob.
+        loss_agg_mode (str, optional): Reduction for `agg_loss`. Defaults to "token-mean".
+        config (ActorConfig or DictConfig): Required actor settings for PPO clipping, FIPO, and reduction.
+        rollout_is_weights (torch.Tensor, optional): Rollout importance weights, same shape as old_log_prob.
+        metrics_as_tensors (bool, optional): Return detached scalar tensors for all metrics. Defaults to False.
+
+    Returns:
+        tuple: Scalar policy loss and a dictionary of PPO and FIPO diagnostics. By default, PPO
+        metrics are floats and FIPO metrics are Metric objects with the appropriate batch reduction.
+    """
+    assert config is not None
+    assert not isinstance(config, AlgoConfig)
+    fipo_config = get_fipo_config(config)
+    _, _, clip_ratio_c = ppo_clip_ratios(config)
+    assert clip_ratio_c > 1.0, "Dual-clip PPO requires clip_ratio_c > 1.0."
+
+    # Mask before PPO arithmetic. A zero upstream gradient can still multiply a NaN in backward.
+    active = response_mask > 0
+    log_prob = torch.where(active, log_prob, 0.0)
+    old_log_prob = torch.where(active, old_log_prob, 0.0)
+    advantages = torch.where(active, advantages, 0.0)
+    # Compute ratios and reductions in at least fp32. fp16 overflows at exp(20), and
+    # bf16 rounds token counts even for moderately long responses.
+    if log_prob.dtype in (torch.float16, torch.bfloat16):
+        log_prob = log_prob.float()
+    if advantages.dtype in (torch.float16, torch.bfloat16):
+        advantages = advantages.float()
+    if response_mask.dtype in (torch.float16, torch.bfloat16):
+        response_mask = response_mask.float()
+    with torch.no_grad():
+        negative_approx_kl = torch.clamp(log_prob - old_log_prob, min=-20.0, max=20.0)
+        influence_weight, fipo_stats = compute_fipo_influence(
+            log_ratio=negative_approx_kl,
+            ratio=torch.exp(negative_approx_kl),
+            advantages=advantages,
+            response_mask=response_mask,
+            config=fipo_config,
+            clip_ratio_c=clip_ratio_c,
+        )
+    combined_weights = influence_weight
+    if rollout_is_weights is not None:
+        combined_weights = influence_weight * torch.where(active, rollout_is_weights, 0.0)
+    pg_loss, pg_metrics = compute_policy_loss_vanilla(
+        old_log_prob=old_log_prob,
+        log_prob=log_prob,
+        advantages=advantages,
+        response_mask=response_mask,
+        loss_agg_mode=loss_agg_mode,
+        config=config,
+        rollout_is_weights=combined_weights,
+        metrics_as_tensors=metrics_as_tensors,
+    )
+
+    batch_info = config.get("global_batch_info", {})
+    global_tokens = batch_info.get("batch_num_tokens")
+    dp_size = batch_info.get("dp_size", 1)
+    fipo_agg = AggregationType.SUM if global_tokens is not None else AggregationType.MEAN
+    dtype = fipo_stats["future_kl"].dtype
+    diagnostics = {
+        "actor/fipo_future_kl_mean": fipo_stats["future_kl"],
+        "actor/fipo_influence_weight_mean": fipo_stats["influence_weight"],
+        "actor/fipo_safety_keep_ratio": (~fipo_stats["safety_triggered"]).to(dtype),
+        "actor/fipo_clipfrac": fipo_stats["clipped"].to(dtype),
+    }
+    for name, tensor in diagnostics.items():
+        val = agg_loss(tensor, response_mask, "token-mean", dp_size=dp_size, batch_num_tokens=global_tokens).detach()
+        pg_metrics[name] = val if metrics_as_tensors else Metric(value=val, aggregation=fipo_agg)
     return pg_loss, pg_metrics
 
 
@@ -2660,7 +2754,7 @@ def compute_policy_loss_bypass_mode(
         # PPO-clip: The ratio π_current/π_old = π_current/π_rollout already handles IS
         # DO NOT apply IS weights - would be double-counting!
         # The clipping mechanism constrains the effective IS ratio
-        pg_loss, pg_metrics = compute_policy_loss_vanilla(  # type: ignore[call-arg]
+        pg_loss, pg_metrics = compute_policy_loss_vanilla(
             old_log_prob=rollout_log_prob,  # = old_log_prob in bypass mode
             log_prob=log_prob,
             advantages=advantages,

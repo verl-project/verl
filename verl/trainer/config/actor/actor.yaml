@@ -59,7 +59,8 @@ policy_loss:
   # # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
   _target_: verl.workers.config.PolicyLossConfig
 
-  # Loss function mode: vanilla / clip-cov / kl-cov /gpg from https://arxiv.org/abs/2505.22617
+  # Loss function mode: vanilla / gspo / cispo / sapo / dppo_tv / dppo_kl / clip_cov / kl_cov /
+  # gpg / geo_mean / dro / triage / fipo / bypass_mode
   loss_mode: "vanilla"
 
   # Ratio of tokens to be clipped for clip-cov loss
@@ -120,6 +121,36 @@ policy_loss:
 
     # Repair: loss coefficient
     repair_coef: 0.015
+
+  # FIPO settings (https://arxiv.org/abs/2603.19835), used when loss_mode is "fipo".
+  fipo:
+
+    # Target class for Future-KL influence settings
+    _target_: verl.workers.config.FipoConfig
+
+    # Half-life of a future token's contribution, in tokens
+    decay_rate: 32.0
+
+    # Influence clipping radius around one. Set to null to disable range clipping.
+    clip_range: 0.2
+
+    # Use one as the lower bound. Set to false to allow weights below one.
+    clip_high_only: true
+
+    # Cap negative-advantage weights when the PPO ratio exceeds this value. Set to null to disable.
+    safety_threshold: 2.0
+
+    # Minimum influence weight when the safety cap applies
+    safety_min_weight: 0.8
+
+    # Exclude tokens with ratios above clip_ratio_c from the discounted sum
+    dual_clip_participation_mask: true
+
+    # Symmetric bound on Future-KL before exponentiation
+    max_future_kl: 20.0
+
+    # Number of tokens per block in the exact reverse recurrence
+    chunk_size: 128
 
 # Constant C in Dual-clip PPO; clips when advantage < 0 and ratio > C
 clip_ratio_c: 3.0
