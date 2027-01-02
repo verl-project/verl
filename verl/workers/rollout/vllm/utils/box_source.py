@@ -38,6 +38,7 @@ import math
 import os
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Optional
 
 import torch
@@ -96,6 +97,118 @@ def _tensor_signature(t: torch.Tensor) -> tuple[int, int, tuple[int, ...], tuple
         t.dtype,
         t.device,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _TargetBinding:
+    """Storage-relative recipe to rebind one ``ScatterTarget.dst`` when its owner tensor moves."""
+
+    owner: str
+    rel_bytes: int
+    shape: tuple[int, ...]
+    stride: tuple[int, ...]
+    dtype: torch.dtype
+
+
+def _storage_key(t: torch.Tensor) -> int:
+    storage = t.untyped_storage()
+    cdata = getattr(storage, "_cdata", None)
+    return int(cdata if cdata is not None else storage.data_ptr())
+
+
+def _byte_span(t: torch.Tensor) -> Optional[tuple[int, int]]:
+    """Return ``(start, end)`` byte span in ``t.untyped_storage()``, or ``None`` for negative strides."""
+    stride = t.stride()
+    if any(s < 0 for s in stride):
+        return None
+    itemsize = t.element_size()
+    start = int(t.storage_offset()) * itemsize
+    span = 0 if 0 in t.shape else 1 + sum((n - 1) * s for n, s in zip(t.shape, stride, strict=True))
+    return start, start + span * itemsize
+
+
+def _loadable_tensors(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    """Return live model parameters and persistent buffers keyed by qualified name."""
+    tensors: dict[str, torch.Tensor] = dict(model.named_parameters(remove_duplicate=False))
+    for mod_name, mod in model.named_modules():
+        non_persistent = getattr(mod, "_non_persistent_buffers_set", ())
+        for buf_name, buf in mod._buffers.items():
+            if buf is None or buf_name in non_persistent:
+                continue
+            qname = f"{mod_name}.{buf_name}" if mod_name else buf_name
+            tensors[qname] = buf
+    return tensors
+
+
+def _resolve_binding(
+    dst: torch.Tensor,
+    tensors_by_storage: Mapping[int, Sequence[tuple[str, torch.Tensor, tuple[int, int]]]],
+) -> Optional[_TargetBinding]:
+    """Resolve the unique owning model tensor whose byte span contains ``dst``."""
+    dst_span = _byte_span(dst)
+    if dst_span is None:
+        return None
+    dst_start, dst_end = dst_span
+    matched_name: Optional[str] = None
+    matched_start = 0
+    matched_id: Optional[int] = None
+    for cand_name, cand_t, (cand_start, cand_end) in tensors_by_storage.get(_storage_key(dst), ()):
+        if cand_start <= dst_start and dst_end <= cand_end:
+            if matched_id is None:
+                matched_id = id(cand_t)
+                matched_name = cand_name
+                matched_start = cand_start
+            elif id(cand_t) != matched_id:
+                return None  # Ambiguous overlapping owners sharing one storage.
+    if matched_name is None:
+        return None
+    return _TargetBinding(
+        owner=matched_name,
+        rel_bytes=dst_start - matched_start,
+        shape=tuple(int(d) for d in dst.shape),
+        stride=tuple(int(s) for s in dst.stride()),
+        dtype=dst.dtype,
+    )
+
+
+def _rebind_view(owner: torch.Tensor, b: _TargetBinding) -> Optional[torch.Tensor]:
+    """Reconstruct a destination view on ``owner``'s current storage, checking alignment and bounds."""
+    itemsize = b.dtype.itemsize
+    base_bytes = int(owner.storage_offset()) * owner.element_size() + b.rel_bytes
+    if base_bytes < 0 or base_bytes % itemsize != 0:
+        return None
+    new_offset = base_bytes // itemsize
+    span = 0 if 0 in b.shape else 1 + sum((n - 1) * s for n, s in zip(b.shape, b.stride, strict=True))
+    storage = owner.untyped_storage()
+    if (new_offset + span) * itemsize > int(storage.nbytes()):
+        return None
+    return torch.empty(0, dtype=b.dtype, device=owner.device).set_(storage, new_offset, b.shape, b.stride)
+
+
+def _has_moved_owner_overlap(moved_names: set[str], live_tensors: Mapping[str, torch.Tensor]) -> bool:
+    """Return True if a moved owner now overlaps another distinct live model tensor on the same storage."""
+    moved_storages = {_storage_key(live_tensors[name]) for name in moved_names}
+    spans_by_storage: dict[int, list[tuple[int, int]]] = {}
+    seen_ids: set[int] = set()
+    for t in live_tensors.values():
+        if id(t) in seen_ids:
+            continue
+        skey = _storage_key(t)
+        if skey not in moved_storages:
+            continue
+        seen_ids.add(id(t))
+        span = _byte_span(t)
+        if span is None:
+            return True
+        spans_by_storage.setdefault(skey, []).append(span)
+    for spans in spans_by_storage.values():
+        if len(spans) <= 1:
+            continue
+        spans.sort()
+        for (_, prev_end), (start, _) in zip(spans, spans[1:], strict=False):
+            if start < prev_end:
+                return True
+    return False
 
 
 def _write_param_name(write_obj) -> Optional[str]:
@@ -194,30 +307,39 @@ class PlanLoadsSource(BoxSource):
             )
             for name, shape in shapes.items()
         ]
-        self.plan = reload.plan_loads(model, metas)
+        plan = reload.plan_loads(model, metas)
+        # Do not retain `plan`: real vLLM LoadPlan.dests holds Step-1 destination views (and has no
+        # mark_loaded method) so dropping `plan` avoids pinning old parameter storages on relocation.
+        self._plan_mark_loaded = getattr(plan, "mark_loaded", None)
         buffer_names = {n for n, _ in model.named_buffers()}
-        named_params = dict(model.named_parameters())
-        param_by_storage: dict[int, list[str]] = {}
-        for pname, param in named_params.items():
-            param_by_storage.setdefault(param.untyped_storage().data_ptr(), []).append(pname)
+        loadable = _loadable_tensors(model)
+        tensors_by_storage: dict[int, list[tuple[str, torch.Tensor, tuple[int, int]]]] = {}
+        for tname, tensor in loadable.items():
+            span = _byte_span(tensor)
+            if span is not None:
+                tensors_by_storage.setdefault(_storage_key(tensor), []).append((tname, tensor, span))
         self._written_params: dict[str, tuple[str, ...]] = {}
         self._param_sigs: dict[str, tuple] = {}
-        plan_entries = getattr(self.plan, "entries", None)
+        self._scatter_bindings: dict[str, tuple[_TargetBinding, ...]] = {}
+        self._names_by_param: dict[str, set[str]] = {}
+        self._all_bound: bool = True
+        plan_entries = getattr(plan, "entries", None)
 
         for name in shapes:
             model_name = self._model_name_by_source[name]
-            vllm_boxes = self.plan.get_boxes(model_name)
+            vllm_boxes = plan.get_boxes(model_name)
             if vllm_boxes is None:
                 # Never skip a model buffer that `model.load_weights` doesn't handle directly.
                 self.plans[name] = WHOLE_ACTION if (name in buffer_names or model_name in buffer_names) else SKIP_ACTION
                 continue
 
-            dests = self.plan.get_dest(model_name)
+            dests = plan.get_dest(model_name)
             if not dests:
                 self.plans[name] = WHOLE_ACTION
                 continue
 
             scatter_targets: list[ScatterTarget] = []
+            bindings: list[Optional[_TargetBinding]] = []
             all_viewable = True
             for vllm_box, dst in dests:
                 offset, box_shape = _half_open_to_box(vllm_box)
@@ -226,9 +348,20 @@ class PlanLoadsSource(BoxSource):
                     all_viewable = False
                     break
                 scatter_targets.append(ScatterTarget(box=(offset, box_shape), dst=viewed))
+                bindings.append(_resolve_binding(viewed, tensors_by_storage))
 
             if all_viewable and scatter_targets:
                 self.plans[name] = Scatter(targets=tuple(scatter_targets))
+                if all(b is not None for b in bindings):
+                    resolved = tuple(b for b in bindings if b is not None)
+                    self._scatter_bindings[name] = resolved
+                    for b in resolved:
+                        self._names_by_param.setdefault(b.owner, set()).add(name)
+                        if b.owner not in self._param_sigs:
+                            self._param_sigs[b.owner] = _tensor_signature(loadable[b.owner])
+                else:
+                    self._all_bound = False
+
                 written: list[str] = []
                 entry = plan_entries.get(model_name) if isinstance(plan_entries, Mapping) else None
                 entry_writes = getattr(entry, "writes", None)
@@ -238,38 +371,87 @@ class PlanLoadsSource(BoxSource):
                         if pn is not None:
                             written.append(pn)
                 if not written:
-                    for target in scatter_targets:
-                        written.extend(param_by_storage.get(target.dst.untyped_storage().data_ptr(), ()))
+                    written.extend(b.owner for b in bindings if b is not None)
                 if written:
-                    dedup = tuple(dict.fromkeys(written))
-                    self._written_params[name] = dedup
-                    for pn in dedup:
-                        p = named_params.get(pn)
-                        if p is not None and pn not in self._param_sigs:
-                            self._param_sigs[pn] = _tensor_signature(p)
+                    self._written_params[name] = tuple(dict.fromkeys(written))
             else:
                 self.plans[name] = WHOLE_ACTION
 
-    def is_valid(self) -> bool:
-        """Verify direct reload is still active and scattered parameter storages have not moved."""
-        if not _is_direct_reload_active(self.model):
-            return False
+    def _inspect_params(self) -> Optional[tuple[dict[str, torch.Tensor], list[tuple[str, torch.Tensor, tuple]]]]:
+        """Return ``(live_tensors, moved)`` when direct reload is active and layouts match, else ``None``."""
+        if not _is_direct_reload_active(self.model) or not self._all_bound:
+            return None
         if not self._param_sigs:
-            return True
-        live_params = dict(self.model.named_parameters())
+            return {}, []
+        live_tensors = _loadable_tensors(self.model)
+        moved: list[tuple[str, torch.Tensor, tuple]] = []
         for pname, sig in self._param_sigs.items():
-            param = live_params.get(pname)
-            if param is None or _tensor_signature(param) != sig:
-                return False
+            tensor = live_tensors.get(pname)
+            if tensor is None:
+                return None
+            cur_sig = _tensor_signature(tensor)
+            if cur_sig == sig:
+                continue
+            if cur_sig[2:] != sig[2:]:
+                return None
+            moved.append((pname, tensor, cur_sig))
+        return live_tensors, moved
+
+    def is_valid(self) -> bool:
+        """Verify direct reload is still active and cached scatter views still match live storages."""
+        res = self._inspect_params()
+        return res is not None and not res[1]
+
+    def refresh(self) -> bool:
+        """Validate cached scatter views, rebinding them atomically if only storage location moved.
+
+        When post-load processing reallocates or relocates a tensor's storage while
+        ``begin_direct_reload`` restores the same checkpoint layout ``(shape, stride, dtype, device)``
+        (e.g. ``vllm-ascend`` rectangular MoE ``FRACTAL_NZ`` weights or fused-buffer ``set_``),
+        rebind affected ``ScatterTarget.dst`` views in place and increment :attr:`targets_version`
+        instead of re-running ``reload.plan_loads`` and ``compile_read_batches``.
+        """
+        res = self._inspect_params()
+        if res is None:
+            return False
+        live_tensors, moved = res
+        if not moved:
+            return True
+
+        moved_names = {pname for pname, _, _ in moved}
+        if _has_moved_owner_overlap(moved_names, live_tensors):
+            return False
+        affected_keys: set[str] = set()
+        for pname in moved_names:
+            affected_keys.update(self._names_by_param.get(pname, ()))
+
+        rebound_plans: dict[str, Scatter] = {}
+        for key in affected_keys:
+            action = self.plans[key]
+            bindings = self._scatter_bindings[key]
+            new_targets: list[ScatterTarget] = []
+            for target, binding in zip(action.targets, bindings, strict=True):
+                if binding.owner not in moved_names:
+                    new_targets.append(target)
+                    continue
+                new_dst = _rebind_view(live_tensors[binding.owner], binding)
+                if new_dst is None:
+                    return False
+                new_targets.append(ScatterTarget(box=target.box, dst=new_dst))
+            rebound_plans[key] = Scatter(targets=tuple(new_targets))
+
+        self.plans.update(rebound_plans)
+        for pname, _, cur_sig in moved:
+            self._param_sigs[pname] = cur_sig
+        self.targets_version += 1
         return True
 
     def mark_loaded(self, names: Sequence[str]) -> None:
         """Report direct-scattered parameters to vLLM's reload tracker when available."""
         if not names:
             return
-        plan_mark = getattr(self.plan, "mark_loaded", None)
-        if callable(plan_mark):
-            plan_mark([self._model_name_by_source.get(n, n) for n in names])
+        if callable(self._plan_mark_loaded):
+            self._plan_mark_loaded([self._model_name_by_source.get(n, n) for n in names])
             return
         try:
             from vllm.model_executor.model_loader.reload.direct import mark_loaded as vllm_mark_loaded

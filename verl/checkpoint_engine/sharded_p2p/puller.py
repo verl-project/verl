@@ -96,7 +96,7 @@ class StreamPuller:
         self._plan_id: Optional[str] = None
         self._compiled_batches: Optional[list[list[ReadBatch]]] = None
         self._compiled_install_plans: Optional[list[list[CompiledBatchInstallPlan]]] = None
-        self._compiled_install_cache_key: Optional[tuple[int, int]] = None
+        self._compiled_install_cache_key: Optional[tuple[int, int, int]] = None
 
     def _ensure_engine(self):
         if self._p2p is None:
@@ -325,9 +325,11 @@ class StreamPuller:
     ) -> Optional[list[list[CompiledBatchInstallPlan]]]:
         if type(box_source).scatter_targets is not BoxSource.scatter_targets:
             return None
-        cache_key = (id(box_source), id(per_window_batches))
+        cache_key = (id(box_source), id(per_window_batches), box_source.targets_version)
         if self._compiled_install_plans is not None and self._compiled_install_cache_key == cache_key:
             return self._compiled_install_plans
+        self._compiled_install_plans = None
+        self._compiled_install_cache_key = None
         plans = [
             [installer.compile_batch_plan([seg for plan in batch.plans for seg in plan.segments]) for batch in batches]
             for batches in per_window_batches

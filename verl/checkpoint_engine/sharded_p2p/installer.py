@@ -182,6 +182,7 @@ class BoxSource:
 
     def __init__(self) -> None:
         self.plans: dict[str, LoadAction] = {}
+        self.targets_version: int = 0
 
     def layout_boxes(self) -> Optional[dict[str, Any]]:
         """Convert ``self.plans`` into the ``boxes`` mapping expected by ``layout.compile_read_batches``."""
@@ -209,6 +210,14 @@ class BoxSource:
     def is_valid(self) -> bool:
         """Return False if cached parameter views have been invalidated (e.g. across sleep/wake)."""
         return True
+
+    def refresh(self) -> bool:
+        """Validate or rebind cached destination views without changing read boxes.
+
+        Return ``False`` if the source must be rebuilt. Subclasses that rebind views in-place
+        must increment :attr:`targets_version` so downstream install-plan caches recompile.
+        """
+        return self.is_valid()
 
     def mark_loaded(self, names: Sequence[str]) -> None:  # noqa: B027
         """Optional hook called after direct-scatter writes complete."""

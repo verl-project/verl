@@ -265,6 +265,8 @@ def test_plan_loads_source_multi_dest_and_buffer_preservation(monkeypatch):
     sys.modules["vllm.model_executor.model_loader"].reload = fake_reload
 
     model = nn.Module()
+    model.register_parameter("dst0", nn.Parameter(dst0, requires_grad=False))
+    model.register_parameter("dst1", nn.Parameter(dst1, requires_grad=False))
     model.register_buffer("inv_freq", torch.zeros(3, dtype=torch.float32))
     shapes = {"q": (8, 6), "skip_me": (4, 4), "inv_freq": (3,), "fallback": (4, 4)}
 
@@ -382,10 +384,356 @@ def test_plan_loads_source_multi_dest_and_buffer_preservation(monkeypatch):
 
     # PlanLoadsSource.is_valid() detects parameter storage remapping (e.g. across sleep/wake).
     assert src.is_valid() is True
+    assert src._param_sigs
     for pname in list(src._param_sigs):
         src._param_sigs[pname] = (0, 0, (), (), torch.bfloat16, torch.device("cpu"))
         assert src.is_valid() is False
         break
+
+
+def _install_fake_vllm_reload(monkeypatch, plan_factory, active_flag):
+    class _FakeParamMeta:
+        def __init__(self, name, dtype, shape):
+            self.name = name
+            self.dtype = dtype
+            self.shape = shape
+
+    fake_reload = types.ModuleType("vllm.model_executor.model_loader.reload")
+    fake_reload.check_plannable = lambda m: None
+    fake_reload.plan_loads = lambda m, metas: plan_factory(m, metas)
+    fake_direct = types.ModuleType("vllm.model_executor.model_loader.reload.direct")
+    fake_direct.direct_reload_active = lambda m: active_flag["active"]
+    fake_wt_base = types.ModuleType("vllm.distributed.weight_transfer.base")
+    fake_wt_base.ParamMeta = _FakeParamMeta
+
+    for mod_name, mod in {
+        "vllm": types.ModuleType("vllm"),
+        "vllm.distributed": types.ModuleType("vllm.distributed"),
+        "vllm.distributed.weight_transfer": types.ModuleType("vllm.distributed.weight_transfer"),
+        "vllm.distributed.weight_transfer.base": fake_wt_base,
+        "vllm.model_executor": types.ModuleType("vllm.model_executor"),
+        "vllm.model_executor.model_loader": types.ModuleType("vllm.model_executor.model_loader"),
+        "vllm.model_executor.model_loader.reload": fake_reload,
+        "vllm.model_executor.model_loader.reload.direct": fake_direct,
+    }.items():
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+    sys.modules["vllm.model_executor.model_loader"].reload = fake_reload
+
+
+def test_plan_loads_source_refresh_rebinds_moved_storage_and_offsets(monkeypatch):
+    """PlanLoadsSource.refresh() atomically rebinds moved storages (including nonzero offsets,
+    buffers, tied aliases, cross-dtype views, and shared-storage [A|B] splits), drops the native
+    LoadPlan to avoid pinning old storages, and rejects layout changes or ambiguous/unbound views."""
+    import gc
+    import weakref
+
+    from verl.workers.rollout.vllm.utils import box_source as bs_mod
+
+    active = {"active": True}
+    plan_ref: list[weakref.ref] = []
+
+    model = nn.Module()
+    model.register_parameter("w13_weight", nn.Parameter(torch.zeros((2, 8, 6), dtype=torch.bfloat16)))
+    # Shared storage [A | B] where vLLM bake.py labels B's write with anchor "a".
+    shared_raw = torch.zeros(24, dtype=torch.bfloat16)
+    model.register_parameter("a", nn.Parameter(shared_raw[:12].view(2, 6)))
+    model.register_parameter("b", nn.Parameter(shared_raw[12:].view(2, 6)))
+    # Tied parameter alias + persistent buffer + cross-dtype (int32 storage viewed as uint8).
+    tied = nn.Parameter(torch.zeros((4, 4), dtype=torch.bfloat16))
+    model.register_parameter("embed", tied)
+    model.register_parameter("lm_head", tied)
+    model.register_buffer("scale_buf", torch.zeros((4,), dtype=torch.float32), persistent=True)
+    model.register_parameter("packed_i32", nn.Parameter(torch.zeros((2, 4), dtype=torch.int32), requires_grad=False))
+
+    class _FakeLoadPlan:
+        def __init__(self, m):
+            self.dests = {
+                "e0.gate": [(((0, 4), (0, 6)), m.w13_weight[0, :4, :])],
+                "e1.up": [(((0, 4), (0, 6)), m.w13_weight[1, 4:, :])],
+                "b_key": [(((0, 2), (0, 6)), m.b)],
+                "embed": [(((0, 4), (0, 4)), m.embed)],
+                "scale": [(((0, 4),), m.scale_buf)],
+                "packed": [(((0, 2), (0, 16)), m.packed_i32.view(torch.uint8))],
+            }
+            self.entries = {
+                # Deliberately label b_key's write with anchor "a" (matching vLLM bake.py:66).
+                "b_key": types.SimpleNamespace(writes=(types.SimpleNamespace(module="", tensor="a"),)),
+            }
+
+        def get_boxes(self, name):
+            return tuple(box for box, _ in self.dests[name])
+
+        def get_dest(self, name):
+            return list(self.dests[name])
+
+    def _make_plan(m, _metas):
+        p = _FakeLoadPlan(m)
+        plan_ref.append(weakref.ref(p))
+        return p
+
+    _install_fake_vllm_reload(monkeypatch, _make_plan, active)
+
+    shapes = {
+        "e0.gate": (4, 6),
+        "e1.up": (4, 6),
+        "b_key": (2, 6),
+        "embed": (4, 4),
+        "scale": (4,),
+        "packed": (2, 16),
+    }
+    src = bs_mod.PlanLoadsSource(model, shapes)
+    gc.collect()
+    assert plan_ref[0]() is None  # Native LoadPlan is not retained (does not pin old storages).
+    assert src.targets_version == 0
+    assert src.is_valid() is True
+    assert src.refresh() is True
+    assert src.targets_version == 0
+
+    # 1) Relocate w13_weight (vllm-ascend rectangular NZ MoE PWAL), move b off shared storage,
+    #    and relocate persistent buffer + cross-dtype packed param.
+    old_w13 = model.w13_weight.data
+    old_b = model.b.data
+    model.w13_weight.data = torch.zeros((2, 8, 6), dtype=torch.bfloat16)
+    model.b.data = torch.zeros((2, 6), dtype=torch.bfloat16)
+    model.scale_buf = torch.zeros((4,), dtype=torch.float32)
+    model.packed_i32.data = torch.zeros((2, 4), dtype=torch.int32)
+
+    assert src.is_valid() is False  # Pure predicate sees stale views before refresh.
+    assert src.targets_version == 0
+    assert src.refresh() is True
+    assert src.targets_version == 1
+    assert src.is_valid() is True
+    assert src.refresh() is True
+    assert src.targets_version == 1  # No-op refresh does not bump version.
+
+    src.plans["e0.gate"].targets[0].dst.fill_(3.0)
+    src.plans["e1.up"].targets[0].dst.fill_(7.0)
+    src.plans["b_key"].targets[0].dst.fill_(5.0)
+    src.plans["scale"].targets[0].dst.fill_(2.5)
+    src.plans["packed"].targets[0].dst.fill_(0x12)
+
+    assert torch.equal(model.w13_weight[0, :4, :], torch.full((4, 6), 3.0, dtype=torch.bfloat16))
+    assert torch.equal(model.w13_weight[1, 4:, :], torch.full((4, 6), 7.0, dtype=torch.bfloat16))
+    assert torch.equal(old_w13, torch.zeros_like(old_w13))  # Old storage untouched.
+    assert torch.equal(model.b, torch.full((2, 6), 5.0, dtype=torch.bfloat16))
+    assert torch.equal(model.a, torch.zeros((2, 6), dtype=torch.bfloat16))  # Anchor "a" untouched.
+    assert torch.equal(old_b, torch.zeros_like(old_b))
+    assert torch.equal(model.scale_buf, torch.full((4,), 2.5, dtype=torch.float32))
+    assert torch.equal(model.packed_i32.view(torch.uint8), torch.full((2, 16), 0x12, dtype=torch.uint8))
+
+    # 2) Relocate into a fused buffer with nonzero storage_offset and verify surrounding sentinels.
+    fused = torch.full((16 + 2 * 8 * 6 + 16,), -1.0, dtype=torch.bfloat16)
+    model.w13_weight.data = fused[16 : 16 + 2 * 8 * 6].view(2, 8, 6)
+    assert src.refresh() is True
+    assert src.targets_version == 2
+    src.plans["e0.gate"].targets[0].dst.fill_(9.0)
+    assert torch.equal(model.w13_weight[0, :4, :], torch.full((4, 6), 9.0, dtype=torch.bfloat16))
+    assert torch.equal(fused[:16], torch.full((16,), -1.0, dtype=torch.bfloat16))
+    assert torch.equal(fused[-16:], torch.full((16,), -1.0, dtype=torch.bfloat16))
+
+    # 3) Relocation that introduces partial overlap between previously independent owners must
+    #    invalidate atomically (matching vLLM reload/plan.py _overlaps()) without mutating state.
+    prev_b_target = src.plans["b_key"].targets[0]
+    prev_embed_target = src.plans["embed"].targets[0]
+    prev_sigs = dict(src._param_sigs)
+    partial_overlap = torch.zeros(24, dtype=torch.bfloat16)
+    model.b.data = partial_overlap[:12].view(2, 6)
+    model.embed.data = partial_overlap[8:24].view(4, 4)  # Overlaps elements [8, 12) with b.
+    assert src.refresh() is False
+    assert src.targets_version == 2
+    assert src.plans["b_key"].targets[0] is prev_b_target
+    assert src.plans["embed"].targets[0] is prev_embed_target
+    assert src._param_sigs == prev_sigs
+
+    # Disjoint fused-buffer slices for b and embed on the same storage remain valid.
+    disjoint_fused = torch.zeros(28, dtype=torch.bfloat16)
+    model.b.data = disjoint_fused[:12].view(2, 6)
+    model.embed.data = disjoint_fused[12:28].view(4, 4)
+    assert src.refresh() is True
+    assert src.targets_version == 3
+
+    # 4) Layout change or inactive direct reload invalidates atomically without bumping version.
+    prev_target = src.plans["e0.gate"].targets[0]
+    model.w13_weight.data = torch.zeros((2, 6, 8), dtype=torch.bfloat16)
+    assert src.refresh() is False
+    assert src.targets_version == 3
+    assert src.plans["e0.gate"].targets[0] is prev_target
+
+    model.w13_weight.data = fused[16 : 16 + 2 * 8 * 6].view(2, 8, 6)
+    active["active"] = False
+    assert src.refresh() is False
+    active["active"] = True
+
+    # 5) Unbound destination tensor and ambiguous overlapping owners must not stay refreshable.
+    standalone = torch.zeros((2, 2), dtype=torch.bfloat16)
+    unbound_model = nn.Module()
+    _install_fake_vllm_reload(
+        monkeypatch,
+        lambda m, _: types.SimpleNamespace(
+            get_boxes=lambda n: (((0, 2), (0, 2)),),
+            get_dest=lambda n: [(((0, 2), (0, 2)), standalone)],
+        ),
+        active,
+    )
+    unbound_src = bs_mod.PlanLoadsSource(unbound_model, {"x": (2, 2)})
+    assert unbound_src.is_valid() is False
+    assert unbound_src.refresh() is False
+
+    overlap_raw = torch.zeros(16, dtype=torch.bfloat16)
+    overlap_model = nn.Module()
+    overlap_model.register_parameter("p0", nn.Parameter(overlap_raw[:16].view(4, 4)))
+    overlap_model.register_parameter("p1", nn.Parameter(overlap_raw[8:16].view(2, 4)))
+    _install_fake_vllm_reload(
+        monkeypatch,
+        lambda m, _: types.SimpleNamespace(
+            get_boxes=lambda n: (((0, 2), (0, 4)),),
+            get_dest=lambda n: [(((0, 2), (0, 4)), m.p1)],
+        ),
+        active,
+    )
+    overlap_src = bs_mod.PlanLoadsSource(overlap_model, {"y": (2, 4)})
+    assert overlap_src.is_valid() is False
+    assert overlap_src.refresh() is False
+
+
+def test_puller_compiled_install_plans_recompile_on_targets_version_bump(monkeypatch):
+    """StreamPuller._compile_install_plans must recompile when BoxSource.targets_version bumps
+    while keeping ReadBatches cached, preventing stale-storage writes and stale coalescing."""
+    from verl.checkpoint_engine.sharded_p2p.puller import StreamPuller
+    from verl.checkpoint_engine.sharded_p2p.receiver import ShardedP2PWeightReceiver
+    from verl.workers.rollout.vllm.utils import box_source as bs_mod
+
+    active = {"active": True}
+    # Use 8x16 BF16 (256B = DEFAULT_ALIGN) so adjacent slices coalesce into 1 fast_copy.
+    shared = torch.zeros(2 * 8 * 16, dtype=torch.bfloat16)
+    model = nn.Module()
+    model.register_parameter("e0", nn.Parameter(shared[: 8 * 16].view(8, 16)))
+    model.register_parameter("e1", nn.Parameter(shared[8 * 16 :].view(8, 16)))
+
+    class _FakePlan:
+        def get_boxes(self, name):
+            return (((0, 8), (0, 16)),)
+
+        def get_dest(self, name):
+            return [(((0, 8), (0, 16)), getattr(model, name))]
+
+    _install_fake_vllm_reload(monkeypatch, lambda m, _: _FakePlan(), active)
+    src = bs_mod.PlanLoadsSource(model, {"e0": (8, 16), "e1": (8, 16)})
+
+    metas = [
+        HFShardMeta("e0", (8, 16), torch.bfloat16, (0, 0), (8, 16)),
+        HFShardMeta("e1", (8, 16), torch.bfloat16, (0, 0), (8, 16)),
+    ]
+    layout = build_slab_layout(metas, mode="canonical", align=256)
+
+    puller = StreamPuller(bucket_size=1 << 20, device="cpu", p2p_backend="auto")
+    puller._window_layouts = [(0, (layout,))]
+
+    def _run_round(val_e0: float, val_e1: float):
+        slab = _pack(
+            layout,
+            {
+                ("e0", (0, 0)): torch.full((8, 16), val_e0, dtype=torch.bfloat16),
+                ("e1", (0, 0)): torch.full((8, 16), val_e1, dtype=torch.bfloat16),
+            },
+        )
+        batches = puller._compile_batches(src, deterministic_order=False)
+        batch = batches[0][0]
+        recv_buf = torch.zeros(batch.total_bytes, dtype=torch.uint8)
+        for plan in batch.plans:
+            for dst_off, src_off, nbytes in plan.ranges:
+                recv_buf[dst_off : dst_off + nbytes].copy_(slab[src_off : src_off + nbytes])
+        installer = WeightInstaller(src, device="cpu", on_fallback=lambda _: None)
+        install_plans = puller._compile_install_plans(installer, src, batches)
+        assert install_plans is not None
+        installer.install_compiled_batch(recv_buf, install_plans[0][0], synchronize=True)
+        installer.finish()
+        return batches, install_plans
+
+    # Round 1: initial contiguous storage coalesces e0+e1 into 1 fast_copy and gets payload A.
+    old_shared = shared
+    batches1, plans1 = _run_round(1.0, 2.0)
+    assert len(plans1[0][0].fast_copies) == 1
+    assert torch.equal(model.e0, torch.full((8, 16), 1.0, dtype=torch.bfloat16))
+    assert torch.equal(model.e1, torch.full((8, 16), 2.0, dtype=torch.bfloat16))
+
+    # Round 2: relocate onto new contiguous storage -> ReadBatches reused, install plans recompiled.
+    shared2 = torch.zeros(2 * 8 * 16, dtype=torch.bfloat16)
+    model.e0.data = shared2[: 8 * 16].view(8, 16)
+    model.e1.data = shared2[8 * 16 :].view(8, 16)
+    assert src.refresh() is True
+    assert src.targets_version == 1
+    batches2, plans2 = _run_round(3.0, 4.0)
+    assert batches2 is batches1
+    assert plans2 is not plans1
+    assert len(plans2[0][0].fast_copies) == 1
+    assert torch.equal(model.e0, torch.full((8, 16), 3.0, dtype=torch.bfloat16))
+    assert torch.equal(model.e1, torch.full((8, 16), 4.0, dtype=torch.bfloat16))
+    # Old storage still holds payload A (proves no stale-storage write).
+    assert torch.equal(old_shared[: 8 * 16].view(8, 16), torch.full((8, 16), 1.0, dtype=torch.bfloat16))
+    assert torch.equal(old_shared[8 * 16 :].view(8, 16), torch.full((8, 16), 2.0, dtype=torch.bfloat16))
+
+    # Round 3: unchanged storage -> both ReadBatches and install plans reused.
+    assert src.refresh() is True
+    assert src.targets_version == 1
+    batches3, plans3 = _run_round(5.0, 6.0)
+    assert batches3 is batches1
+    assert plans3 is plans2
+    assert torch.equal(model.e0, torch.full((8, 16), 5.0, dtype=torch.bfloat16))
+    assert torch.equal(model.e1, torch.full((8, 16), 6.0, dtype=torch.bfloat16))
+
+    # Round 4: split e0 and e1 onto separate storages -> coalescing recomputes to 2 fast_copies.
+    model.e0.data = torch.zeros((8, 16), dtype=torch.bfloat16)
+    model.e1.data = torch.zeros((8, 16), dtype=torch.bfloat16)
+    assert src.refresh() is True
+    assert src.targets_version == 2
+    batches4, plans4 = _run_round(7.0, 8.0)
+    assert batches4 is batches1
+    assert plans4 is not plans3
+    assert len(plans4[0][0].fast_copies) == 2
+    assert torch.equal(model.e0, torch.full((8, 16), 7.0, dtype=torch.bfloat16))
+    assert torch.equal(model.e1, torch.full((8, 16), 8.0, dtype=torch.bfloat16))
+    assert torch.equal(shared2[: 8 * 16].view(8, 16), torch.full((8, 16), 5.0, dtype=torch.bfloat16))
+
+    # Verify ShardedP2PWeightReceiver.apply() calls refresh() instead of rebuilding on relocation.
+    make_calls = 0
+    invalidate_calls = 0
+
+    class _StubPuller:
+        def tensor_metas(self):
+            return {"e0": ((8, 16), torch.bfloat16), "e1": ((8, 16), torch.bfloat16)}
+
+        def invalidate_compiled_batches(self):
+            nonlocal invalidate_calls
+            invalidate_calls += 1
+
+        async def pull_stream(self, *, session_id, installer, box_source):
+            return {"version": box_source.targets_version}
+
+    receiver = ShardedP2PWeightReceiver()
+    receiver._puller = _StubPuller()
+
+    def _make_source(shapes, dtypes, prefer):
+        nonlocal make_calls
+        make_calls += 1
+        return bs_mod.PlanLoadsSource(model, shapes, dtypes=dtypes)
+
+    try:
+        m1 = receiver.apply(device="cpu", on_fallback=lambda _: None, make_box_source=_make_source)
+        assert make_calls == 1 and invalidate_calls == 1 and m1["version"] == 0
+
+        # Relocate storage: receiver refreshes in place without rebuilding source or read batches!
+        model.e0.data = torch.zeros((8, 16), dtype=torch.bfloat16)
+        m2 = receiver.apply(device="cpu", on_fallback=lambda _: None, make_box_source=_make_source)
+        assert make_calls == 1 and invalidate_calls == 1 and m2["version"] == 1
+
+        # Genuine shape change: receiver rebuilds source and invalidates read batches.
+        model.e0.data = torch.zeros((16, 8), dtype=torch.bfloat16)
+        m3 = receiver.apply(device="cpu", on_fallback=lambda _: None, make_box_source=_make_source)
+        assert make_calls == 2 and invalidate_calls == 2 and m3["version"] == 0
+    finally:
+        if receiver._loop is not None and not receiver._loop.is_closed():
+            receiver._loop.close()
 
 
 def test_installer_singleton_transpose_whole_no_aliasing_and_1byte_copy():
