@@ -17,8 +17,9 @@
 :func:`quantize_nvfp4` follows the arithmetic of the CUDA NVFP4 quantization kernel the
 inference engines share (vLLM ``scaled_fp4_quant``, which vLLM's online NVFP4 methods use):
 16-element blocks, an E4M3 block scale ``global_scale * amax / 6`` and round-to-nearest-even
-E2M1 values. The kernel computes reciprocals with ``rcp.approx.ftz.f32``, so this Triton
-kernel does too; a GPU test checks it bitwise against vLLM.
+E2M1 values. On CUDA the kernel uses ``rcp.approx.ftz.f32`` and a GPU test checks
+it bitwise against vLLM. The experimental gfx942 path uses its native reciprocal
+with explicit flush-to-zero; cross-device bitwise parity is not assumed.
 
 :func:`fake_quantize_nvfp4` returns the dequantized values of the same weight quantization, and
 :func:`fake_quantize_nvfp4_per_token` those of FlashInfer's per-token activation quantization
@@ -33,6 +34,7 @@ import os
 import torch
 import triton
 import triton.language as tl
+from triton.language.target_info import is_hip_cdna3
 
 __all__ = ["fake_quantize_nvfp4", "fake_quantize_nvfp4_per_token", "nvfp4_global_scale", "quantize_nvfp4"]
 
@@ -58,7 +60,19 @@ def _fp4_quant_fast_math() -> bool:
 
 
 @triton.jit
+def _flush_subnormal_f32(x):
+    # Flush denormals to signed zero, preserving the sign bit, infinities and NaNs.
+    bits = x.to(tl.uint32, bitcast=True)
+    return tl.where((bits & 0x7F800000) == 0, bits & 0x80000000, bits).to(tl.float32, bitcast=True)
+
+
+@triton.jit
 def _rcp_approx(x):
+    if is_hip_cdna3():
+        result = tl.inline_asm_elementwise(
+            "v_rcp_f32 $0, $1", "=v,v", [_flush_subnormal_f32(x)], dtype=tl.float32, is_pure=True, pack=1
+        )
+        return _flush_subnormal_f32(result)
     return tl.inline_asm_elementwise("rcp.approx.ftz.f32 $0, $1;", "=f,f", [x], dtype=tl.float32, is_pure=True, pack=1)
 
 
@@ -202,9 +216,16 @@ def _fake_quantize_nvfp4_kernel(
 
     amax = tl.max(tl.abs(x), axis=2)
     _, scale, out_scale = _block_scales(amax, tl.zeros_like(amax) + encode[:, None], FAST_MATH)
-    values = _e2m1_value(_e2m1_code(x * out_scale[:, :, None]))
-    out = values * (scale * decode[:, None])[:, :, None]
-    tl.store(out_ptr + offsets, out.to(out_ptr.dtype.element_ty), mask=mask)
+    codes = _e2m1_code(x * out_scale[:, :, None])
+    values = _e2m1_value(codes)
+    out = (values * (scale * decode[:, None])[:, :, None]).to(out_ptr.dtype.element_ty)
+    if is_hip_cdna3() and not PER_TOKEN:
+        # On gfx942 floating negation can lose the sign of E2M1 code 8. Match
+        # unpacking the weight bytes, including -0 in both BF16 and FP16.
+        bits = out.to(tl.uint16, bitcast=True)
+        bits = tl.where((codes == 8) & (bits == 0), 0x8000, bits)
+        out = bits.to(tl.uint16).to(out_ptr.dtype.element_ty, bitcast=True)
+    tl.store(out_ptr + offsets, out, mask=mask)
 
 
 def _check_input(x: torch.Tensor, what: str) -> None:
