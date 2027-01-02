@@ -73,6 +73,7 @@ def test_export_kernel_matches_compressed_tensors_bitwise(preset, shape):
     [
         ("MXFP8", "weight_scale", (127, 127, 128, 129)),
         ("MXFP4", "weight_scale", (134, 134, 134, 135)),
+        ("MXFP4A16", "weight_scale", (134, 134, 134, 135)),
     ],
 )
 def test_mx_export_kernel_uses_deepseek_rounding(preset, scale_name, expected_scale_bytes):
@@ -116,7 +117,7 @@ def test_nvfp4_export_keeps_compressed_tensors_path(monkeypatch):
     assert actual is expected
 
 
-@pytest.mark.parametrize("preset", ["FP8_BLOCK", "MXFP8", "MXFP4"])
+@pytest.mark.parametrize("preset", ["FP8_BLOCK", "MXFP8", "MXFP4", "MXFP4A16"])
 @pytest.mark.parametrize(
     ("projection", "shape"),
     [
@@ -160,7 +161,7 @@ def test_packed_experts_use_one_group_quant_call_and_match_per_expert(monkeypatc
         assert torch.equal(actual[key].view(torch.uint8), expected[key].view(torch.uint8))
 
 
-@pytest.mark.parametrize("preset", ["FP8_BLOCK", "MXFP8", "MXFP4"])
+@pytest.mark.parametrize("preset", ["FP8_BLOCK", "MXFP8", "MXFP4", "MXFP4A16"])
 @pytest.mark.parametrize(
     "name",
     [
@@ -232,3 +233,23 @@ def test_fp8_export_rejects_unaligned_weight_shape():
 
     with pytest.raises(ValueError, match="not divisible by block_shape"):
         _compress_weight(weight, scheme)
+
+
+def test_mxfp4_w4a16_fp32_master_export_preserves_sub_bf16_ulp_midpoints():
+    config = build_compressed_tensors_config(
+        linear=None, moe="MXFP4", moe_activation="bf16", ignore=[], config_file=None
+    )
+    quantizer = CompressedTensorsWeightQuantizer(config)
+    # 1.25 is an exact E2M1 midpoint between 1.0 and 1.5 under unit scale (amax=4.0 -> E8M0 scale=1.0).
+    # Adding +2^-10 in FP32 crosses 1.25 -> 1.5, whereas narrowing to BF16 first rounds back to 1.25 -> 1.0.
+    row = torch.zeros(32, device=DEVICE_NAME, dtype=torch.float32)
+    row[0] = 4.0
+    row[1] = 1.25 + 2.0**-10
+    fp32_weight = row.unsqueeze(0).expand(4, -1).contiguous()
+    bf16_weight = fp32_weight.to(torch.bfloat16)
+
+    name = "model.layers.0.mlp.experts.0.gate_proj.weight"
+    from_fp32 = dict(quantizer([(name, fp32_weight)]))
+    from_bf16 = dict(quantizer([(name, bf16_weight)]))
+    packed_key = "model.layers.0.mlp.experts.0.gate_proj.weight_packed"
+    assert not torch.equal(from_fp32[packed_key], from_bf16[packed_key])
