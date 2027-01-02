@@ -15,6 +15,7 @@
 Test the MultiTurnSFTDataset implementation
 """
 
+import copy
 import os
 from io import BytesIO
 from pathlib import Path
@@ -532,3 +533,178 @@ def test_multiturn_sft_vlm_dataloader_on_cpu(model_path, vlm_data_file):
             f"pixel_values: {pixel_values.shape} should have shape "
             f"({num_patches}, 3 * {temporal_patch_size} * {patch_size} * {patch_size})"
         )
+
+
+@pytest.mark.parametrize(
+    "model, case",
+    [
+        ("Qwen2.5-0.5B", "thinking_suffix"),
+        ("Qwen2.5-0.5B", "assistant_first"),
+        ("Qwen2.5-0.5B", "standalone_header"),
+        ("Qwen2.5-0.5B", "partial_header"),
+        ("Qwen2.5-0.5B", "role_whitespace"),
+        ("Qwen2.5-0.5B", "split_separator"),
+        ("Qwen2.5-0.5B", "mixed_separator"),
+        ("Qwen2.5-0.5B", "trim_mixed_separator"),
+        ("Qwen2.5-0.5B", "normalized_separator"),
+        ("Qwen2.5-0.5B", "rejected_separator_probe"),
+        ("Qwen2.5-0.5B", "role_blank_line"),
+        ("Qwen2.5-0.5B", "trim_newlines"),
+        ("Qwen2.5-0.5B", "literal_newlines"),
+        ("Qwen2.5-0.5B", "literal_whitespace"),
+        ("Qwen2.5-0.5B", "literal_thinking"),
+        ("Qwen2.5-0.5B", "literal_suffix"),
+        ("Qwen2.5-0.5B", "requires_metadata"),
+        ("Qwen2.5-0.5B", "json_metadata"),
+        ("Qwen2.5-0.5B", "required_answer_tag"),
+        ("Qwen2.5-0.5B", "conditional_header"),
+        ("Qwen2.5-0.5B", "literal_role"),
+        ("Qwen2.5-0.5B", "implicit_system"),
+        ("Qwen3-0.6B", "thinking_disabled"),
+    ],
+)
+def test_multiturn_sft_assistant_loss_mask(tmp_path: Path, model: str, case: str):
+    """Only answers and turn endings should be supervised, including one-token answers."""
+    tokenizer = copy.deepcopy(hf_tokenizer(f"{custom_model_prefix}/Qwen/{model}"))
+    config = {"max_length": 512, "pad_mode": "no_padding"}
+    if case == "thinking_disabled":
+        config.update(apply_chat_template_kwargs={"enable_thinking": False}, ignore_input_ids_mismatch=True)
+    elif case != "implicit_system":
+        # Model the DeepSeek BOS and extra generation suffix, or a TinyLlama-style
+        # role marker that differs when rendered in isolation.
+        bos = "<|endoftext|>" if case == "assistant_first" else ""
+        prompt = "<|assistant|>\n thinking\n"
+        header = (" " if case == "standalone_header" else "") + "<|assistant|>\n"
+        content = "{{ message.content }}"
+        if case == "partial_header":
+            content = "{{ message.content | trim }}"
+            prompt, header = "<|im_start|>assistant\n thinking\n", "<|im_start|> assistant\n"
+        elif case == "role_whitespace":
+            prompt, header = "<|im_start|>assistant\n", "<|im_start|>assistant \n"
+        elif case == "split_separator":
+            # Qwen2.5 encodes this separator as two tokens, " \t" and " \n".
+            prompt, header = "<|im_start|>assistant\n", "<|im_start|>assistant \t \n"
+        elif case == "mixed_separator":
+            prompt = "<|im_start|>assistant\n"
+            header = "<|im_start|>assistant \t {{ '' if message.content.startswith('\\n') else '\\n' }}"
+        elif case == "trim_mixed_separator":
+            prompt, header = "<|im_start|>assistant\n", "<|im_start|>assistant \t \n"
+            content = "{{ message.content | trim }}"
+        elif case in ("normalized_separator", "rejected_separator_probe"):
+            prompt = "<|im_start|>assistant\n"
+            header = "<|im_start|>assistant \t{{ '' if message.content.startswith(' ') else ' \\n' }}"
+            if case == "normalized_separator":
+                content = "{{ message.content.replace('  ', ' ') }}"
+            else:
+                # Only the probe with an extra space fails.
+                reject = "{% if message.content.startswith('  ') %}{{ message.content.index('!') }}{% endif %}"
+                content = reject + content
+        elif case in ("role_blank_line", "trim_newlines"):
+            prompt, header = "<|im_start|>assistant\n", "<|im_start|>assistant\n\n"
+            content = "{{ message.content | trim }}"
+        elif case == "literal_newlines":
+            prompt = "<|im_start|>assistant\n"
+            header = "<|im_start|>assistant{% if not message.content.startswith('\\n') %}\n\n{% endif %}"
+        elif case == "literal_whitespace":
+            prompt = "<|im_start|>assistant\n"
+            header = "<|im_start|>assistant{% if not message.content.startswith(' ') %} \n{% endif %}"
+        elif case == "conditional_header":
+            prompt = "<|im_start|>assistant\n"
+            header = "<|im_start|>{% if enable_thinking %}assistant\n{% endif %}"
+        elif case == "literal_role":
+            prompt = "<|im_start|>assistant\n"
+            header = "<|im_start|>{% if not message.content.startswith(' ') %} assistant\n{% endif %}"
+        elif case == "requires_metadata":
+            prompt = "<|im_start|>assistant\n"
+            header = (
+                "{% if message.reasoning_content is not defined %}{{ raise_exception('missing field') }}{% endif %}"
+                "<|im_start|>assistant\n"
+            )
+        elif case == "json_metadata":
+            prompt = "<|im_start|>assistant\n"
+            header = "{% set _ = message.reasoning_content | tojson %}" + prompt
+        elif case == "required_answer_tag":
+            prompt = "<|im_start|>assistant\n"
+            header = "{% set _ = message.content.index('<answer>') %}" + prompt
+        elif case == "literal_suffix":
+            prompt, header = "<|im_start|>assistant\n<think>\n", "<|im_start|>assistant\n"
+        elif case == "literal_thinking":
+            config.update(enable_thinking_default=False)
+            prompt = "<|im_start|>assistant\n<think>\n"
+            header = "<|im_start|>assistant\n{% if enable_thinking is not false %} <think>\n{% endif %}"
+        tokenizer.chat_template = (
+            bos + "{% for message in messages %}"
+            "{% if message.role == 'user' %}<|im_start|>user\n{{ message.content }}<|im_end|>\n"
+            "{% elif message.role == 'assistant' %}" + header + content + "<|im_end|>\n"
+            "{% endif %}{% endfor %}"
+            "{% if add_generation_prompt %}" + prompt + "{% endif %}"
+        )
+
+    messages = [
+        {"role": "user", "content": "Choose."},
+        {"role": "assistant", "content": "B"},
+        {"role": "user", "content": "Sure?"},
+        {"role": "assistant", "content": "Yes."},
+        {"role": "user", "content": "Result?"},
+        {"role": "assistant", "content": "#### 72"},
+    ]
+    if case in ("requires_metadata", "json_metadata"):
+        for message in messages:
+            message["reasoning_content"] = "Test"
+    elif case == "required_answer_tag":
+        for message in messages:
+            if message["role"] == "assistant":
+                message["content"] = f"<answer>{message['content']}</answer>"
+    elif case in ("normalized_separator", "rejected_separator_probe"):
+        # The final separator token belongs to the answer, even when that is the whole answer.
+        messages[1]["content"] = " \nB"
+        messages[3]["content"] = " \n"
+    elif case == "literal_role":
+        messages[1]["content"] = " assistant"
+    elif case == "literal_whitespace":
+        # The rendered turn is identical to role_whitespace, but the whitespace belongs to the answer.
+        messages[1]["content"] = " \nB"
+    elif case == "role_blank_line":
+        messages[1]["content"] = " assistant "
+    elif case == "trim_newlines":
+        messages[1]["content"] = "\nB"
+        messages[3]["content"] = "Yes.\n"
+    elif case == "literal_newlines":
+        messages[1]["content"] = "\n\nB"
+    elif case in ("mixed_separator", "trim_mixed_separator"):
+        # Identical rendered turns. Only the first answer in mixed_separator owns the newline.
+        messages[1]["content"] = "\nB"
+        messages[3]["content"] = "B"
+    elif case == "partial_header":
+        messages[1]["content"] = " B "
+    elif case == "literal_suffix":
+        messages[1]["content"] = "<think>\nB"
+    elif case == "literal_thinking":
+        messages[1]["content"] = " <think>\nB"
+    if case in ("assistant_first", "implicit_system"):
+        messages = messages[1:]
+    data_file = tmp_path / "turns.parquet"
+    data = {"messages": [messages]}
+    if case == "conditional_header":
+        data["enable_thinking"] = [True]
+    pd.DataFrame(data).to_parquet(data_file)
+    dataset = MultiTurnSFTDataset(parquet_files=str(data_file), tokenizer=tokenizer, config=config)
+    item = dataset[0]
+    supervised = tokenizer.decode(item["input_ids"][item["loss_mask"] == 1])
+    trimmed = case in ("partial_header", "role_blank_line", "trim_newlines", "trim_mixed_separator")
+    expected = "".join(
+        (m["content"].strip() if trimmed else m["content"]) + "<|im_end|>\n"
+        for m in messages
+        if m["role"] == "assistant"
+    )
+    if case == "mixed_separator":
+        # Keep the inseparable " \n" token, but not the preceding template-only " \t".
+        expected = " " + expected
+    assert supervised == expected
+    if case == "json_metadata":
+        # Only synthetic probes may fail without aborting a sample.
+        with pytest.raises(TypeError):
+            dataset._process_single_message(1, {"role": "assistant", "content": "B"}, messages)
+    elif case == "required_answer_tag":
+        with pytest.raises(ValueError, match="substring not found"):
+            dataset._process_single_message(1, {"role": "assistant", "content": "B"}, messages)
