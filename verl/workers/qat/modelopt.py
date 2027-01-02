@@ -16,6 +16,7 @@
 """ModelOpt fake quantization and Megatron QAT workflow helpers."""
 
 import copy
+from contextlib import contextmanager
 
 import modelopt.torch.quantization as mtq
 import torch
@@ -28,6 +29,8 @@ from modelopt.torch.quantization.nn.modules.tensor_quantizer import (
     is_registered_quant_backend,
     register_quant_backend,
 )
+
+from verl.workers.qat.nvfp4_cache import NVFP4WeightCache
 
 _FP8_BLOCK_BACKEND = "verl_fp8_block"
 _MXFP8_BACKEND = "verl_mxfp8"
@@ -133,13 +136,43 @@ class _Nvfp4FakeQuant(torch.autograd.Function):
         return grad, None
 
 
-def _nvfp4_weight_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
+def _nvfp4_weight_qdq(inputs: torch.Tensor) -> torch.Tensor:
     # One global scale per expert matrix, as the export computes it; the fused linear_fc1
     # holds gate_proj and up_proj, which the export gives one shared scale.
     if inputs.ndim > 2:
         # TEGroupedLinear stores one expert matrix per leading entry.
         return torch.stack([_Nvfp4FakeQuant.apply(weight, False) for weight in inputs], dim=0)
     return _Nvfp4FakeQuant.apply(inputs, False)
+
+
+@contextmanager
+def cache_nvfp4_weights(chunks: list[nn.Module]):
+    """Reuse weight QDQ only while parameters are fixed, including checkpoint recomputation."""
+    cache = NVFP4WeightCache(chunks)
+    owners = []
+    try:
+        for chunk in chunks:
+            for module in chunk.modules():
+                if not isinstance(module, TensorQuantizer) or module.backend != _NVFP4_WEIGHT_BACKEND:
+                    continue
+                # Don't replace an existing cache (including an outer scope).
+                if module._quantizer_cache is None:
+                    module._quantizer_cache = cache
+                    owners.append(module)
+        yield cache
+    finally:
+        for module in owners:
+            if module._quantizer_cache is cache:
+                module._quantizer_cache = None
+        cache.clear()
+
+
+def _nvfp4_weight_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
+    cache = getattr(quantizer, "_quantizer_cache", None)
+    # A forward hook may modify its output in place. Do not expose cached storage to it.
+    if not isinstance(cache, NVFP4WeightCache) or quantizer._forward_hooks or nn.modules.module._global_forward_hooks:
+        return _nvfp4_weight_qdq(inputs)
+    return cache.quantize(inputs, _nvfp4_weight_qdq)
 
 
 def _nvfp4_input_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:

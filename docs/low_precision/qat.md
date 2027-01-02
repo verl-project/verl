@@ -195,6 +195,10 @@ Its `ignore_patterns` use Megatron module names and `fnmatch` syntax. Keep them 
 [NVFP4 training](nvfp4.md) uses, with the same requirements and expert tensor
 parallel size 1.
 
+On ROCm gfx942, the trainer's NVFP4 kernels use the native AMD reciprocal with
+flush-to-zero. This does not enable NVFP4 rollout on ROCm or guarantee bitwise
+agreement with CUDA. The FlashInfer comparison below applies to CUDA.
+
 - Weights: E2M1 values in groups of 16 with E4M3 scales and one global scale per expert matrix; `gate_proj`
   and `up_proj` share one. Fake quantization and the trainer-side export run the same kernel, so the rollout
   gets the weights training used.
@@ -202,6 +206,12 @@ parallel size 1.
   quantization matches FlashInfer's per-token quantization bitwise, including
   `FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH`; set it the same way for the trainer and the rollout. The rollout
   quantizes the `down_proj` input inside the fused kernel, so that input matches only approximately.
+
+With Megatron DDP, `actor_rollout_ref.actor.megatron.qat.cache_weight_quantization=true`
+reuses dequantized expert weights across microbatches and recomputation in one
+training schedule. It defaults to `false`. Budget two bytes per cached BF16/FP16
+element. Weights must remain fixed until the cache is cleared before the optimizer
+step. With a single microbatch and no recomputation there is no reuse.
 
 ### Engine notes
 
