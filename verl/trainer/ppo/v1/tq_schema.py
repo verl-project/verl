@@ -56,8 +56,17 @@ def parse_trajectory_key(key: str) -> tuple[str, int, int] | None:
     return parts[0], int(parts[1]), int(parts[2])
 
 
-def prompt_tag(status: str, global_steps: int) -> dict:
-    return {"is_prompt": True, "status": status, "global_steps": global_steps}
+def prompt_tag(status: str, global_steps: int, rollout_n: int | None = None) -> dict:
+    tag = {"is_prompt": True, "status": status, "global_steps": global_steps}
+    if rollout_n is not None:
+        tag["rollout_n"] = int(rollout_n)
+    return tag
+
+
+def prompt_rollout_n(tag: dict, default: int | None = None) -> int | None:
+    """Return the persisted per-prompt ``rollout_n`` from a prompt tag, falling back to ``default``."""
+    value = tag.get("rollout_n")
+    return default if value is None else int(value)
 
 
 def prompt_status_tag(status: str) -> dict:
