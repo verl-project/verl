@@ -70,6 +70,7 @@ from ..utils import (
     pad_packed_inputs,
     postprocess_batch_func,
     prepare_micro_batches,
+    reduce_global_batch_counts,
 )
 
 
@@ -401,12 +402,12 @@ class TorchTitanEngine(BaseEngine):
         """Perform forward and optionally backward pass on a batch."""
         tu.assign_non_tensor(data, sp_size=self.engine_config.tensor_parallel_size)
 
-        # Compute num_tokens in global batch for loss normalization
-        batch_num_tokens = data["loss_mask"].sum().to(get_device_id())
+        # Compute global valid token and sequence counts for loss normalization
         dp_group = self.get_data_parallel_group()
-        if dp_group is not None:
-            torch.distributed.all_reduce(batch_num_tokens, op=torch.distributed.ReduceOp.SUM, group=dp_group)
-        tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens.item())
+        batch_num_tokens, global_batch_size = reduce_global_batch_counts(
+            data["loss_mask"], device=get_device_id(), dp_group=dp_group, all_reduce=dp_group is not None
+        )
+        tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens, global_batch_size=global_batch_size)
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
 
         micro_batches, indices = prepare_micro_batches(
