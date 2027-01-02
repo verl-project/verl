@@ -24,6 +24,8 @@ from verl.trainer.ppo.core_algos import (
     compute_gae_advantage_return,
     compute_grpo_outcome_advantage,
     compute_grpo_vectorized_outcome_advantage,
+    compute_multi_turn_optimal_token_baseline_advantage,
+    compute_optimal_token_baseline_advantage,
     compute_rloo_outcome_advantage,
     compute_rloo_vectorized_outcome_advantage,
     get_adv_estimator_fn,
@@ -379,6 +381,53 @@ def test_kl_penalty_k3_plus_uses_k2_gradient():
     (grad_k2,) = torch.autograd.grad(out_k2, logprob_k2)
 
     assert torch.allclose(grad_plus, grad_k2)
+
+
+@pytest.mark.parametrize("reward_dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_optimal_token_baseline_half_precision_and_clamped_weights(reward_dtype):
+    """OTB estimators accept fp32 sum_pi_squared with half-precision rewards/logprobs and clamp w_t >= 0."""
+    token_level_rewards = torch.zeros((4, 6), dtype=reward_dtype)
+    token_level_rewards[0, -1] = 1.0
+    token_level_rewards[1, -1] = 1.0
+    response_mask = torch.ones((4, 6), dtype=reward_dtype)
+    index = np.array(["p0", "p0", "p0", "p0"], dtype=object)
+
+    # Case 1: all trajectories have slightly negative un-clamped w_t (-0.006) from mixed-precision rounding.
+    # Clamping w_t >= 0 forces zero baselines (without clamping, negative weights cancel to baseline ~= 0.5).
+    old_log_probs = torch.zeros((4, 6), dtype=reward_dtype)
+    sum_pi_squared = torch.full((4, 6), 0.994, dtype=torch.float32)
+
+    for fn in (compute_optimal_token_baseline_advantage, compute_multi_turn_optimal_token_baseline_advantage):
+        adv, ret = fn(
+            token_level_rewards=token_level_rewards,
+            response_mask=response_mask,
+            index=index,
+            old_log_probs=old_log_probs,
+            sum_pi_squared=sum_pi_squared,
+        )
+        assert adv.dtype == reward_dtype
+        assert ret.dtype == reward_dtype
+        assert torch.isfinite(adv).all()
+        baselines = ret - adv
+        torch.testing.assert_close(baselines, torch.zeros_like(baselines), atol=0.0, rtol=0.0)
+
+    # Case 2: mix positive-weight trajectories (reward=1, w_t=0.5) with negative-rounding ones (reward=0, w_t=-0.006).
+    # Clamping zeroes the negative trajectories so the group baseline stays exact at 1.0 (not > 1.0).
+    mixed_log_probs = old_log_probs.clone()
+    mixed_log_probs[:2] = torch.log(torch.tensor(0.5, dtype=torch.float32)).to(reward_dtype)
+    mixed_sum_pi_sq = sum_pi_squared.clone()
+    mixed_sum_pi_sq[:2] = 0.5
+
+    for fn in (compute_optimal_token_baseline_advantage, compute_multi_turn_optimal_token_baseline_advantage):
+        adv, ret = fn(
+            token_level_rewards=token_level_rewards,
+            response_mask=response_mask,
+            index=index,
+            old_log_probs=mixed_log_probs,
+            sum_pi_squared=mixed_sum_pi_sq,
+        )
+        baselines = ret - adv
+        torch.testing.assert_close(baselines, torch.ones_like(baselines), atol=1e-2, rtol=1e-2)
 
 
 if __name__ == "__main__":

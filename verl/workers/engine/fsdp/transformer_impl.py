@@ -1405,8 +1405,8 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
             if not distillation_only:
                 # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
-                # entropy and the score centering hook reuse the logits in their backward
-                inplace_backward = not (calculate_entropy or score_centering)
+                # entropy, sum_pi_squared, and the score centering hook reuse the logits in their backward
+                inplace_backward = not (calculate_entropy or calculate_sum_pi_squared or score_centering)
                 log_probs = logprobs_from_logits(
                     logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
                     labels=input_ids_rmpad_rolled,
