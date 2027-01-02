@@ -13,11 +13,15 @@
 # limitations under the License.
 
 import asyncio
+import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
+import ray
 import torch
 from omegaconf import OmegaConf
+from ray.exceptions import ActorUnavailableError, OutOfMemoryError
 from tensordict import TensorDict
 
 import verl.trainer.ppo.v1.agent_loop_tq as agent_loop_tq
@@ -49,6 +53,107 @@ def test_manager_rotates_workers_across_small_refills(monkeypatch):
     manager.generate_sequences(TensorDict({"index": torch.tensor([10, 11, 12])}, batch_size=[3]))
 
     assert dispatched == [(0, [0]), (1, [1]), (2, [2]), (0, [3]), (1, [10]), (2, [11]), (0, [12])]
+
+
+@pytest.fixture(scope="module")
+def ray_session():
+    ray.init(ignore_reinit_error=True)
+    yield
+    ray.shutdown()
+
+
+@ray.remote(num_cpus=0)
+class _IdleWorker:
+    async def ping(self):
+        return True
+
+    async def generate_sequences(self, chunk):
+        return None
+
+
+def test_check_workers_raises_only_after_a_worker_dies(ray_session):
+    manager = object.__new__(AgentLoopManagerTQ)
+    manager._worker_pings = {}
+    manager.agent_loop_workers = [_IdleWorker.remote() for _ in range(2)]
+    ray.get([worker.ping.remote() for worker in manager.agent_loop_workers])
+
+    for _ in range(20):
+        manager.check_workers()
+        time.sleep(0.01)
+
+    ray.kill(manager.agent_loop_workers[1])
+    with pytest.raises(RuntimeError, match="Rollout worker 1 of 2 died"):
+        for _ in range(300):
+            manager.check_workers()
+            time.sleep(0.1)
+
+
+def test_generate_sequences_names_the_dead_worker(ray_session):
+    manager = object.__new__(AgentLoopManagerTQ)
+    manager._next_worker = 0
+    manager.agent_loop_workers = [_IdleWorker.remote() for _ in range(2)]
+    ray.get([worker.ping.remote() for worker in manager.agent_loop_workers])
+    prompts = TensorDict({"index": torch.tensor([0, 1])}, batch_size=[2])
+    manager.generate_sequences(prompts)
+
+    ray.kill(manager.agent_loop_workers[1])
+    with pytest.raises(RuntimeError, match="Rollout worker 1 of 2 died"):
+        for _ in range(300):
+            manager.generate_sequences(prompts)
+            time.sleep(0.1)
+
+
+@ray.remote(num_cpus=0)
+class _StuckWorker:
+    async def ping(self):
+        return True
+
+    async def generate_sequences(self, chunk):
+        await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize("stuck", [0, 1])
+def test_generate_sequences_names_the_dead_worker_while_another_is_stuck(ray_session, stuck):
+    dead = 1 - stuck
+    manager = object.__new__(AgentLoopManagerTQ)
+    manager._next_worker = stuck  # dispatch to the stuck worker first
+    manager.agent_loop_workers = [_StuckWorker.remote() for _ in range(2)]
+    ray.get([worker.ping.remote() for worker in manager.agent_loop_workers])
+    ray.kill(manager.agent_loop_workers[dead])
+    prompts = TensorDict({"index": torch.tensor([0, 1])}, batch_size=[2])
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        dispatch = pool.submit(manager.generate_sequences, prompts)
+        try:
+            with pytest.raises(RuntimeError, match=f"Rollout worker {dead} of 2 died"):
+                dispatch.result(timeout=30)
+        finally:
+            ray.kill(manager.agent_loop_workers[stuck])  # unblocks the dispatch thread if it is still waiting
+
+
+def _manager_with_failing_ping(monkeypatch, error):
+    def fail(_ref):
+        raise error
+
+    manager = object.__new__(AgentLoopManagerTQ)
+    manager._worker_pings = {}
+    manager.agent_loop_workers = [SimpleNamespace(__ray_ready__=SimpleNamespace(remote=object))]
+    monkeypatch.setattr(agent_loop_tq.ray, "wait", lambda refs, timeout: (refs, []))
+    monkeypatch.setattr(agent_loop_tq.ray, "get", fail)
+    return manager
+
+
+def test_check_workers_reports_a_memory_monitor_kill(monkeypatch):
+    manager = _manager_with_failing_ping(monkeypatch, OutOfMemoryError("node running low on memory"))
+    manager.check_workers()
+    with pytest.raises(RuntimeError, match="Rollout worker 0 of 1 died.*low on memory"):
+        manager.check_workers()
+
+
+def test_check_workers_keeps_waiting_on_an_unavailable_worker(monkeypatch):
+    manager = _manager_with_failing_ping(monkeypatch, ActorUnavailableError("connection lost", b"0" * 16))
+    for _ in range(4):
+        manager.check_workers()
 
 
 def test_settle_session_tasks_waits_for_siblings_after_failure():

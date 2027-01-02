@@ -313,6 +313,45 @@ def test_sync_request_failure_propagates_and_next_sample_succeeds():
     asyncio.run(run())
 
 
+def _dead_worker_manager():
+    def check_workers():
+        raise RuntimeError("Rollout worker 1 of 2 died")
+
+    return SimpleNamespace(check_workers=check_workers)
+
+
+def test_sync_sample_raises_instead_of_waiting_on_a_dead_worker():
+    async def run():
+        actor = _sync_sample_stub()
+        actor.agent_loop_manager = _dead_worker_manager()
+        actor._refill_exact = lambda count: count
+        actor._poll_and_evict = lambda _g, _p: ({"p0"}, {}, 0, 0)
+        with pytest.raises(RuntimeError, match="Rollout worker 1 of 2 died"):
+            await asyncio.wait_for(actor.sample(global_steps=1, batch_size=2), timeout=1)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("partition_id", ["train", "val"])
+def test_async_sample_raises_instead_of_waiting_on_a_dead_worker(monkeypatch, partition_id):
+    async def run():
+        actor = _async_stub()
+        actor._init_replay_state(
+            max_off_policy_threshold=8, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=0.01
+        )
+        actor._coordinator_exit_delay_s = 0.01
+        actor.agent_loop_manager = _dead_worker_manager()
+        actor.poll_once = lambda _g, _p, _t: (set(), {}, False)
+        exited = asyncio.Event()
+        monkeypatch.setattr(streaming_module.ray.actor, "exit_actor", exited.set)
+
+        with pytest.raises(RuntimeError, match="Rollout worker 1 of 2 died"):
+            await asyncio.wait_for(actor.sample(1, 2, partition_id), timeout=1)
+        await asyncio.wait_for(exited.wait(), timeout=1)
+
+    asyncio.run(run())
+
+
 def test_coordinator_failure_fails_pending_sample_before_terminating_actor(monkeypatch):
     async def run():
         actor = _async_stub()

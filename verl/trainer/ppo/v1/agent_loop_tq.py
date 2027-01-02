@@ -24,6 +24,7 @@ from typing import Any
 import ray
 import torch
 import transfer_queue as tq
+from ray.exceptions import ActorUnavailableError, OutOfMemoryError, RayActorError, RayError
 from tensordict import NonTensorData, NonTensorStack, TensorDict
 
 from verl.experimental.agent_loop import (
@@ -294,6 +295,8 @@ class AgentLoopManagerTQ(AgentLoopManager):
         self.agent_loop_workers_class = AgentLoopWorkerTQ
         # Streaming refills dispatch a few prompts at a time, so rotate the first worker across calls.
         self._next_worker = 0
+        # Outstanding liveness ping per worker index, see ``check_workers``.
+        self._worker_pings: dict[int, ray.ObjectRef] = {}
         super().__init__(*args, **kwargs)
 
     @classmethod
@@ -316,9 +319,50 @@ class AgentLoopManagerTQ(AgentLoopManager):
         chunks = prompts.chunk(num_workers)
         start = self._next_worker
         self._next_worker = (start + len(chunks)) % num_workers
-        ray.get(
-            [
-                self.agent_loop_workers[(start + i) % num_workers].generate_sequences.remote(chunk)
-                for i, chunk in enumerate(chunks)
-            ]
+        refs = [
+            self.agent_loop_workers[(start + i) % num_workers].generate_sequences.remote(chunk)
+            for i, chunk in enumerate(chunks)
+        ]
+        try:
+            ray.get(refs)
+        except (RayActorError, OutOfMemoryError):
+            # Name the dead worker, as check_workers does. Skip calls still outstanding: waiting on a busy worker
+            # would hold back the error.
+            for i, ref in enumerate(refs):
+                if not ray.wait([ref], timeout=0)[0]:
+                    continue
+                try:
+                    ray.get(ref)
+                except ActorUnavailableError:
+                    continue
+                except (RayActorError, OutOfMemoryError) as e:
+                    raise self._worker_died((start + i) % num_workers, e) from e
+            raise
+
+    def _worker_died(self, index: int, error: Exception) -> RuntimeError:
+        return RuntimeError(
+            f"Rollout worker {index} of {len(self.agent_loop_workers)} died, any prompts it was running will never "
+            f"finish: {error}"
         )
+
+    def check_workers(self) -> None:
+        """Raise if a rollout worker has died. Never blocks.
+
+        Only the worker itself moves its prompts out of ``pending``/``running``, so whoever waits on prompt
+        status has to notice the death here. A worker that is merely slow leaves its ping outstanding.
+        Any dead worker raises, even one with no prompts left: the next dispatch would reach it anyway.
+        """
+        for i, worker in enumerate(self.agent_loop_workers):
+            ping = self._worker_pings.get(i)
+            if ping is None:
+                self._worker_pings[i] = worker.__ray_ready__.remote()
+                continue
+            if not ray.wait([ping], timeout=0)[0]:
+                continue
+            del self._worker_pings[i]
+            try:
+                ray.get(ping)
+            except ActorUnavailableError:
+                continue  # possibly transient, ping again on the next call
+            except RayError as e:  # e.g. ActorDiedError, or OutOfMemoryError after a memory-monitor kill
+                raise self._worker_died(i, e) from e
