@@ -218,12 +218,12 @@ class RolloutTqSkip(BaseSkip):
         """Phase one: whether the sampled batch should be saved to disk."""
         return partition_id == "train" and not self.has_v1_cache(step)
 
-    def maybe_load_and_inject(self, step: int, new_prompt_uids: list[str], partition_id: str = "train") -> bool:
+    def maybe_load_and_inject(self, step: int, new_prompt_uids: list[str], partition_id: str = "train") -> int:
         """Phase two: load cached data and inject into TransferQueue if cache exists.
 
         Convenience wrapper that combines ``meet_precondition`` + ``load_dump_data``.
-        Returns ``True`` if cached data was injected (caller should skip real rollout),
-        ``False`` otherwise.
+        Returns the number of prompt groups covered by cached data (``0`` if no
+        cache exists or no prompts were injected).
 
         Args:
             step: Current training step.
@@ -236,15 +236,17 @@ class RolloutTqSkip(BaseSkip):
                 f"The trainer will generate and dump the data.\033[0m",
                 flush=True,
             )
-            return False
-        self.load_dump_data(
+            return 0
+        meta = self.load_dump_data(
             step=step,
             new_prompt_uids=new_prompt_uids,
             n=self.n,
             global_steps=step,
             partition_id=partition_id,
         )
-        return True
+        from verl.trainer.ppo.v1 import tq_schema
+
+        return len({parsed[0] for key in meta.keys if (parsed := tq_schema.parse_trajectory_key(key)) is not None})
 
     def prepare_data(self, step: int, batch, global_steps: int) -> None:
         """Phase one: read batch from TransferQueue and save to disk.
@@ -319,8 +321,8 @@ class RolloutTqSkip(BaseSkip):
         self,
         step: int,
         new_prompt_uids: list[str],
-        n: int,
-        global_steps: int,
+        n: int | None = None,
+        global_steps: int | None = None,
         partition_id: str = "train",
         *,
         inner_indices: list[int] | None = None,
@@ -328,22 +330,29 @@ class RolloutTqSkip(BaseSkip):
     ) -> "KVBatchMeta":
         """Phase two: load cached data from disk and inject into TransferQueue.
 
-        Maps saved trajectories to new prompt uids in order, preserving the
-        original key structure (``{uid}_{session_id}_{index}``) and GRPO group
-        composition (each prompt gets *n* trajectories from the same original group).
+        Maps saved prompt groups 1-to-1 onto ``new_prompt_uids`` in order without
+        cycling or fabricating rows. Every cached trajectory in a replayed group
+        is preserved with its original ``(session_id, index)`` suffix so multi-trajectory
+        sessions (``index > 0``) remain intact, and any per-row ``uid`` column is
+        rewritten to match the new prompt uid.
 
         Args:
             step: Current training step.
             new_prompt_uids: Freshly generated uids for the current batch.
-            n: Number of trajectories per prompt (``rollout.n``).
+            n: Unused; kept optional for signature compatibility. Every cached
+                trajectory in each replayed prompt group is injected verbatim.
             global_steps: Current trainer step. Cached model-version tags are shifted
                 by the difference between this step and the loaded cache step.
+                Defaults to ``step`` when omitted.
             partition_id: TQ partition (``"train"`` or ``"val"``).
         """
         import transfer_queue as tq
         from transfer_queue import KVBatchMeta
 
         from verl.trainer.ppo.v1 import tq_schema
+
+        if global_steps is None:
+            global_steps = step
 
         load_step = self._resolve_load_step_v1(step)
         if load_step == -1:
@@ -371,13 +380,20 @@ class RolloutTqSkip(BaseSkip):
         else:
             data = data_list[0]
 
-        # Group saved trajectories by parent uid.
+        # Group saved trajectories by parent uid while parsing (session_id, index).
         # V1 sampling does NOT guarantee keys are sorted by uid prefix,
         # so we use a dict to group regardless of key ordering.
-        uid_to_indices: dict[str, list[int]] = {}
+        uid_to_entries: dict[str, list[tuple[int, int, int]]] = {}
         for idx, key in enumerate(old_keys):
-            uid_to_indices.setdefault(tq_schema.uid_of(key), []).append(idx)
-        groups = list(uid_to_indices.values())
+            parsed = tq_schema.parse_trajectory_key(key)
+            if parsed is None:
+                raise ValueError(
+                    f"{self.print_mark}Invalid cached trajectory key {key!r} at step {load_step}; "
+                    "expected '{uid}_{session_id}_{index}'"
+                )
+            old_uid, session_id, index = parsed
+            uid_to_entries.setdefault(old_uid, []).append((idx, session_id, index))
+        groups = list(uid_to_entries.values())
 
         if not groups:
             raise RuntimeError(
@@ -388,8 +404,8 @@ class RolloutTqSkip(BaseSkip):
         num_prompts = len(new_prompt_uids)
         if num_cached_groups < num_prompts:
             print(
-                f"{self.print_mark}\033[33mCached {num_cached_groups} prompt groups but need {num_prompts} "
-                f"prompts; will cycle through available groups to fill\033[0m",
+                f"{self.print_mark}\033[33mCached {num_cached_groups} prompt groups for {num_prompts} "
+                f"requested prompts; replaying all {num_cached_groups} cached groups without duplication\033[0m",
                 flush=True,
             )
         elif num_cached_groups > num_prompts:
@@ -399,32 +415,38 @@ class RolloutTqSkip(BaseSkip):
                 flush=True,
             )
 
-        # Build new keys/tags: map each new uid to a cached group.
-        # If group has fewer than *n* trajectories (some sessions failed),
-        # cycle within the group to fill *n* trajectories.
-        # If cached groups < new prompts, cycle through groups (modulo).
-        new_keys = []
-        new_tags = []
+        # Map cached prompt groups 1-to-1 onto new prompt uids without cycling or fabricating rows,
+        # replaying every cached trajectory in each group with its original (session_id, index) suffix.
+        new_keys: list[str] = []
+        new_tags: list[dict] = []
+        new_uids: list[str] = []
         traj_indices: list[int] = []
+        replayed_uids: list[str] = []
         version_offset = global_steps - load_step
-        for prompt_idx, new_uid in enumerate(new_prompt_uids):
-            group = groups[prompt_idx % num_cached_groups]
-            for session_id in range(n):
-                traj_idx = group[session_id % len(group)]
+        for new_uid, group in zip(new_prompt_uids, groups, strict=False):
+            replayed_uids.append(new_uid)
+            for traj_idx, session_id, index in group:
                 traj_indices.append(traj_idx)
-                new_keys.append(tq_schema.trajectory_key(new_uid, session_id, 0))
+                new_keys.append(tq_schema.trajectory_key(new_uid, session_id, index))
+                new_uids.append(new_uid)
                 tag = dict(old_tags[traj_idx])
                 tag["global_steps"] = global_steps
                 for version_key in ("min_global_steps", "max_global_steps"):
-                    tag[version_key] += version_offset
+                    if tag.get(version_key) is not None:
+                        tag[version_key] += version_offset
                 tag.pop("is_prompt", None)
                 new_tags.append(tag)
 
+        if not traj_indices:
+            return KVBatchMeta(partition_id=partition_id, keys=[], tags=[])
+
         # NestedTensor (jagged prompts/responses) does not support indexing or slicing
         # on dim=0.  Use index_select_tensor_dict which unbinds, selects, and rebuilds.
-        from verl.utils.tensor.tensordict_utils import index_select_tensor_dict
+        from verl.utils.tensor.tensordict_utils import assign_non_tensor_stack, index_select_tensor_dict
 
         new_fields = index_select_tensor_dict(data, traj_indices)
+        if "uid" in new_fields.keys():
+            assign_non_tensor_stack(new_fields, "uid", new_uids)
 
         # Write trajectory data to TQ
         tq.kv_batch_put(
@@ -436,16 +458,16 @@ class RolloutTqSkip(BaseSkip):
 
         if mark_prompts_finished:
             # Normal sampling needs prompt markers; direct cache return does not.
-            prompt_tags = [tq_schema.prompt_tag(tq_schema.PROMPT_FINISHED, global_steps)] * len(new_prompt_uids)
+            prompt_tags = [tq_schema.prompt_tag(tq_schema.PROMPT_FINISHED, global_steps)] * len(replayed_uids)
             tq.kv_batch_put(
-                keys=new_prompt_uids,
+                keys=replayed_uids,
                 partition_id=partition_id,
                 tags=prompt_tags,
             )
 
         print(
             f"{self.print_mark}\033[33mInjected {len(new_keys)} cached trajectories "
-            f"from step {load_step} ({len(new_prompt_uids)} prompts x {n}) "
+            f"from step {load_step} ({len(replayed_uids)} prompt groups) "
             f"into TQ partition '{partition_id}' at current step {step}\033[0m",
             flush=True,
         )
