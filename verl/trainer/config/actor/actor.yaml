@@ -81,6 +81,12 @@ policy_loss:
   # Must be set to a positive value when policy_loss.loss_mode is "dro".
   dro_beta: null
 
+  # NPO slow-average decay (docs/algo/npo.md): m <- npo_beta * m + (1 - npo_beta) * theta.
+  npo_beta: 0.99
+
+  # NPO lookahead weight (docs/algo/npo.md): phi <- npo_alpha * theta + (1 - npo_alpha) * m.
+  npo_alpha: 0.9
+
   # TRIAGE settings (https://arxiv.org/abs/2610.07043), used when loss_mode is "triage".
   # Thresholds follow the Qwen3-30B-A3B token-level runs in docs/algo/triage.md.
   triage:

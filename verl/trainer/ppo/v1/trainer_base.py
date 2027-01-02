@@ -107,6 +107,7 @@ from verl.utils.tensor.seqlen_balancing import (
     log_seqlen_unbalance,
 )
 from verl.workers.config import CriticConfig, DistillationConfig, HFModelConfig
+from verl.workers.config.actor import is_npo
 from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker, TrainingWorkerConfig
 from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
 from verl.workers.utils.losses import value_loss
@@ -737,7 +738,7 @@ class PPOTrainer(ABC):
             batch = self._compute_old_log_prob(batch, metrics=metrics)
 
         # 4. [OPTIONAL] compute ref_log_prob
-        if self.use_reference_policy:
+        if self.use_reference_policy or is_npo(self.config.actor_rollout_ref):
             with marked_timer("ref", timing_raw, color="olive"):
                 batch = self._compute_ref_log_prob(batch, metrics=metrics)
 
@@ -1919,10 +1920,15 @@ class PPOTrainer(ABC):
             "compute_loss": False,
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }
-        if self.ref_in_actor:
+        npo = is_npo(self.config.actor_rollout_ref)
+        if npo:
+            # NPO evaluates its anchor on the actor engine via weight swap, recording all anchor terms
+            metadata.update(npo=True, npo_capture=True)
+        elif self.ref_in_actor:
             metadata["no_lora_adapter"] = True
-        ref_wg = self.actor_rollout_wg if self.ref_in_actor else self.ref_policy_wg
-        ref_mesh = "actor" if self.ref_in_actor else "ref"
+        use_actor_wg = npo or self.ref_in_actor
+        ref_wg = self.actor_rollout_wg if use_actor_wg else self.ref_policy_wg
+        ref_mesh = "actor" if use_actor_wg else "ref"
         with closing(
             self._balanced_batches(
                 batch,
@@ -1932,7 +1938,7 @@ class PPOTrainer(ABC):
             )
         ) as batches:
             dispatch_batch = next(batches)
-            compute = ref_wg.compute_log_prob if self.ref_in_actor else ref_wg.compute_ref_log_prob
+            compute = ref_wg.compute_log_prob if use_actor_wg else ref_wg.compute_ref_log_prob
             output = compute(dispatch_batch)
             assert len(output) == len(dispatch_batch)
 
@@ -2096,6 +2102,7 @@ class PPOTrainer(ABC):
             "distillation_use_topk": distillation_use_topk,
             "distillation_only": distillation_only,
             "score_centering": score_centering,
+            "npo": is_npo(self.config.actor_rollout_ref),
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }
         output = self._run_role_updates(

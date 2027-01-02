@@ -89,6 +89,7 @@ verl is fast with:
    algo/opd.md
    algo/dro.md
    algo/triage.md
+   algo/npo.md
 
 .. toctree::
    :maxdepth: 1

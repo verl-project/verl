@@ -119,6 +119,53 @@ def _validate_triage_config(config: DictConfig) -> None:
             raise ValueError("TRIAGE in bypass mode requires rollout_rs=null.")
 
 
+def _validate_npo_config(config: DictConfig) -> None:
+    from verl.workers.config.actor import is_npo
+
+    if not is_npo(config.actor_rollout_ref):
+        return
+    actor = config.actor_rollout_ref.actor
+    rollout = config.actor_rollout_ref.rollout
+    model = config.actor_rollout_ref.get("model") or {}
+    v1 = config.trainer.get("v1") or {}
+    trainer_mode = v1.get("trainer_mode", "sync")
+    sync_step = (v1.get(trainer_mode) or {}).get("parameter_sync_step", 1) if trainer_mode == "separate_async" else 1
+    fsdp_cfg = actor.get("fsdp_config") or {}
+    train_bsz = (config.get("data") or {}).get("train_batch_size")
+    mini_bsz = actor.get("ppo_mini_batch_size")
+    single_window = train_bsz is None or mini_bsz is None or train_bsz == mini_bsz * sync_step
+    requirements = {
+        "trainer.use_v1=True": config.trainer.get("use_v1", True),
+        "trainer.v1.trainer_mode=sync or separate_async": trainer_mode in ("sync", "separate_async"),
+        "actor.strategy=fsdp2": actor.get("strategy") == "fsdp2",
+        "fsdp_config.reshard_after_forward=True": fsdp_cfg.get("reshard_after_forward", True),
+        "algorithm.rollout_correction.bypass_mode=True (the sampler's log-probabilities are the old ones)": (
+            config.algorithm.get("rollout_correction") or {}
+        ).get("bypass_mode", False),
+        "rollout.name=vllm or sglang": rollout.get("name") in ("vllm", "sglang"),
+        "rollout.calculate_log_probs=True": rollout.get("calculate_log_probs", False),
+        "rollout.topk_log_probs > 0": rollout.get("topk_log_probs", 0) > 0,
+        "model.use_fused_kernels=False (the loss needs the logits)": not model.get("use_fused_kernels", False),
+        "actor.loss_agg_mode=token-mean": actor.get("loss_agg_mode") == "token-mean",
+        "actor.use_kl_loss=False and algorithm.use_kl_in_reward=False": not actor.get("use_kl_loss", False)
+        and not config.algorithm.get("use_kl_in_reward", False),
+        "actor.entropy_coeff=0 and actor.calculate_entropy=False": actor.get("entropy_coeff", 0) == 0
+        and not actor.get("calculate_entropy", False),
+        "actor.ppo_epochs=1 (the anchor is evaluated once per batch)": actor.get("ppo_epochs", 1) == 1,
+        "one optimizer mini-batch per step (data.train_batch_size == ppo_mini_batch_size * parameter_sync_step)": (
+            single_window
+        ),
+        "fsdp_config.pad_to_length=False": not fsdp_cfg.get("pad_to_length", False),
+        "full fine-tuning (no LoRA)": (model.get("lora") or {}).get("rank", 0) <= 0
+        and model.get("lora_rank", 0) <= 0
+        and model.get("lora_adapter_path") is None,
+        "no distillation": not (config.get("distillation") or {}).get("enabled", False),
+    }
+    failed = [name for name, satisfied in requirements.items() if not satisfied]
+    if failed:
+        raise ValueError("policy_loss.loss_mode='npo' requires: " + "; ".join(failed))
+
+
 def validate_config(
     config: DictConfig,
     use_reference_policy: bool,
@@ -172,6 +219,7 @@ def validate_config(
     _validate_router_replay_config(actor_config, config.algorithm.get("rollout_correction", None))
     _validate_score_centering_config(config)
     _validate_triage_config(config)
+    _validate_npo_config(config)
 
     if not config.actor_rollout_ref.actor.use_dynamic_bsz:
         if use_reference_policy:

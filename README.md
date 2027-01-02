@@ -104,7 +104,7 @@ verl is fast with:
 - **vLLM**, **SGLang** and **HF Transformers** for rollout generation.
 - Compatible with Hugging Face Transformers and Modelscope Hub: Qwen3.5, Qwen3, Qwen-2.5, Llama3.1, Gemma2, DeepSeek-LLM, etc
 - Supervised fine-tuning.
-- Reinforcement learning with [PPO](examples/ppo_trainer/), [GRPO](examples/grpo_trainer/), [GSPO](https://github.com/verl-project/verl-recipe/tree/main/gspo/), [ReMax](examples/remax_trainer/), [REINFORCE++](https://verl.readthedocs.io/en/latest/examples/config.html#algorithm), [RLOO](examples/rloo_trainer/), [PRIME](https://github.com/verl-project/verl-recipe/tree/main/prime/), [DAPO](https://github.com/verl-project/verl-recipe/tree/main/dapo/), [DrGRPO](https://github.com/verl-project/verl-recipe/tree/main/drgrpo), [KL_Cov & Clip_Cov](https://github.com/verl-project/verl-recipe/tree/main/entropy) etc.
+- Reinforcement learning with [PPO](examples/ppo_trainer/), [GRPO](examples/grpo_trainer/), [GSPO](https://github.com/verl-project/verl-recipe/tree/main/gspo/), [ReMax](examples/remax_trainer/), [REINFORCE++](https://verl.readthedocs.io/en/latest/examples/config.html#algorithm), [RLOO](examples/rloo_trainer/), [PRIME](https://github.com/verl-project/verl-recipe/tree/main/prime/), [DAPO](https://github.com/verl-project/verl-recipe/tree/main/dapo/), [DrGRPO](https://github.com/verl-project/verl-recipe/tree/main/drgrpo), [KL_Cov & Clip_Cov](https://github.com/verl-project/verl-recipe/tree/main/entropy), [NPO](examples/npo_trainer/) etc.
   - Support model-based reward and function-based reward (verifiable reward) for math, [coding](https://github.com/verl-project/verl-recipe/tree/main/dapo), etc
   - Support vision-language models (VLMs) and [multi-modal RL](examples/grpo_trainer/run_qwen2_5_vl_7b_fsdp.sh) with Qwen2.5-vl, Kimi-VL
   - [Multi-turn with tool calling](examples/tutorial/agent_loop_get_started/)
@@ -300,6 +300,7 @@ Welcome to register your awesome project build with `verl` for other developers'
 - [Rethinking OPD](https://github.com/thunlp/OPD): Rethinking On-Policy Distillation of Large Language Models: Phenomenology, Mechanism, and Recipe ![GitHub Repo stars](https://img.shields.io/github/stars/thunlp/OPD)
 - [Oumi](https://github.com/oumi-ai/oumi): Apache-2.0 open-source platform for training and evaluating open models for AI agents, wrapping `verl` (`verl_grpo_trainer` and `verl_agentic`) with verifiable rewards and reinforcement learning environment configs like `grpo_verl_nl2sql`.
 - [AgentCore RL Toolkit](https://github.com/awslabs/agentcore-rl-toolkit) uses verl to train agents that run in isolated Amazon Bedrock AgentCore sessions, with recipes for migrating Java repositories, querying biomedical databases, solving terminal tasks, [and more](https://github.com/awslabs/agentcore-rl-toolkit#example-agents). ![GitHub Repo stars](https://img.shields.io/github/stars/awslabs/agentcore-rl-toolkit)
+- [NPO](https://github.com/callsys/NPO): **Nesterov Policy Optimization** — high-reward, low-forgetting **off-policy RL at scale** with a moving Nesterov anchor ![GitHub Repo stars](https://img.shields.io/github/stars/callsys/NPO)
 
 ## Contribution Guide
 
