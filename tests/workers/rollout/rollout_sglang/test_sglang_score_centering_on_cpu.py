@@ -815,3 +815,22 @@ def test_rollout_config_rejects_tiny_temperature_and_invalid_top_p_for_sglang():
         RolloutConfig(name="sglang", topk_log_probs=2, calculate_log_probs=True, temperature=1e-7)
     with pytest.raises(ValueError, match="top_p"):
         RolloutConfig(name="sglang", topk_log_probs=2, calculate_log_probs=True, top_k=4, top_p=1.1)
+
+
+@pytest.mark.parametrize("wire", ["nested", "flat", "b64"])
+@pytest.mark.parametrize(("k", "short_rows"), [(64, 1028), (256, 7), (256, 8), (257, 8)])
+def test_sampling_mask_padding_matches_lowest_unused_ids(wire, k, short_rows):
+    patterns = [[k + 1], [0, 1, k], [k - 1, 0], [k + 16, k - 1, 2, 0]]
+    supports = [patterns[i % len(patterns)] for i in range(short_rows)]
+    supports.insert(7, list(range(k + 1)))
+    supports.append(list(range(k)))
+    meta = _sampling_mask(wire, supports, [[-np.log(len(row))] * len(row) for row in supports])
+    sampled, ids, lps, complete = extract_sglang_sampling_mask_with_coverage(
+        meta, [row[-1] for row in supports], k=k, vocab_size=k + 64
+    )
+    for t, row in enumerate(supports):
+        available = sorted(set(range(k)) - set(row))
+        assert ids[t].tolist() == (row + available)[:k]
+        assert np.isneginf(lps[t, len(row) :]).all()
+        assert bool(complete[t]) == (len(row) <= k)
+        assert sampled[t] == pytest.approx(-np.log(len(row)))
