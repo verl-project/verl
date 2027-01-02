@@ -416,7 +416,7 @@ def _response_to_packed_rows(response_values: torch.Tensor, data: TensorDict) ->
 def score_centering_logits_processor(
     student_logits: Optional[torch.Tensor],
     data: TensorDict,
-    config: ActorConfig,
+    config: Optional[ActorConfig],
     data_format: str = "thd",
     student_topk_log_probs: Optional[torch.Tensor] = None,
     quant_align_size: Optional[int] = None,
@@ -433,7 +433,8 @@ def score_centering_logits_processor(
         data: Micro input batch, holding the nested ``rollout_topk_ids``/``rollout_topk_log_probs``
             sampler heads of shape [B, j, k] and the optional ``rollout_support_complete`` receipts.
             With ``loss_type="ppo_clip"`` also the per-response-token ``advantages``.
-        config: Actor configuration, used for ``strategy`` and ``policy_loss.rollout_correction``.
+        config: Actor configuration, used for ``strategy`` and ``policy_loss.rollout_correction``;
+            None in the FSDP old-log-prob pass, which uses only ``sc_log_support_mass`` and ``sc_support_aligned``.
         data_format: "thd" or "bshd". Only "thd" is supported.
         quant_align_size, pad_to_length_bucket, cp_layout, local_cp_size: how the Megatron engine packed
             the student inputs, so the sampler heads are packed into the same rows as ``student_logits``.
@@ -451,13 +452,13 @@ def score_centering_logits_processor(
     if data_format != "thd":
         raise NotImplementedError("score centering supports the thd (remove padding) format only.")
     receipt = data.get("rollout_support_complete", None)
-    rollout_correction = config.policy_loss.rollout_correction
+    rollout_correction = {"loss_type": "reinforce"} if config is None else config.policy_loss.rollout_correction
     advantages = None
     if rollout_correction.get("loss_type", "ppo_clip") == "ppo_clip":
         # the clip rule of a row follows the advantage sign of the token that row predicts
         advantages = _response_to_packed_rows(data.select("advantages").to_padded_tensor()["advantages"], data)
     process_group = None
-    if config.strategy == "megatron":
+    if config is not None and config.strategy == "megatron":
         from megatron.core.parallel_state import get_tensor_model_parallel_group
 
         from verl.workers.engine.megatron.models.util import preprocess_thd_engine
@@ -548,7 +549,7 @@ def score_centering_logits_processor(
 
 
 def score_centering_ppo_loss(
-    config: ActorConfig,
+    config: Optional[ActorConfig],
     model_output: dict = None,
     data: TensorDict = None,
     dp_group=None,
@@ -566,7 +567,7 @@ def score_centering_ppo_loss(
     - student_logits is None, compute the final policy loss.
 
     Args:
-        config: Actor configuration.
+        config: Actor configuration; None in the old-log-prob pass, which has no loss.
         model_output: Model output, including log_probs and sc_correction.
         data: Micro input batch, contains the nested rollout top-k head.
         dp_group: Data parallel group for ``ppo_loss``.
@@ -592,6 +593,8 @@ def score_centering_ppo_loss(
             cp_layout=cp_layout,
             local_cp_size=local_cp_size,
         )
+    if config is None:
+        return torch.tensor(1.0), {}
     rollout_correction = config.policy_loss.get("rollout_correction", None) or {}
     if rollout_correction.get("score_centering", False) and "sc_correction" not in model_output:
         # an entrypoint that never sets the micro-batch flag would otherwise train plain bypass PG

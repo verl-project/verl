@@ -14,8 +14,9 @@
 
 """CPU coverage for score centering's FSDP engine wiring."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -25,6 +26,7 @@ from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
 from verl.workers.engine.megatron.transformer_impl import MegatronEngineWithLMHead
+from verl.workers.engine_workers import TrainingWorker
 
 
 @pytest.mark.parametrize("score_centering", [True, False])
@@ -108,6 +110,62 @@ def test_fused_score_centering_receives_static_padding_bucket():
     assert seen["data"] is micro_batch
     assert seen["pad_to_length_bucket"] == padded_nnz
     assert model_output["sc_correction"].values().shape == (total_nnz,)
+
+
+@pytest.mark.parametrize("use_fused_kernels", [False, True])
+def test_old_log_prob_pass_returns_support_mass(use_fused_kernels):
+    """Without a loss, the worker still hands the engine the hook that scores the recorded sampler head."""
+    logits = torch.randn(1, 3, 8)
+    log_probs = logits[0].log_softmax(-1)
+
+    def nested(t):
+        return torch.nested.nested_tensor_from_jagged(t, offsets=torch.tensor([0, 3]))
+
+    # rows 0 and 2 are verified to cover the support (their -inf slots lie outside it); row 1 is not
+    head_ids = torch.tensor([[2, 5, 7], [1, 3, 4], [0, 4, 6]])
+    data = TensorDict(
+        {
+            "input_ids": nested(torch.tensor([1, 2, 3])),
+            "position_ids": nested(torch.arange(3)),
+            "rollout_topk_ids": nested(head_ids.int()),
+            "rollout_topk_log_probs": nested(torch.tensor([[0.6, 0.4, 0.0], [0.5, 0.3, 0.2], [1.0, 0.0, 0.0]]).log()),
+            "rollout_support_complete": nested(torch.tensor([True, False, True])),
+        },
+        batch_size=[1],
+    )
+    tu.assign_non_tensor(data, compute_loss=False, score_centering=True, temperature=1.0)
+
+    engine = object.__new__(FSDPEngineWithLMHead)
+    engine.use_ulysses_sp = False
+    engine.pad_to_length = False
+    engine.engine_config = SimpleNamespace(batch_invariant=False)
+    engine._autocast_dtype = torch.float32
+    # the fused forward returns the log-probs at the labels and at the head ids instead of the logits
+    engine.module = lambda **kwargs: SimpleNamespace(
+        logits=logits, log_probs=log_probs[None, :, 0], topk_log_probs=log_probs.gather(-1, head_ids)[None]
+    )
+    engine.get_data_parallel_group = lambda: None
+    engine.eval_mode = lambda **kwargs: nullcontext()
+    engine.is_mp_src_rank_with_outputs = lambda: True
+    engine.infer_batch = lambda data, loss_function: engine.forward_step(data, loss_function, forward_only=True)[1]
+    worker = SimpleNamespace(
+        engine=engine,
+        engine_config=MagicMock(use_fused_kernels=use_fused_kernels),
+        model_config={},
+        loss_fn=None,
+        _postprocess_output=lambda output, **kwargs: TensorDict(output["model_output"], batch_size=[1]),
+    )
+
+    # the log-probs are not under test, and flash-attn cross entropy (used when installed) needs CUDA tensors
+    with (
+        patch("verl.workers.engine.fsdp.transformer_impl.get_device_id", return_value="cpu"),
+        patch("verl.workers.engine.fsdp.transformer_impl.logprobs_from_logits", return_value=torch.zeros(3)),
+    ):
+        output = TrainingWorker.infer_batch(worker, data)
+
+    expected = torch.stack([log_probs[0, [2, 5]].logsumexp(-1), torch.tensor(0.0), log_probs[2, 0]])
+    torch.testing.assert_close(output["sc_log_support_mass"].values(), expected)
+    assert output["sc_support_aligned"].values().tolist() == [1.0, 0.0, 1.0]
 
 
 @pytest.mark.parametrize("score_centering", [True, False])

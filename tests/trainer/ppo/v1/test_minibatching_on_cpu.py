@@ -511,12 +511,15 @@ def test_padding_is_temporary_even_if_worker_fails(stub_padding):
 def test_update_padding_resets_fields_written_after_rollout():
     fields = ["old_log_probs", "ref_log_prob", "values", "returns", "advantages", "rollout_is_weights", "entropy"]
     source = {field: torch.ones(9) for field in fields}
-    source["log_probs"] = torch.ones(17)
+    model_outputs = ["log_probs", "sc_log_support_mass", "sc_support_aligned"]
+    source.update({field: torch.ones(17) for field in model_outputs})
     row, _ = construct_minimal_padding_template(source, {}, 1)
     for key in fields:
         assert row[key].shape == row["response_mask"].shape == (1,)
         assert row[key].item() == 0
-    assert row["log_probs"].shape == row["input_ids"].shape
+    for key in model_outputs:
+        assert row[key].shape == row["input_ids"].shape
+        assert not row[key].any()
     assert not row["loss_mask"].any()
 
 

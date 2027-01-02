@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 from hydra import compose, initialize_config_dir
 
-from verl.trainer.utils.config import _validate_score_centering_config
+from verl.trainer.utils.config import _validate_score_centering_config, _warn_truncated_rollout_correction
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config.model import MtpConfig
 from verl.workers.config.rollout import RolloutConfig, validate_sglang_score_centering_sampling
@@ -239,3 +239,33 @@ def test_sglang_untruncated_score_centering_allows_pd_and_mtp(validate_sglang_co
         "actor_rollout_ref.model.mtp.enable_rollout=true",
         top_k=top_k,
     )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "warns"),
+    [
+        (["rollout.top_p=0.8"], True),
+        (["rollout.top_k=20"], True),
+        (["rollout.top_p=0.8", "rollout.topk_log_probs=128", "actor.strategy=megatron"], True),
+        (["rollout.top_p=0.8", "rollout.topk_log_probs=128"], False),
+        ([], False),
+        (["rollout.top_p=0.8", "rollout.name=sglang"], False),
+        (["rollout.top_p=0.8", "rollout.logprobs_mode=raw_logprobs"], False),
+        (["rollout.top_p=0.8", "rollout.calculate_log_probs=false"], False),
+    ],
+)
+@pytest.mark.parametrize("bypass_mode", [False, True])
+def test_warns_when_truncated_sampling_shifts_rollout_correction(overrides, warns, bypass_mode, recwarn):
+    config_dir = Path(__file__).resolve().parents[3] / "verl" / "trainer" / "config"
+    overrides = [
+        f"algorithm.rollout_correction.bypass_mode={bypass_mode}",
+        "algorithm.rollout_correction.rollout_rs=seq_mean_k1",
+        "actor_rollout_ref.rollout.name=vllm",
+        "actor_rollout_ref.rollout.calculate_log_probs=true",
+        *(f"actor_rollout_ref.{override}" for override in overrides),
+    ]
+    with initialize_config_dir(version_base=None, config_dir=str(config_dir)):
+        config = compose(config_name="ppo_trainer", overrides=overrides)
+    recwarn.clear()
+    _warn_truncated_rollout_correction(config)
+    assert len(recwarn) == (warns and not bypass_mode)
