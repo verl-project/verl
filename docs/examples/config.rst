@@ -3,7 +3,7 @@
 Config Explanation
 ===================
 
-Last updated: 12/13/2026.
+Last updated: 12/30/2026.
 
 ppo_trainer.yaml for RL FSDP Backend
 -------------------------------------
@@ -367,6 +367,14 @@ sample groups intact for variable-output rollouts.
   DataLoader membership and balances each optimizer mini-batch across DP ranks.
 
 - ``actor_rollout_ref.actor.optim``: Actor's optimizer parameters
+
+  - FSDP and FSDP2 use PyTorch's fused AdamW by default for FP32 parameters on NVIDIA GPUs.
+    This avoids the parameter-sized temporary in the foreach update. The two implementations
+    can differ in floating-point rounding. To select the foreach update explicitly, set
+    ``actor_rollout_ref.actor.optim.override_optimizer_config={foreach:true}``.
+  - Automatic selection is disabled for nonempty optimizer overrides, parameter or optimizer
+    offload, gradient scaling, deterministic algorithms and batch-invariant training.
+    Restoring an optimizer checkpoint keeps its saved parameter-group settings.
 
 - ``actor_rollout_ref.actor.fsdp_config``: FSDP config for actor
   training

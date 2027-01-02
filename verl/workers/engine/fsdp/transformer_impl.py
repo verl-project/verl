@@ -19,6 +19,7 @@ import logging
 import os
 import warnings
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from typing import Any, Callable, ContextManager, Optional
 
 import torch
@@ -32,7 +33,7 @@ from torch.distributed.tensor import DTensor
 import verl.utils.tensor.torch_functional as verl_F
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.distributed.determinism import enable_batch_invariance, enable_full_determinism
-from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.distributed.device import CUDA_DEVICE_TYPE, get_device_id, get_device_name, get_vendor
 from verl.utils.misc.py_functional import convert_to_regular_types
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.tensor import tensordict_utils as tu
@@ -513,9 +514,25 @@ class FSDPEngine(BaseEngine):
     def _build_optimizer(self, module):
         from verl.workers.config.optimizer import build_optimizer
 
-        optimizer = build_optimizer(module.parameters(), self.optimizer_config)
-
-        return optimizer
+        config = self.optimizer_config
+        engine = self.engine_config
+        parameters = list(module.parameters())
+        # PyTorch defaults to foreach on CUDA. Its denominator temporary is as
+        # large as the local FP32 parameter shards. Fused AdamW avoids that
+        # allocation and the extra memory passes, but can round differently.
+        if (
+            engine.strategy in ("fsdp", "fsdp2")
+            and config.optimizer_impl == "torch.optim"
+            and config.optimizer == "AdamW"
+            and not config.override_optimizer_config
+            and not (engine.param_offload or engine.optimizer_offload or engine.offload_policy)
+            and not (engine.full_determinism or engine.batch_invariant or torch.are_deterministic_algorithms_enabled())
+            and self.scaler is None
+            and get_vendor() == "nvidia"
+            and all(p.device.type == CUDA_DEVICE_TYPE and p.dtype == torch.float32 for p in parameters)
+        ):
+            config = replace(config, override_optimizer_config={"fused": True})
+        return build_optimizer(parameters, config)
 
     def _build_lr_scheduler(self, optimizer):
         from verl.utils.tensor.torch_functional import (
