@@ -381,5 +381,66 @@ def test_kl_penalty_k3_plus_uses_k2_gradient():
     assert torch.allclose(grad_plus, grad_k2)
 
 
+def test_zero_mask_rows_opo_otb_passk():
+    """Zero-mask padding/rejected rows must not poison OPO grads, collapse OPO/OTB baselines, or crash Pass@k."""
+    from verl.trainer.ppo import core_algos
+
+    # 1. OPO: zero-mask padding group produces finite 0.0 adv and matches unpadded grads
+    mask = torch.tensor([[1.0, 1.0], [1.0, 0.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0], [0.0, 0.0]])
+    rew = torch.tensor([[0.0, 1.0], [0.2, 0.0], [0.0, -1.0], [0.5, 0.0], [0.0, 0.0], [0.0, 0.0]])
+    uids = np.array(["g0", "g0", "g1", "g1", "pad_uid", "pad_uid"], dtype=object)
+    adv, ret = core_algos.compute_opo_outcome_advantage(rew, mask, uids)
+    assert not torch.isnan(adv).any()
+    assert torch.equal(adv[4:], torch.zeros_like(adv[4:]))
+    lp = torch.zeros_like(mask, requires_grad=True)
+    core_algos.agg_loss(-adv * torch.exp(lp), mask, "token-mean").backward()
+    assert not torch.isnan(lp.grad).any()
+    adv_u, _ = core_algos.compute_opo_outcome_advantage(rew[:4], mask[:4], uids[:4])
+    lp_u = torch.zeros_like(mask[:4], requires_grad=True)
+    core_algos.agg_loss(-adv_u * torch.exp(lp_u), mask[:4], "token-mean").backward()
+    assert torch.allclose(lp.grad[:4], lp_u.grad)
+
+    # 2. OPO & OTB: sole surviving active trajectory retains 0.0 baseline
+    uids_b = np.array(["g0", "g0", "g0", "g0"], dtype=object)
+    mask_b = torch.tensor([[1.0, 1.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]])
+    rew_b = torch.tensor([[0.0, 1.5], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]])
+    opo_adv, _ = core_algos.compute_opo_outcome_advantage(rew_b, mask_b, uids_b)
+    assert torch.allclose(opo_adv[0], torch.tensor([1.5, 1.5]))
+    otb_adv, _ = core_algos.compute_optimal_token_baseline_advantage(
+        rew_b, mask_b, uids_b, torch.full((4, 2), -1.0), torch.full((4, 2), 0.5), handle_zero_tail=False
+    )
+    assert torch.allclose(otb_adv[0], torch.tensor([1.5, 1.5]))
+
+    # 3. GRPO_PASSK: ignores zero-mask padding/rejected rows, still rejects real n=1 groups
+    adv_p, _ = core_algos.compute_grpo_passk_outcome_advantage(
+        torch.tensor([[1.0], [0.0], [2.0], [0.5], [100.0]]),
+        torch.tensor([[1.0], [1.0], [1.0], [1.0], [0.0]]),
+        np.array(["g0", "g0", "g1", "g1", "pad_uid"], dtype=object),
+        config={"norm_adv_by_std_in_grpo": True},
+    )
+    assert torch.equal(adv_p[4], torch.zeros_like(adv_p[4]))
+    adv_r, _ = core_algos.compute_grpo_passk_outcome_advantage(
+        torch.tensor([[1.0], [0.0], [999.0]]),
+        torch.tensor([[1.0], [1.0], [0.0]]),
+        np.array(["g0", "g0", "g0"], dtype=object),
+        config={"norm_adv_by_std_in_grpo": False},
+    )
+    assert adv_r[0, 0].item() == 1.0 and adv_r[2, 0].item() == 0.0
+    adv_s, _ = core_algos.compute_grpo_passk_outcome_advantage(
+        torch.tensor([[1.5], [0.0]]),
+        torch.tensor([[1.0], [0.0]]),
+        np.array(["g0", "g0"], dtype=object),
+        config={"norm_adv_by_std_in_grpo": True},
+    )
+    assert torch.equal(adv_s, torch.zeros_like(adv_s))
+    with pytest.raises(ValueError, match="at least 2 samples per group"):
+        core_algos.compute_grpo_passk_outcome_advantage(
+            torch.tensor([[1.0]]),
+            torch.tensor([[1.0]]),
+            np.array(["g0"], dtype=object),
+            config={"norm_adv_by_std_in_grpo": True},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
