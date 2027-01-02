@@ -41,13 +41,14 @@ import ray
 import torch
 from omegaconf import DictConfig, OmegaConf
 from PIL import Image
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from tensordict import TensorDict
 from transformers import AutoProcessor, AutoTokenizer
 
 from verl.experimental.agent_loop.tools.tool_registry import load_all_tools
 from verl.protocol import DataProto
 from verl.trainer.distillation import is_distillation_enabled
+from verl.utils.aux_output import AuxSpan
 from verl.utils.dataset.rl_dataset import RLHFDataset, get_dataset_class
 from verl.utils.distributed.ray_utils import auto_await, get_event_loop
 from verl.utils.logger.rollout_trace import (
@@ -99,6 +100,10 @@ class AgentLoopOutput(BaseModel):
     """Log probabilities for the response tokens."""
     routed_experts: Optional[Any] = None
     """Routed experts for the total tokens."""
+    aux_objects: Optional[list[AuxSpan]] = Field(default=None, exclude=True)
+    """Auxiliary object-store spans for rollout outputs."""
+    teacher_aux_objects: Optional[list[AuxSpan]] = Field(default=None, exclude=True)
+    """Auxiliary object-store spans for teacher top-k predictions."""
     multi_modal_data: Optional[dict[str, Any]] = None
     """Multi-modal data for multi-modal tools."""
     reward_score: Optional[float] = None
@@ -1159,18 +1164,25 @@ class AgentLoopWorker:
         """Compute teacher logprobs for single sample."""
         if self.distillation_enabled and not validate:
             routing_key = None
+            dispatch_step = None
             if sample_kwargs is not None:
+                dispatch_step = sample_kwargs.get("global_steps")
                 routing_value = sample_kwargs.get(self.teacher_key)
                 if routing_value is not None:
                     # Non-tensor batch values arrive as 0-d numpy objects / arrays; normalize to Python.
                     routing_key = routing_value.item() if hasattr(routing_value, "item") else routing_value
-            teacher_ids, teacher_logprobs = await self.teacher_server_manager.compute_teacher_logprobs_single(
+            teacher_output = await self.teacher_server_manager.compute_teacher_logprobs_single(
                 sequence_ids=prompt_ids + response_ids,
                 multi_modal_data=output.multi_modal_data,
                 mm_processor_kwargs=output.mm_processor_kwargs,
                 mm_processor_output=getattr(output, "mm_processor_output", None),
                 routing_key=routing_key,
+                dispatch_step=dispatch_step,
             )
+            if isinstance(teacher_output, list):
+                output.teacher_aux_objects = teacher_output
+                return
+            teacher_ids, teacher_logprobs = teacher_output
             output.extra_fields["teacher_ids"] = teacher_ids
             output.extra_fields["teacher_logprobs"] = teacher_logprobs
 

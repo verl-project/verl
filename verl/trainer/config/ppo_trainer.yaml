@@ -177,6 +177,28 @@ algorithm:
     # Power used for weight scaling in "pow" method
     weight_pow: 2.0
 
+# Share selected vLLM outputs with training through object references in TransferQueue.
+aux_output:
+
+  # Storage does not enable collection. Routing replay and topk_log_probs select the rollout outputs.
+  rollout:
+
+    # External rollout outputs require salt-based cache invalidation.
+    use_object_store: false
+
+  # The distillation loss selects the teacher outputs.
+  teacher:
+
+    # Apply the same delivery mode to all active teachers.
+    use_object_store: false
+
+  # "mooncake" or the fully qualified name of an AuxObjectStore class.
+  object_store: mooncake
+
+  # Options shared by vLLM writers and TransferQueue readers. With Mooncake and kv_cache_pool,
+  # set config_path to a separate standalone-store JSON because the KV pool sets MOONCAKE_CONFIG_PATH.
+  object_store_extra_config: {}
+
 # config for the trainer
 trainer:
 

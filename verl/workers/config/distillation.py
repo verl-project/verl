@@ -218,17 +218,18 @@ class DistillationTeacherModelConfig(BaseConfig):
         engine_kwargs = self.inference.engine_kwargs
         match engine_name:
             case "vllm":
-                vllm_engine_kwargs = dict(engine_kwargs.get("vllm", {}))
-                max_logprobs = vllm_engine_kwargs.get("max_logprobs")
-                if max_logprobs is None:
-                    vllm_engine_kwargs["max_logprobs"] = topk
-                    max_logprobs = topk
-                if max_logprobs < topk:
-                    raise ValueError(
-                        f"VLLM max_logprobs ({max_logprobs}) must be >= distillation_loss topk "
-                        f"({topk}) to enable distillation loss computation."
-                    )
-                engine_kwargs["vllm"] = vllm_engine_kwargs
+                if not self.inference.enable_aux_object_store:
+                    vllm_engine_kwargs = dict(engine_kwargs.get("vllm", {}))
+                    max_logprobs = vllm_engine_kwargs.get("max_logprobs")
+                    if max_logprobs is None:
+                        vllm_engine_kwargs["max_logprobs"] = topk
+                        max_logprobs = topk
+                    if max_logprobs < topk:
+                        raise ValueError(
+                            f"VLLM max_logprobs ({max_logprobs}) must be >= distillation_loss topk "
+                            f"({topk}) to enable distillation loss computation."
+                        )
+                    engine_kwargs["vllm"] = vllm_engine_kwargs
             case "sglang":
                 # SGLang's top_logprobs_num is a per-request parameter, so there is no
                 # engine-boot cap to align (unlike vLLM's max_logprobs). The async

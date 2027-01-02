@@ -20,6 +20,7 @@ import torch
 from omegaconf import DictConfig
 from torch.nn import functional as F
 
+from verl.utils.aux_output import AuxSpan
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import (
     DistillationConfig,
@@ -121,22 +122,40 @@ class AsyncTeacherLLMServerManager:
         mm_processor_kwargs: Optional[dict[str, Any]] = None,
         mm_processor_output: Optional[list[dict[str, Any]]] = None,
         routing_key: Optional[str] = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute teacher log probabilities for a single unpadded sequence."""
+        *,
+        dispatch_step: Optional[int] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | list[AuxSpan]:
+        """Return (token IDs, log probabilities) inline or a list of object-store spans for the unpadded input."""
         multi_modal_data = multi_modal_data or {}
         teacher_key = self._resolve_teacher_key(routing_key)
         teacher_model_config = self.teacher_model_configs[teacher_key]
+        inference = teacher_model_config.inference
         client = self.teacher_client[teacher_key]
+        sampling_params = _get_teacher_sampling_params(teacher_model_config, self.distillation_loss_config)
+        request_kwargs = {}
+        if inference.enable_aux_object_store:
+            sampling_params["prompt_logprobs"] = None
+            request_kwargs["teacher_cache_salt"] = f"{inference.prefix_cache_namespace}:{int(dispatch_step) - 1}"
         teacher_output = await client.generate(
             request_id=uuid4().hex,
             prompt_ids=sequence_ids,
-            sampling_params=_get_teacher_sampling_params(teacher_model_config, self.distillation_loss_config),
+            sampling_params=sampling_params,
             image_data=multi_modal_data.get("images"),
             video_data=multi_modal_data.get("videos"),
             audio_data=multi_modal_data.get("audios"),
             mm_processor_output=mm_processor_output,
             mm_processor_kwargs=mm_processor_kwargs,
+            **request_kwargs,
         )
+        if inference.enable_aux_object_store:
+            # With one generated token, the raw spans cover the entire teacher input.
+            spans = teacher_output.aux_objects
+            _, start, _ = spans[0]
+            _, _, end = spans[-1]
+            assert start == 0 and end == len(sequence_ids), (
+                f"Teacher {teacher_key!r} AuxOutput covers [{start}, {end}), expected [0, {len(sequence_ids)})"
+            )
+            return spans
         # Shapes: # S, (1 or K), where S is the response length, K is either 1 or topk depending on
         # the distillation loss settings.
         teacher_ids = torch.tensor(teacher_output.extra_fields["prompt_ids"], dtype=torch.int32)

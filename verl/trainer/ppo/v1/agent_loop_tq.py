@@ -33,6 +33,7 @@ from verl.experimental.agent_loop import (
     get_trajectory_info,
 )
 from verl.trainer.ppo.v1 import tq_schema
+from verl.utils.aux_output import ROLLOUT_AUX_SLOT, TEACHER_AUX_SLOT, clip_aux_spans
 from verl.utils.distributed.ray_utils import auto_await
 from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
@@ -73,7 +74,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             logprobs=config.calculate_log_probs,
         )
         # the trainer never consumes the sampler head on validation rollouts
-        if config.topk_log_probs and not validate:
+        if config.topk_log_probs and not validate and not self.rollout_config.enable_aux_object_store:
             sampling_params["topk_log_probs"] = config.topk_log_probs
 
         # override sampling params for validation
@@ -254,6 +255,14 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
 
             keys.append(tq_schema.trajectory_key(uid, session_id, i))
             field = output.as_dict()
+            if not validate:
+                seq_len = len(input_ids)
+                if self.rollout_config.enable_aux_object_store:
+                    field[ROLLOUT_AUX_SLOT] = tq.AuxRef.from_spans(clip_aux_spans(output.aux_objects, seq_len), seq_len)
+                if output.teacher_aux_objects is not None:
+                    # Each response token is predicted by the preceding input row.
+                    spans = clip_aux_spans(output.teacher_aux_objects, end=seq_len - 1, start=max(len(prompts) - 1, 0))
+                    field[TEACHER_AUX_SLOT] = tq.AuxRef.from_spans(spans, seq_len)
             field.update(kwargs)
             # do not store raw image/video
             field.pop("multi_modal_data", None)

@@ -257,6 +257,9 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         self.standalone_checkpoint_manager.update_weights(self.global_steps)
         if self._enable_hybrid_replicas:
             self.checkpoint_manager.update_weights(self.global_steps)
+        if self.aux_state is not None and self.aux_state.rollout_uses_object_store:
+            # Rollout objects use the installed weight version. Teacher objects use the dispatch step.
+            self.standalone_checkpoint_manager.wait_for_weight_update()
 
     def on_train_end(self):
         self.standalone_checkpoint_manager.wait_for_weight_update()

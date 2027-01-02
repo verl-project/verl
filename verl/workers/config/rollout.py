@@ -478,6 +478,9 @@ class RolloutConfig(BaseConfig):
     # Run-unique part of the cache salt when prefix-cache salting is active, filled in by RolloutReplica. Internal.
     prefix_cache_namespace: Optional[str] = None
 
+    # Set by the TransferQueue adapter when this engine delivers auxiliary outputs as objects.
+    enable_aux_object_store: bool = False
+
     load_format: str = "dummy"
 
     layered_summon: bool = False
@@ -686,8 +689,9 @@ class RolloutConfig(BaseConfig):
                     stacklevel=2,
                 )
             if self.name == "vllm":
-                vllm_kwargs = self.engine_kwargs.setdefault("vllm", {})
-                vllm_kwargs["max_logprobs"] = max(vllm_kwargs.get("max_logprobs", 0), self.topk_log_probs)
+                if not self.enable_aux_object_store:
+                    vllm_kwargs = self.engine_kwargs.setdefault("vllm", {})
+                    vllm_kwargs["max_logprobs"] = max(vllm_kwargs.get("max_logprobs", 0), self.topk_log_probs)
             elif self.top_k > 0:
                 sglang_kwargs = self.engine_kwargs.get("sglang")
                 if sglang_kwargs is None:

@@ -226,3 +226,15 @@ class MultiTeacherModelManager:
                 load_balancer_handle=manager.load_balancer_handle,
             )
         return teacher_clients
+
+    def abort_replicas(self, reject_request: bool, reset_prefix_cache: bool) -> None:
+        """Stop routing teacher requests before draining the replicas."""
+        managers = self.teacher_model_managers.values()
+        _run_all([manager.load_balancer_handle.remove_servers.remote(manager.server_addresses) for manager in managers])
+        _run_all(
+            [
+                replica.abort_all_requests(reject_request=reject_request, reset_prefix_cache=reset_prefix_cache)
+                for manager in managers
+                for replica in manager.rollout_replicas
+            ]
+        )

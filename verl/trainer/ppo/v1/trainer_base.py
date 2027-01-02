@@ -79,9 +79,11 @@ from verl.trainer.ppo.v1.streaming_dataloader import (
     DAPO_FILTERED_REWARD_COUNTS_KEY,
     resolve_gen_batch_size,
 )
+from verl.trainer.ppo.v1.tq_aux_output import AuxTrainerState
 from verl.trainer.ppo.v1.utils import MetricsAggregator, compute_advantage_for_multi_trajectories
 from verl.trainer.utils.debug.metrics import calculate_debug_metrics
 from verl.trainer.utils.skip import SkipManager
+from verl.utils.aux_output import ROLLOUT_AUX_SLOT
 from verl.utils.dataset.dataloader import (
     DataLoaderExhausted,
     close_dataloaders,
@@ -138,6 +140,8 @@ class PPOTrainer(ABC):
     Args:
         config: DictConfig from yaml config file.
     """
+
+    aux_state: AuxTrainerState | None = None
 
     def __init__(self, config: DictConfig):
         self.config = config
@@ -615,6 +619,8 @@ class PPOTrainer(ABC):
                     # and rank/step selection active until the update has completed.
                     self.on_step_end()
                     metrics.update(self._consume_sync_metrics())
+                    if self.aux_state is not None:
+                        self.aux_state.maybe_reclaim(self, batch.partition_id)
                 finally:
                     self._stop_profiling()
 
@@ -1067,6 +1073,8 @@ class PPOTrainer(ABC):
 
         # set global step
         self.global_steps = int(global_step_folder.split("global_step_")[-1])
+        if self.aux_state is not None:
+            self.aux_state.on_load_checkpoint(self.global_steps)
         logger.info(f"Resuming from {global_step_folder}, setting global step to {self.global_steps}")
 
         # 2. load actor checkpoint
@@ -2130,15 +2138,28 @@ class PPOTrainer(ABC):
         if self.use_critic:
             fields.append("values")
         moe_lb_metrics_interval = self.config.actor_rollout_ref.rollout.get("moe_load_balance_metrics_interval", 0)
-        data = get_metric_data_with_optional_routed_experts(
-            keys=batch.keys,
-            partition_id=batch.partition_id,
-            fields=fields,
-            moe_lb_metrics_interval=moe_lb_metrics_interval,
-            global_steps=self.global_steps,
-            accumulator=self._rollout_moe_lb_metrics_accumulator,
-            kv_batch_get=tq.kv_batch_get,
-        )
+        if (
+            moe_lb_metrics_interval > 0
+            and self.aux_state is not None
+            and self.aux_state.rollout_uses_object_store
+            and self.config.actor_rollout_ref.rollout.enable_rollout_routing_replay
+        ):
+            data = tq.kv_batch_get(
+                keys=batch.keys,
+                partition_id=batch.partition_id,
+                select_fields=[*fields, ROLLOUT_AUX_SLOT],
+            )
+            tq.resolve_aux_fields(data, fields=["routed_experts"])
+        else:
+            data = get_metric_data_with_optional_routed_experts(
+                keys=batch.keys,
+                partition_id=batch.partition_id,
+                fields=fields,
+                moe_lb_metrics_interval=moe_lb_metrics_interval,
+                global_steps=self.global_steps,
+                accumulator=self._rollout_moe_lb_metrics_accumulator,
+                kv_batch_get=tq.kv_batch_get,
+            )
 
         # Only fetch speculative decoding stats when rollout writes them.
         spec_drafts = spec_accepts = spec_verifies = None

@@ -731,12 +731,14 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         priority: int = 0,
         kv_transfer_params: Optional[dict] = None,
         session_id: Optional[str] = None,
+        teacher_cache_salt: Optional[str] = None,
     ) -> TokenOutput:
         """Generate sequence with token-in-token-out.
 
         Args:
             kv_transfer_params: vLLM KV-transfer payload for PD requests.
             session_id: Sticky caller id; turns of one session go to the same DP engine.
+            teacher_cache_salt: Dispatch-step salt for external teacher outputs.
         """
         if self._disaggregation_role == "prefill" and self._pd_decode_peers and kv_transfer_params is None:
             return await self._pd_dispatch(
@@ -865,10 +867,16 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         # (no abort) can advance ``self.global_steps`` before the request finishes, so the
         # version read after generation is the *end* version; staleness metrics need both.
         start_global_steps = self.global_steps
-        salt_global_steps = self._session_salt_version(session_id, start_global_steps)
-        cache_salt = prefix_cache_salt(self.config, salt_global_steps)
-        if cache_salt is not None:
-            prompt["cache_salt"] = cache_salt
+        extra_fields: dict[str, Any] = {}
+        if teacher_cache_salt:
+            # Teacher AuxOutput is keyed by dispatch step, independent of rollout weight versions.
+            prompt["cache_salt"] = teacher_cache_salt
+        else:
+            salt_global_steps = self._session_salt_version(session_id, start_global_steps)
+            cache_salt = prefix_cache_salt(self.config, salt_global_steps)
+            if cache_salt is not None:
+                prompt["cache_salt"] = cache_salt
+                extra_fields["salt_global_steps"] = salt_global_steps
 
         with RLInsightLogger.trace_state(
             "vllm_generate",
@@ -887,9 +895,7 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         # Before the first set_global_steps the admission version is None; report the end version then, so that
         # LLMServerClient's setdefault() does not keep a None start version.
         min_global_steps = self.global_steps if start_global_steps is None else start_global_steps
-        extra_fields = {"global_steps": self.global_steps, "min_global_steps": min_global_steps}
-        if cache_salt is not None:
-            extra_fields["salt_global_steps"] = salt_global_steps
+        extra_fields.update(global_steps=self.global_steps, min_global_steps=min_global_steps)
         # Handle abort case: when the request is aborted by pause_generation(abort),
         # outputs may be empty. Return empty results with stop_reason="aborted"
         # instead of crashing with "IndexError: list index out of range".
@@ -945,6 +951,7 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         routed_experts = None
         if self.config.enable_rollout_routing_replay:
             routed_experts = final_res.outputs[0].routed_experts
+        aux_objects = final_res.outputs[0].aux_objects if self.config.enable_aux_object_store else None
 
         # Determine stop reason from finish_reason
         finish_reason = final_res.outputs[0].finish_reason
@@ -979,6 +986,7 @@ class vLLMHttpServer(BaseRolloutHttpServer):
             token_ids=token_ids,
             log_probs=log_probs,
             routed_experts=routed_experts,
+            aux_objects=aux_objects,
             stop_reason=stop_reason,
             num_preempted=num_preempted,
             extra_fields=extra_fields,
@@ -1370,6 +1378,13 @@ class vLLMHttpServer(BaseRolloutHttpServer):
 
     async def wait_for_requests_to_drain(self):
         await self.engine.wait_for_requests_to_drain()
+
+    async def flush_aux_output(self) -> None:
+        """Drain pending auxiliary-output writes across DP shards without clearing caches."""
+        try:
+            await self.engine.pause_generation(mode="wait", clear_cache=False)
+        finally:
+            await self.engine.resume_generation()
 
     async def abort_all_requests(
         self,

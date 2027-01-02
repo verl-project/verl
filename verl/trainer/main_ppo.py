@@ -170,34 +170,45 @@ class TaskRunnerV1:
         import transfer_queue as tq
 
         from verl.trainer.ppo.v1 import get_trainer_cls
+        from verl.trainer.ppo.v1.tq_aux_output import configure_aux_object_store
 
         trainer_cls = get_trainer_cls(config.trainer.v1.trainer_mode)
 
         config.transfer_queue.enable = True
-        pprint(OmegaConf.to_container(config, resolve=True))
         OmegaConf.resolve(config)
+        aux_state = configure_aux_object_store(config)
+        pprint(OmegaConf.to_container(config, resolve=True))
         self.config = config
 
         # initialize transfer queue
         tq.init(config.transfer_queue)
         succeeded = False
+        trainer_initialized = False
 
         def _finish_tracking():
             tracking = getattr(self.trainer, "logger", None)
             if tracking is not None:
                 tracking.finish(exit_code=0 if succeeded else 1)
 
+        def _cleanup_aux():
+            if trainer_initialized and aux_state is not None:
+                aux_state.cleanup(self.trainer)
+
         with ExitStack() as stack:
+            # Callbacks run in reverse: stop the dataloader, then reclaim aux objects, then close TQ.
             stack.callback(tq.close)
+            stack.callback(_cleanup_aux)
             stack.callback(self._shutdown_streaming_dataloader)
             stack.callback(_finish_tracking)
 
             self.trainer = trainer_cls(config=config)
+            self.trainer.aux_state = aux_state
             if (close_dataloaders := getattr(self.trainer, "close_dataloaders", None)) is not None:
                 stack.callback(close_dataloaders)
             self.trainer.init_tokenizer()
             self.init_streaming_dataloader()
             self.trainer.init(streaming_dataloader=self.streaming_dataloader)
+            trainer_initialized = True
             self.trainer.fit(streaming_dataloader=self.streaming_dataloader)
             succeeded = True
 

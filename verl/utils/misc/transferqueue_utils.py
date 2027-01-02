@@ -63,6 +63,7 @@ except ImportError:
     tq = _MockTQ()
 
 
+from verl.utils.aux_output import ROLLOUT_AUX_SLOT, TEACHER_AUX_SLOT
 from verl.utils.tensor import tensordict_utils as tu
 
 logger = logging.getLogger(__name__)
@@ -186,6 +187,8 @@ async def _async_meta_to_realdata(meta: BatchMeta | KVBatchMeta) -> TensorDict:
 
     tq_client = tq.get_client()
     tensordict = await tq_client.async_get_data(meta)
+    if ROLLOUT_AUX_SLOT in tensordict.keys() or TEACHER_AUX_SLOT in tensordict.keys():
+        tq.resolve_aux_fields(tensordict)
     _normalize_tq_position_ids(tensordict)
 
     for key, val in meta_info.items():

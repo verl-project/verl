@@ -169,7 +169,7 @@ class _DummyWorker:
     distillation_enabled = False
 
     def __init__(self, topk_log_probs: int):
-        self.rollout_config = OmegaConf.create({"topk_log_probs": topk_log_probs})
+        self.rollout_config = OmegaConf.create({"topk_log_probs": topk_log_probs, "enable_aux_object_store": False})
         self.processor = None
         self.reward_loop_worker_handles = None
 

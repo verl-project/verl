@@ -21,7 +21,7 @@ from typing import Any, Callable, Optional
 
 import ray
 from omegaconf import DictConfig
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from ray.actor import ActorHandle
 from ray.util.placement_group import remove_placement_group
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
@@ -35,6 +35,7 @@ from verl.single_controller.ray import (
     SubRayResourcePool,
 )
 from verl.single_controller.ray.base import get_master_addr_port, sort_placement_group_by_node_ip
+from verl.utils.aux_output import AuxSpan
 from verl.utils.distributed.device import get_device_name, get_resource_name
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import HFModelConfig, RolloutConfig
@@ -93,6 +94,8 @@ class TokenOutput(BaseModel):
     """logprobs of response token ids"""
     routed_experts: Optional[Any] = None
     """routed experts of response token ids"""
+    aux_objects: Optional[list[AuxSpan]] = Field(default=None, exclude=True)
+    """auxiliary object-store spans for auxiliary outputs"""
     stop_reason: Optional[str] = None
     """stop reason: 'completed', 'length', 'aborted', or None for unknown"""
     num_preempted: Optional[int] = None
