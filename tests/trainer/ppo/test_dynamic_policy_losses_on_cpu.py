@@ -19,6 +19,7 @@ import torch
 from torch.fx.experimental.proxy_tensor import make_fx
 
 from verl.trainer.ppo.core_algos import (
+    compute_policy_loss_dppo_kl,
     compute_policy_loss_dro,
     compute_policy_loss_vanilla,
 )
@@ -36,6 +37,35 @@ def _actor_config(*, loss_mode: str, dro_beta=None) -> ActorConfig:
         loss_agg_mode="token-mean",
         policy_loss=PolicyLossConfig(loss_mode=loss_mode, dro_beta=dro_beta),
     )
+
+
+@pytest.mark.parametrize(
+    "dtype,old,current",
+    [(torch.bfloat16, -0.01, -0.001), (torch.float16, -0.006, -0.0001), (torch.float32, -0.0043, -2.5e-8)],
+)
+def test_dppo_kl_clipping_near_probability_one(dtype, old, current):
+    config = ActorConfig(
+        strategy="fsdp",
+        rollout_n=1,
+        ppo_micro_batch_size_per_gpu=1,
+        clip_ratio_low=0.05,
+        clip_ratio_high=0.05,
+        policy_loss=PolicyLossConfig(loss_mode="dppo_kl"),
+    )
+    # The first two changes are inside the KL threshold. The last two are outside,
+    # but only the positive advantage should be clipped when probability increases.
+    old_log_prob = torch.tensor([[old, -0.001, -0.02, -0.02]], dtype=dtype)
+    log_prob = torch.tensor([[current, -0.053, -0.00001, -0.00001]], dtype=dtype, requires_grad=True)
+    advantages = torch.tensor([[1.0, -1.0, 1.0, -1.0]])
+    loss, metrics = compute_policy_loss_dppo_kl(
+        old_log_prob, log_prob, advantages, torch.ones_like(advantages), config=config
+    )
+    loss.backward()
+
+    assert metrics["actor/pg_clipfrac"] == pytest.approx(0.25)
+    ratio = (log_prob.detach() - old_log_prob).exp()
+    expected_grad = -advantages * ratio * torch.tensor([[1, 1, 0, 1]]) / 4
+    torch.testing.assert_close(log_prob.grad, expected_grad.to(dtype))
 
 
 def test_dro_matches_direct_formula_and_requires_positive_beta():
