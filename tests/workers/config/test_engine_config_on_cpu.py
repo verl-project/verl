@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 
 from verl.workers.config.engine import FSDPEngineConfig, McoreEngineConfig
@@ -43,6 +47,32 @@ class TestMcoreEngineConfig:
     def test_offload_flags(self, offload_field):
         config = McoreEngineConfig(**{offload_field: True})
         assert getattr(config, offload_field) is True
+
+    @pytest.mark.parametrize("vision_dim", [None, 1024])
+    def test_deepseek_v4_cp_provider_overrides(self, monkeypatch, vision_dim):
+        pytest.importorskip("megatron.core")
+        from verl.workers.engine.megatron.transformer_impl import MegatronEngine
+
+        engine = object.__new__(MegatronEngine)
+        engine.engine_config = McoreEngineConfig(context_parallel_size=2)
+        hf_config = SimpleNamespace(model_type="deepseek_v4", vision_dim=vision_dim)
+        engine.model_config = Mock(hf_config=hf_config, mtp=SimpleNamespace(enable=False), lora={})
+        engine._real_nvfp4_enabled = engine.enable_routing_replay = False
+
+        bridge = Mock()
+        monkeypatch.setitem(sys.modules, "verl.workers.engine.megatron.models.bridge", bridge)
+        provider = bridge.AutoBridge.from_hf_pretrained.return_value.to_megatron_provider.return_value
+        provider.mtp_num_layers = 0
+        engine._build_tf_config()
+
+        overrides = provider.apply_overrides_and_finalize.call_args.kwargs["overrides"]
+        assert overrides["context_parallel_size"] == 2
+        if vision_dim is None:
+            assert overrides["cp_partition_mode"] == "contiguous"
+            assert overrides["sequence_packing_scheduler"] == "default_dynamic_cp"
+        else:
+            assert "cp_partition_mode" not in overrides
+            assert "sequence_packing_scheduler" not in overrides
 
 
 class TestFSDPEngineConfigCPU:
