@@ -274,24 +274,35 @@ def compute_gae_advantage_return(
 
     """
     with torch.no_grad():
-        nextvalues = 0
-        lastgaelam = 0
-        advantages_reversed = []
         gen_len = token_level_rewards.shape[-1]
+        dtype = torch.promote_types(token_level_rewards.dtype, values.dtype)
+        device = values.device
+        if gen_len == 0:
+            empty = torch.empty(token_level_rewards.shape, dtype=dtype, device=device)
+            return empty, empty.clone()
+
+        mask = response_mask.bool()
+        nextvalues = torch.zeros(values.shape[0], dtype=dtype, device=device)
+        lastgaelam = torch.zeros(values.shape[0], dtype=dtype, device=device)
+        advantages_reversed = []
 
         for t in reversed(range(gen_len)):
+            t_mask = mask[:, t]
             delta = token_level_rewards[:, t] + gamma * nextvalues - values[:, t]
             lastgaelam_ = delta + gamma * lam * lastgaelam
 
-            # skip values and TD-error on observation tokens
-            nextvalues = values[:, t] * response_mask[:, t] + (1 - response_mask[:, t]) * nextvalues
-            lastgaelam = lastgaelam_ * response_mask[:, t] + (1 - response_mask[:, t]) * lastgaelam
+            # skip values and TD-error on observation/padding tokens without multiplying NaN by 0
+            nextvalues = torch.where(t_mask, values[:, t], nextvalues)
+            lastgaelam = torch.where(t_mask, lastgaelam_, lastgaelam)
 
             advantages_reversed.append(lastgaelam)
         advantages = torch.stack(advantages_reversed[::-1], dim=1)
 
-        returns = advantages + values
-        advantages = verl_F.masked_whiten(advantages, response_mask)
+        returns = torch.where(mask, advantages + values, 0)
+        if mask.any():
+            advantages = torch.where(mask, verl_F.masked_whiten(advantages, response_mask), 0)
+        else:
+            advantages = torch.zeros_like(advantages)
     return advantages, returns
 
 
