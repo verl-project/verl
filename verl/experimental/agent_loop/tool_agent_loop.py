@@ -149,7 +149,7 @@ class ToolAgentLoop(AgentLoopBase):
         request_id = self._make_request_id(priority, self.rollout_config.full_determinism)
         if self.rollout_config.full_determinism:
             request_id = kwargs.get("__request_id__", request_id)
-        tools_kwargs = kwargs.get("tools_kwargs", {})
+        tools_kwargs = kwargs.get("tools_kwargs") or {}
 
         agent_data = AgentData(
             messages=messages,
@@ -504,8 +504,8 @@ class ToolAgentLoop(AgentLoopBase):
                 tool_execution_response, tool_reward, res = normalize_function_tool_return(raw)
             else:
                 # BaseTool subclass
-                kwargs = tools_kwargs.get(tool_name, {})
-                instance_id, _ = await tool.create(create_kwargs=kwargs.get("create_kwargs", {}))
+                tool_kwargs = (tools_kwargs or {}).get(tool_name) or {}
+                instance_id, _ = await tool.create(create_kwargs=tool_kwargs.get("create_kwargs") or {})
                 tool_execution_response, tool_reward, res = await tool.execute(
                     instance_id, tool_args, agent_data=agent_data
                 )

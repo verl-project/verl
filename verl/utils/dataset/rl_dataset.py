@@ -396,15 +396,19 @@ class RLHFDataset(Dataset):
         # Remove this after deprecate DataProto by TensorDict.
         row_dict["dummy_tensor"] = torch.tensor([0], dtype=torch.uint8)
 
-        # add index for each prompt
-        if "extra_info" not in row_dict or row_dict["extra_info"] is None:
-            row_dict["extra_info"] = dict()
-        index = row_dict.get("extra_info", {}).get("index", 0)
-        tools_kwargs = row_dict.get("extra_info", {}).get("tools_kwargs", {})
-        interaction_kwargs = row_dict.get("extra_info", {}).get("interaction_kwargs", {})
-        need_tools_kwargs = row_dict.get("extra_info", {}).get("need_tools_kwargs", self.need_tools_kwargs)
+        # Concatenating datasets can fill missing fields in extra_info with None.
+        extra_info = row_dict.get("extra_info") or {}
+        row_dict["extra_info"] = extra_info
+        index = extra_info.get("index")
+        if index is None:
+            index = 0
+        tools_kwargs = extra_info.get("tools_kwargs") or {}
+        interaction_kwargs = extra_info.get("interaction_kwargs") or {}
+        need_tools_kwargs = extra_info.get("need_tools_kwargs")
+        if need_tools_kwargs is None:
+            need_tools_kwargs = self.need_tools_kwargs
         if need_tools_kwargs and not tools_kwargs:
-            logger.warning("tools_kwargs is empty for index %s, data source: %s", index, row_dict["data_source"])
+            logger.warning("tools_kwargs is empty for index %s, data source: %s", index, row_dict.get("data_source"))
         row_dict["index"] = index
         row_dict["tools_kwargs"] = tools_kwargs
         row_dict["interaction_kwargs"] = interaction_kwargs

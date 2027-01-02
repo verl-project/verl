@@ -20,10 +20,17 @@ instead of generic exception strings.
 
 import unittest
 from dataclasses import dataclass, field
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+from omegaconf import OmegaConf
 
 from verl.experimental.agent_loop.tools.schemas import ToolResponse
+from verl.utils.dataset.rl_dataset import RLHFDataset
 
 
 @dataclass
@@ -109,6 +116,46 @@ class TestCallToolErrorHandling(unittest.IsolatedAsyncioTestCase):
         response, reward, _ = await self.loop._call_tool(tool_call, {}, self.agent_data)
         assert reward == 1.0
         assert "OK" in response.text
+
+    async def test_null_tools_kwargs(self):
+        """Custom loaders may pass null at any level of a tool's creation options."""
+        tool = self.tools["calculator"]
+        tool_call = FakeFunctionCall("calculator", "{}")
+        for options in (None, {"calculator": None}, {"calculator": {"create_kwargs": None}}):
+            with self.subTest(options=options), patch.object(tool, "create", wraps=tool.create) as create:
+                response, reward, _ = await self.loop._call_tool(tool_call, options, self.agent_data)
+                create.assert_awaited_once_with(create_kwargs={})
+                assert response.text == "OK: {}"
+                assert reward == 1.0
+
+    async def test_mixed_parquet_tool_options(self):
+        """Adding a file with explicit options must not break tools on other rows."""
+        tools_kwargs = {"calculator": {"create_kwargs": {"digits": 4}}}
+        interaction_kwargs = {"name": "math"}
+        extras = [{"index": 0}, {"index": 1, "tools_kwargs": tools_kwargs, "interaction_kwargs": interaction_kwargs}]
+        config = OmegaConf.create({"filter_overlong_prompts": False, "shuffle": False})
+        with TemporaryDirectory() as tmp:
+            files = []
+            for i, extra in enumerate(extras):
+                path = Path(tmp) / f"{i}.parquet"
+                prompt = [{"role": "user", "content": "What is 3 plus 4?"}]
+                row = {"prompt": prompt, "agent_name": "tool_agent", "extra_info": extra}
+                pq.write_table(pa.Table.from_pylist([row]), path)
+                files.append(str(path))
+            dataset = RLHFDataset(files, tokenizer=None, config=config)
+            first, second = dataset[0], dataset[1]
+
+        assert first["tools_kwargs"] == first["interaction_kwargs"] == {}
+        assert second["tools_kwargs"] == tools_kwargs
+        assert second["interaction_kwargs"] == interaction_kwargs
+        tool = self.tools["calculator"]
+        tool_call = FakeFunctionCall("calculator", '{"a": 3, "b": 4}')
+        for row, expected in ((first, {}), (second, {"digits": 4})):
+            with patch.object(tool, "create", wraps=tool.create) as create:
+                response, reward, _ = await self.loop._call_tool(tool_call, row["tools_kwargs"], self.agent_data)
+                create.assert_awaited_once_with(create_kwargs=expected)
+                assert response.text == "OK: {'a': 3, 'b': 4}"
+                assert reward == 1.0
 
     async def test_unknown_function_name(self):
         """Unknown function name should list available tools."""
