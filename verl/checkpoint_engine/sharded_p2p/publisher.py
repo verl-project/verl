@@ -30,6 +30,7 @@ from verl.workers.engine.hf_shard import HFShardSource
 
 from .flow import StreamTargetFlow
 from .layout import StreamWindow
+from .topology import PeerLocality, collect_local_locality
 from .transport import (
     allocate_buffer,
     copy_tensor_bytes,
@@ -88,6 +89,7 @@ class StreamPublisher:
         self._flow: Optional[StreamTargetFlow] = None
         self._buffers: list[torch.Tensor] = []
         self._mems: list[MemHandle] = []
+        self._locality: Optional[PeerLocality] = None
 
     def _ensure_engine(self) -> P2PEngine:
         if self._p2p is None:
@@ -156,6 +158,8 @@ class StreamPublisher:
         """Ensure P2P target, ZMQ ROUTER, and registered ring exist; return target metadata."""
         self._ensure_ring()
         assert self._p2p is not None and self._flow is not None
+        if self._locality is None:
+            self._locality = collect_local_locality()
         p2p = self._p2p
         regions = [mem.remote_region for mem in self._mems]
         peer_id = regions[0].peer if regions else f"trainer-{rank}-{id(self):x}"
@@ -168,6 +172,7 @@ class StreamPublisher:
             bucket_size=self.bucket_size,
             num_buffers=self.num_buffers,
             publish_mode="stream",
+            locality=self._locality.to_wire_dict() or None,
         )
 
     @torch.no_grad()

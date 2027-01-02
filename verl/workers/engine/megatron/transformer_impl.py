@@ -787,6 +787,16 @@ class MegatronEngine(BaseEngine):
             return mpu.get_dynamic_data_context_parallel_groups(group_size=1)
         return mpu.get_data_parallel_group()
 
+    def get_weight_replica_rank(self) -> int:
+        dp_cp_world = mpu.get_data_parallel_world_size(with_context_parallel=True)
+        try:
+            edp_world = mpu.get_expert_data_parallel_world_size()
+        except Exception:  # noqa: BLE001
+            edp_world = dp_cp_world
+        if edp_world > dp_cp_world:
+            return int(mpu.get_expert_data_parallel_rank())
+        return int(mpu.get_data_parallel_rank(with_context_parallel=True))
+
     def get_model_parallel_group(self):
         return mpu.get_model_parallel_group()
 

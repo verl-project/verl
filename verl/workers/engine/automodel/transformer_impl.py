@@ -321,6 +321,13 @@ class AutomodelEngine(BaseEngine):
             return self.device_mesh.get_group(mesh_dim="dp")
         return torch.distributed.group.WORLD
 
+    def get_weight_replica_rank(self) -> int:
+        if self.device_mesh is not None and "dp_replicate" in self.device_mesh.mesh_dim_names:
+            return int(self.device_mesh.get_local_rank("dp_replicate"))
+        if getattr(self.engine_config, "distributed_strategy", None) == "ddp" and torch.distributed.is_initialized():
+            return int(torch.distributed.get_rank())
+        return 0
+
     def is_mp_src_rank_with_outputs(self):
         if self.device_mesh is not None and "tp" in self.device_mesh.mesh_dim_names:
             if self.device_mesh["tp"].size() > 1:

@@ -259,6 +259,16 @@ class BaseEngine:
     def get_data_parallel_group(self):
         raise NotImplementedError
 
+    def get_weight_replica_rank(self) -> int:
+        """Return the 0-based model-weight replica domain index for this trainer rank.
+
+        Trainer ranks sharing the same return value collectively hold one model replica
+        (e.g. HSDP ``dp_replicate`` rank in FSDP/VeOmni/TorchTitan/AutoModel, or
+        ``dp_cp`` / ``edp`` replica rank in Megatron). Returns ``0`` when weights are
+        sharded across all ranks without DP replication (pure FSDP / ``dp_replicate == 1``).
+        """
+        return 0
+
     def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
         """
         Move model parameters, optimizer states, or both to the specified device.

@@ -71,13 +71,21 @@ class ShardedP2PWeightReceiver:
         if publish_mode == "snapshot":
             raise NotImplementedError("sharded_p2p publish_mode='snapshot' is not yet implemented")
         recv_buffers = int(kwargs.pop("recv_buffers", 2))
+        max_concurrent_reads = int(kwargs.pop("max_concurrent_reads", 0))
         nested_p2p_opts = kwargs.pop("p2p_options", None)
         if isinstance(nested_p2p_opts, dict):
             kwargs.update(nested_p2p_opts)
         kwargs.pop("layout_mode", None)
         kwargs.pop("num_buffers", None)
 
-        cfg_key = (int(bucket_size), json.dumps({"recv_buffers": recv_buffers, **kwargs}, sort_keys=True, default=str))
+        cfg_key = (
+            int(bucket_size),
+            json.dumps(
+                {"recv_buffers": recv_buffers, "max_concurrent_reads": max_concurrent_reads, **kwargs},
+                sort_keys=True,
+                default=str,
+            ),
+        )
         if self._puller is None or self._cfg_key != cfg_key:
             if self._puller is not None:
                 self._puller.close()
@@ -89,6 +97,7 @@ class ShardedP2PWeightReceiver:
                 recv_buffers=recv_buffers,
                 ephemeral_buffers=bool(kwargs.pop("ephemeral_buffers", False)),
                 timeout=float(kwargs.pop("timeout", 300.0)),
+                max_concurrent_reads=max_concurrent_reads,
                 p2p_options=kwargs,
             )
             self._cfg_key = cfg_key
@@ -104,6 +113,7 @@ class ShardedP2PWeightReceiver:
         stream_plan: Optional[dict[str, Any]] = None,
         *,
         peer_rank_map: Optional[dict[str, int]] = None,
+        num_readers: Optional[int] = None,
         plan_id: Optional[str] = None,
         active_only: bool = False,
     ) -> dict[str, Any]:
@@ -118,10 +128,14 @@ class ShardedP2PWeightReceiver:
         reader_idx = None
         if peer_rank_map is not None and self._puller.peer_id in peer_rank_map:
             reader_idx = int(peer_rank_map[self._puller.peer_id])
+        resolved_num_readers = (
+            int(num_readers) if num_readers is not None else (len(peer_rank_map) if peer_rank_map is not None else None)
+        )
         if self._puller.connect_targets(
             targets,
             windows,
             reader_index=reader_idx,
+            num_readers=resolved_num_readers,
             plan_id=resolved_plan_id,
             active_only=active_only,
         ):
@@ -140,6 +154,7 @@ class ShardedP2PWeightReceiver:
                 target_metas=payload["target_metas"],
                 stream_plan=payload.get("stream_plan"),
                 peer_rank_map=payload.get("peer_rank_map"),
+                num_readers=payload.get("num_readers"),
                 plan_id=payload.get("plan_id"),
                 active_only=bool(payload.get("active_only", False)),
             )

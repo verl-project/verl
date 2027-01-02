@@ -897,6 +897,11 @@ class CheckpointEngineManager:
         pool_targets: RolloutPoolTargets | None = None,
     ) -> dict[str, Any]:
         """Direct server-driven one-sided READ ShardedP2P sync (colocated + standalone, zero CEWorkers)."""
+        from verl.checkpoint_engine.sharded_p2p.topology import (
+            PeerLocality,
+            align_readers_to_trainer_domains,
+            summarize_domain_alignment,
+        )
         from verl.checkpoint_engine.sharded_p2p.wire import ShardedP2PTargetMeta
 
         if pool_targets is None:
@@ -988,6 +993,7 @@ class CheckpointEngineManager:
                 )
 
             rollout_peer_ids: list[str] = []
+            raw_rollout_localities: list[PeerLocality] = []
             all_rollout_cached = not trainer_restarted
             for idx, (server_items, expected_ws) in enumerate(
                 zip(per_server_wire, pool_targets.replica_world_sizes, strict=True)
@@ -1000,6 +1006,7 @@ class CheckpointEngineManager:
                     )
                 for item in server_items:
                     rollout_peer_ids.append(str(item["peer_id"]))
+                    raw_rollout_localities.append(PeerLocality.from_wire_dict(item.get("locality")))
                     if item.get("plan_id") != plan_id:
                         all_rollout_cached = False
 
@@ -1014,11 +1021,35 @@ class CheckpointEngineManager:
                 seen_peer_ids.add(pid)
 
             n_readers = len(rollout_peer_ids)
-            peer_rank_map = {pid: idx for idx, pid in enumerate(rollout_peer_ids)}
+            trainer_dp_ranks = tuple(m.dp_replica_rank for m in trainer_metas)
+            topo_cache = getattr(self, "_sharded_p2p_topo_cache", None)
+            topo_cache_key = (
+                plan_id,
+                tuple(m.peer_id for m in trainer_metas),
+                trainer_dp_ranks,
+                tuple(rollout_peer_ids),
+            )
+            if not trainer_restarted and topo_cache is not None and topo_cache[0] == topo_cache_key:
+                peer_rank_map, dp_groups, trainer_locs, rollout_locs = topo_cache[1]
+            else:
+                trainer_locs = [PeerLocality.from_wire_dict(m.locality) for m in trainer_metas]
+                rollout_locs = raw_rollout_localities
+                peer_rank_map, dp_groups = align_readers_to_trainer_domains(
+                    trainer_dp_ranks=trainer_dp_ranks,
+                    trainer_localities=trainer_locs,
+                    rollout_peer_ids=rollout_peer_ids,
+                    rollout_localities=rollout_locs,
+                )
+                self._sharded_p2p_topo_cache = (
+                    topo_cache_key,
+                    (peer_rank_map, dp_groups, trainer_locs, rollout_locs),
+                )
+
             init_payload: dict[str, Any] = {
                 "target_metas": [m.to_wire_dict() for m in trainer_metas],
                 "plan_id": plan_id,
                 "peer_rank_map": peer_rank_map,
+                "num_readers": n_readers,
                 "active_only": True,
             }
             if not all_rollout_cached:
@@ -1035,7 +1066,7 @@ class CheckpointEngineManager:
                 ]
             )
             reader_counts_cache = getattr(self, "_sharded_p2p_reader_counts_cache", None)
-            counts_cache_key = (plan_id, tuple(rollout_peer_ids))
+            counts_cache_key = (plan_id, tuple(rollout_peer_ids), tuple(peer_rank_map[pid] for pid in rollout_peer_ids))
             cached_counts = (
                 reader_counts_cache[1]
                 if (
@@ -1065,6 +1096,7 @@ class CheckpointEngineManager:
             else:
                 rollout_init_results = await pool_targets.sharded_p2p_rpc("init", init_payload)
                 exact_counts = [0] * n_trainers
+                per_reader_active: list[list[int]] = []
                 have_active_info = True
                 for server_items in rollout_init_results:
                     if not isinstance(server_items, list):
@@ -1074,12 +1106,23 @@ class CheckpointEngineManager:
                         if not isinstance(item, dict) or "active_publishers" not in item:
                             have_active_info = False
                             break
-                        for pub_rank in item["active_publishers"]:
-                            exact_counts[int(pub_rank)] += 1
+                        pubs = [int(pub_rank) for pub_rank in item["active_publishers"]]
+                        per_reader_active.append(pubs)
+                        for pub_rank in pubs:
+                            exact_counts[pub_rank] += 1
                     if not have_active_info:
                         break
                 trainer_num_readers = exact_counts if have_active_info else [n_readers] * n_trainers
                 self._sharded_p2p_reader_counts_cache = (counts_cache_key, list(trainer_num_readers))
+                if have_active_info:
+                    alignment_summary = summarize_domain_alignment(
+                        dp_groups=dp_groups,
+                        trainer_localities=trainer_locs,
+                        rollout_localities=rollout_locs,
+                        per_reader_active_publishers=per_reader_active,
+                    )
+                    self._sharded_p2p_alignment_summary = alignment_summary
+                    logger.info("sharded_p2p direct domain alignment: %s", alignment_summary)
                 actor_init_kwargs = {
                     "method": ["init_process_group"] * n_trainers,
                     "rank": list(range(n_trainers)),

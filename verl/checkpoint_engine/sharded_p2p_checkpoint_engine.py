@@ -65,6 +65,8 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         recv_buffers: int = 2,
         ephemeral_buffers: bool = False,
         timeout: float = 300.0,
+        max_concurrent_reads: int = 0,
+        dp_replica_rank: Optional[int] = None,
         box_source: Optional[str] = None,
         **p2p_options: Any,
     ) -> None:
@@ -85,6 +87,8 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         self.recv_buffers = int(recv_buffers)
         self.ephemeral_buffers = bool(ephemeral_buffers)
         self.timeout = float(timeout)
+        self.max_concurrent_reads = max(int(max_concurrent_reads), 0)
+        self.dp_replica_rank = None if dp_replica_rank is None else int(dp_replica_rank)
         self.box_source = box_source
         nested_p2p_opts = p2p_options.pop("p2p_options", None)
         self.p2p_options = dict(p2p_options)
@@ -123,6 +127,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                 recv_buffers=self.recv_buffers,
                 ephemeral_buffers=self.ephemeral_buffers,
                 timeout=self.timeout,
+                max_concurrent_reads=self.max_concurrent_reads,
                 p2p_options=self.p2p_options,
             )
         return self._puller
@@ -137,7 +142,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         if role == "rollout":
             return self._ensure_puller().prepare()
         meta = self._ensure_publisher().prepare(rank=self._rank)
-        return dataclasses.replace(meta, cached_plan_id=self._plan_id)
+        return dataclasses.replace(meta, cached_plan_id=self._plan_id, dp_replica_rank=self.dp_replica_rank)
 
     def init_process_group(
         self,
@@ -189,6 +194,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                 parsed_targets,
                 parsed_windows,
                 reader_index=max(int(rank) - int(num_trainers), 0),
+                num_readers=int(num_readers) if int(num_readers) > 0 else None,
                 plan_id=resolved_plan_id,
             )
 

@@ -658,6 +658,10 @@ class VeOmniEngine(FSDPEngine):
         else:
             return torch.distributed.group.WORLD
 
+    def get_weight_replica_rank(self) -> int:
+        ps = parallel_state.get_parallel_state()
+        return int(ps.dp_replicate_rank) if ps.dp_replicate_enabled else 0
+
     def get_model_parallel_group(self):
         raise NotImplementedError
 

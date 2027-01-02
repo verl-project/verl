@@ -56,6 +56,14 @@ from .layout import (
 from .publisher import StreamPublisher
 from .puller import StreamPuller
 from .receiver import ShardedP2PWeightReceiver
+from .topology import (
+    PeerLocality,
+    align_readers_to_trainer_domains,
+    build_trainer_dp_groups,
+    collect_local_locality,
+    local_publisher_sets,
+    summarize_domain_alignment,
+)
 from .transport import (
     PUBLISH_MODES,
     allocate_buffer,
@@ -81,6 +89,7 @@ __all__ = [
     "LoadAction",
     "PUBLISH_MODES",
     "PackItem",
+    "PeerLocality",
     "RankLocalBakeSource",
     "ReadBatch",
     "ReadPlan",
@@ -103,13 +112,16 @@ __all__ = [
     "WHOLE_ACTION",
     "WeightInstaller",
     "Whole",
+    "align_readers_to_trainer_domains",
     "allocate_buffer",
     "assign_duplicates",
     "assign_stream_duplicates",
     "box_ranges",
     "build_read_plan",
     "build_slab_layout",
+    "build_trainer_dp_groups",
     "coalesce",
+    "collect_local_locality",
     "compile_read_batches",
     "compile_stream_windows",
     "compress_stream_plan_wire",
@@ -119,6 +131,7 @@ __all__ = [
     "is_column_major",
     "layout_from_wire",
     "layout_to_wire",
+    "local_publisher_sets",
     "record_device_event",
     "reject_legacy_write_kwargs",
     "resolve_staging_device",
@@ -127,5 +140,6 @@ __all__ = [
     "split_meta",
     "stream_plan_from_wire",
     "stream_plan_to_wire",
+    "summarize_domain_alignment",
     "wait_device_event_async",
 ]

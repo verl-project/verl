@@ -759,15 +759,19 @@ def _assign_replica_affinity_skips(
     holders: Mapping[SegmentKey, list[int]],
     num_publishers: int,
     reader: int,
+    *,
+    num_readers: Optional[int] = None,
+    local_publishers: Optional[tuple[Container[int], Container[int]]] = None,
 ) -> list[set[SegmentKey]]:
-    """Replica-affinity deduplication: pin each reader to one trainer replica per owner group.
+    """Domain-aligned replica-affinity deduplication: pin each reader to one trainer replica.
 
     Processes smaller-fanout duplicated owner sets first (e.g. HSDP ``dp_replicate`` groups of
-    size ``R``) so ``affinity_pubs`` records the exact trainer replica chosen for ``reader`` via
-    ``owners[reader % len(owners)]``. Larger-fanout replicated tensors (e.g. norms/embeddings
-    present on all ``N`` ranks) then prefer owners already inside ``affinity_pubs``, bounding
-    each reader's peer degree to ``O(dp_shard)`` instead of ``O(N_trainer)`` while preserving
-    exact uniform load balance across all ``N_rollout`` readers.
+    size ``R``) so ``affinity_pubs`` records the exact trainer replica chosen for ``reader``.
+    When ``num_readers`` is supplied (Phase #3.1 domain alignment), uses contiguous block
+    partitioning ``owners[(reader * len(owners)) // num_readers]`` so contiguous rollout blocks
+    map 1:1 onto ``Trainer DP-x`` instead of ``R x R`` modulo interleaving, while preferring
+    same-device/same-node publishers for intra-group replicated tensors (norms/routers/scales).
+    When ``num_readers`` is ``None``, preserves legacy ``owners[reader % len(owners)]`` behavior.
     """
     skips: list[set[SegmentKey]] = [set() for _ in range(num_publishers)]
     dup_items = [(seg_key, owners) for seg_key, owners in holders.items() if len(owners) >= 2]
@@ -775,6 +779,8 @@ def _assign_replica_affinity_skips(
         return skips
 
     dup_items.sort(key=lambda item: len(item[1]))
+    same_dev_pubs, same_node_pubs = local_publishers if local_publishers is not None else ((), ())
+    use_block = num_readers is not None and num_readers > 0
     affinity_pubs: set[int] = set()
     # Cache chosen keeper per distinct owner-tuple to stay O(num_unique_owner_sets) in Python.
     chosen_by_owners: dict[tuple[int, ...], int] = {}
@@ -783,10 +789,43 @@ def _assign_replica_affinity_skips(
         keep = chosen_by_owners.get(ot)
         if keep is None:
             preferred = [o for o in owners if o in affinity_pubs]
-            if preferred:
-                keep = preferred[reader % len(preferred)]
+            if use_block:
+                assert num_readers is not None
+                block_idx = min((reader * len(owners)) // num_readers, len(owners) - 1)
+                block_cand = owners[block_idx]
+                if preferred:
+                    # When all affinity publishers own this tensor (e.g. full-world replicated
+                    # norms/routers), prefer exact same-device IPC inside the reader's DP domain
+                    # without adding any extra peer.
+                    if len(preferred) == len(affinity_pubs):
+                        dev_hits = [o for o in preferred if o in same_dev_pubs]
+                        if dev_hits:
+                            keep = dev_hits[reader % len(dev_hits)]
+                        elif block_cand in affinity_pubs:
+                            keep = block_cand
+                        else:
+                            node_hits = [o for o in preferred if o in same_node_pubs]
+                            keep = (
+                                node_hits[reader % len(node_hits)] if node_hits else preferred[reader % len(preferred)]
+                            )
+                    elif block_cand in affinity_pubs:
+                        keep = block_cand
+                    else:
+                        dev_hits = [o for o in preferred if o in same_dev_pubs]
+                        if dev_hits:
+                            keep = dev_hits[reader % len(dev_hits)]
+                        else:
+                            node_hits = [o for o in preferred if o in same_node_pubs]
+                            keep = (
+                                node_hits[reader % len(node_hits)] if node_hits else preferred[reader % len(preferred)]
+                            )
+                else:
+                    keep = block_cand
             else:
-                keep = owners[reader % len(owners)]
+                if preferred:
+                    keep = preferred[reader % len(preferred)]
+                else:
+                    keep = owners[reader % len(owners)]
             affinity_pubs.add(keep)
             chosen_by_owners[ot] = keep
         for owner in owners:
@@ -795,23 +834,41 @@ def _assign_replica_affinity_skips(
     return skips
 
 
-def assign_duplicates(layouts: Sequence[SlabLayout], reader: int = 0) -> list[set[SegmentKey]]:
+def assign_duplicates(
+    layouts: Sequence[SlabLayout],
+    reader: int = 0,
+    *,
+    num_readers: Optional[int] = None,
+    local_publishers: Optional[tuple[Container[int], Container[int]]] = None,
+) -> list[set[SegmentKey]]:
     """Per publisher, the exact ``(name, offset, shape)`` keys a reader skips as duplicates.
 
-    Uses replica-affinity owner pinning so readers stay within a single HSDP / DP replica
-    (``O(dp_shard)`` peers instead of ``O(N_trainer)``) while evenly load-balancing readers
-    across all replicas. Keying by exact ``(name, offset, shape)`` ensures a publisher holding
-    both a duplicated box and a unique box of the same tensor never drops the unique box.
+    Uses domain-aligned replica-affinity owner pinning so readers stay within a single HSDP / DP
+    replica (``O(dp_shard)`` peers instead of ``O(N_trainer)``) while evenly load-balancing
+    readers across all replicas. Keying by exact ``(name, offset, shape)`` ensures a publisher
+    holding both a duplicated box and a unique box of the same tensor never drops the unique box.
     """
     holders: dict[SegmentKey, list[int]] = {}
     for index, layout in enumerate(layouts):
         for segment in layout.segments:
             holders.setdefault(segment.key, []).append(index)
-    return _assign_replica_affinity_skips(holders, len(layouts), reader)
+    return _assign_replica_affinity_skips(
+        holders,
+        len(layouts),
+        reader,
+        num_readers=num_readers,
+        local_publishers=local_publishers,
+    )
 
 
-def assign_stream_duplicates(windows: Sequence[StreamWindow], reader: int = 0) -> list[set[SegmentKey]]:
-    """Global replica-affinity deduplication across all :class:`StreamWindow`s for stream mode.
+def assign_stream_duplicates(
+    windows: Sequence[StreamWindow],
+    reader: int = 0,
+    *,
+    num_readers: Optional[int] = None,
+    local_publishers: Optional[tuple[Container[int], Container[int]]] = None,
+) -> list[set[SegmentKey]]:
+    """Global domain-aligned replica-affinity deduplication across all :class:`StreamWindow`s.
 
     Ensures a replicated box placed in different windows on different trainers is still read
     exactly once per reader, keeps each reader pinned to one trainer replica, and balances
@@ -828,13 +885,21 @@ def assign_stream_duplicates(windows: Sequence[StreamWindow], reader: int = 0) -
                 if not owners or owners[-1] != pub:
                     if pub not in owners:
                         owners.append(pub)
-    return _assign_replica_affinity_skips(holders, num_publishers, reader)
+    return _assign_replica_affinity_skips(
+        holders,
+        num_publishers,
+        reader,
+        num_readers=num_readers,
+        local_publishers=local_publishers,
+    )
 
 
 def active_publishers_for_layouts(
     window_layouts: Sequence[tuple[int, Sequence[SlabLayout]]],
     *,
     reader: int = 0,
+    num_readers: Optional[int] = None,
+    local_publishers: Optional[tuple[Container[int], Container[int]]] = None,
     boxes: Optional[Mapping[str, Any]] = None,
 ) -> list[int]:
     """Return sorted publisher ranks from which ``reader`` pulls at least one byte across all windows."""
@@ -844,7 +909,12 @@ def active_publishers_for_layouts(
         StreamWindow(window_id=wid, layouts=tuple(layouts), pack_items=tuple(() for _ in layouts))
         for wid, layouts in window_layouts
     ]
-    skips = assign_stream_duplicates(dummy_windows, reader=reader)
+    skips = assign_stream_duplicates(
+        dummy_windows,
+        reader=reader,
+        num_readers=num_readers,
+        local_publishers=local_publishers,
+    )
     num_pubs = len(window_layouts[0][1])
     active: list[int] = []
     for pub in range(num_pubs):
@@ -924,6 +994,8 @@ def compile_read_batches(
     max_batch_bytes: int,
     *,
     reader: int = 0,
+    num_readers: Optional[int] = None,
+    local_publishers: Optional[tuple[Container[int], Container[int]]] = None,
     align: int = DEFAULT_ALIGN,
     skips: Optional[Sequence[Container[SegmentKey]]] = None,
 ) -> list[ReadBatch]:
@@ -941,7 +1013,11 @@ def compile_read_batches(
     if max_batch_bytes <= 0:
         raise ValueError(f"max_batch_bytes must be positive, got {max_batch_bytes}")
 
-    resolved_skips = assign_duplicates(layouts, reader=reader) if skips is None else skips
+    resolved_skips = (
+        assign_duplicates(layouts, reader=reader, num_readers=num_readers, local_publishers=local_publishers)
+        if skips is None
+        else skips
+    )
     batches: list[ReadBatch] = []
     cur_plans: dict[int, ReadPlan] = {}
     cur_raw_ranges: dict[int, list[tuple[int, int, int]]] = {}

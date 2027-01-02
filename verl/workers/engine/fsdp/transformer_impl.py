@@ -618,6 +618,11 @@ class FSDPEngine(BaseEngine):
         else:
             return torch.distributed.group.WORLD
 
+    def get_weight_replica_rank(self) -> int:
+        if self.device_mesh is not None and "ddp" in self.device_mesh.mesh_dim_names:
+            return int(self.device_mesh.get_local_rank("ddp"))
+        return 0
+
     def get_model_parallel_group(self):
         raise NotImplementedError
 

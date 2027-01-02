@@ -40,6 +40,7 @@ from .layout import (
     assign_stream_duplicates,
     compile_read_batches,
 )
+from .topology import PeerLocality, collect_local_locality, local_publisher_sets
 from .transport import (
     allocate_buffer,
     create_p2p_engine,
@@ -63,26 +64,32 @@ class StreamPuller:
         *,
         bucket_size: int,
         reader_index: int = 0,
+        num_readers: Optional[int] = None,
         device: str = "auto",
         p2p_backend: str = "auto",
         recv_buffers: int = 2,
         ephemeral_buffers: bool = False,
         timeout: float = 300.0,
+        max_concurrent_reads: int = 0,
         p2p_options: Optional[dict[str, Any]] = None,
     ) -> None:
         self.bucket_size = int(bucket_size)
         self.reader_index = int(reader_index)
+        self.num_readers: Optional[int] = int(num_readers) if num_readers is not None else None
         self._raw_device = device
         self.device = resolve_staging_device(device, publish_mode="stream")
         self.p2p_backend = p2p_backend
         self.recv_buffers = max(int(recv_buffers), 1)
         self.ephemeral_buffers = bool(ephemeral_buffers)
         self.timeout = float(timeout)
+        self.max_concurrent_reads = max(int(max_concurrent_reads), 0)
         self.p2p_options = dict(p2p_options or {})
 
         self.peer_id = f"reader-{os.getpid()}-{id(self):x}"
         self._p2p = None
         self._flow: Optional[StreamInitiatorFlow] = None
+        self._locality: Optional[PeerLocality] = None
+        self._local_publishers: tuple[frozenset[int], frozenset[int]] = (frozenset(), frozenset())
         self._recv_bufs: list[torch.Tensor] = []
         self._recv_mems: list[Any] = []
         self._recv_buf: Optional[torch.Tensor] = None
@@ -172,7 +179,14 @@ class StreamPuller:
         """Initialize initiator engine and registered receive buffer (binds zero ports)."""
         self._ensure_engine()
         self._ensure_recv_buffer()
-        return {"peer_id": self.peer_id, "reader_index": self.reader_index, "plan_id": self._plan_id}
+        if self._locality is None:
+            self._locality = collect_local_locality()
+        return {
+            "peer_id": self.peer_id,
+            "reader_index": self.reader_index,
+            "plan_id": self._plan_id,
+            "locality": self._locality.to_wire_dict() or None,
+        }
 
     @property
     def active_publishers(self) -> list[int]:
@@ -218,6 +232,7 @@ class StreamPuller:
         window_layouts: Optional[Sequence[tuple[int, tuple[SlabLayout, ...]]]],
         *,
         reader_index: Optional[int] = None,
+        num_readers: Optional[int] = None,
         plan_id: Optional[str] = None,
         active_only: bool = False,
         ownership_boxes: Optional[dict[str, list[Box]]] = None,
@@ -237,8 +252,23 @@ class StreamPuller:
         self._ensure_recv_buffer()
         p2p = self._ensure_engine()
         assert self._flow is not None
+        if self._locality is None:
+            self._locality = collect_local_locality()
         if reader_index is not None and int(reader_index) != self.reader_index:
             self.reader_index = int(reader_index)
+            self._compiled_batches = None
+            self._compiled_install_plans = None
+            self._compiled_install_cache_key = None
+        if num_readers is not None and int(num_readers) != self.num_readers:
+            self.num_readers = int(num_readers)
+            self._compiled_batches = None
+            self._compiled_install_plans = None
+            self._compiled_install_cache_key = None
+
+        pub_localities = {t.rank: PeerLocality.from_wire_dict(t.locality) for t in targets if t.locality is not None}
+        new_local_pubs = local_publisher_sets(self._locality, pub_localities)
+        if new_local_pubs != self._local_publishers:
+            self._local_publishers = new_local_pubs
             self._compiled_batches = None
             self._compiled_install_plans = None
             self._compiled_install_cache_key = None
@@ -269,6 +299,8 @@ class StreamPuller:
             active_ranks = active_publishers_for_layouts(
                 self._window_layouts,
                 reader=self.reader_index,
+                num_readers=self.num_readers,
+                local_publishers=self._local_publishers,
                 boxes=ownership_boxes,
             )
             selected = [t for t in targets if t.rank in active_ranks]
@@ -298,7 +330,14 @@ class StreamPuller:
             for wid, layouts in self._window_layouts
         ]
         plan_reader = 0 if deterministic_order else self.reader_index
-        stream_skips = assign_stream_duplicates(dummy_windows, reader=plan_reader)
+        plan_num_readers = None if deterministic_order else self.num_readers
+        plan_local_pubs = None if deterministic_order else self._local_publishers
+        stream_skips = assign_stream_duplicates(
+            dummy_windows,
+            reader=plan_reader,
+            num_readers=plan_num_readers,
+            local_publishers=plan_local_pubs,
+        )
         boxes = box_source.layout_boxes()
         compiled = [
             compile_read_batches(
@@ -306,6 +345,8 @@ class StreamPuller:
                 boxes,
                 max_batch_bytes=self.bucket_size,
                 reader=plan_reader,
+                num_readers=plan_num_readers,
+                local_publishers=plan_local_pubs,
                 align=DEFAULT_ALIGN,
                 skips=stream_skips,
             )
@@ -422,6 +463,8 @@ class StreamPuller:
                 if pub not in counts:
                     await self._flow.send_consumed(session_id, wid, [pub])
 
+        read_sem = asyncio.Semaphore(self.max_concurrent_reads) if self.max_concurrent_reads > 0 else None
+
         async def _run_batch_rdma(op_idx: int) -> float:
             wid, batch, _install_plan = stream_ops[op_idx]
             slot = op_idx % n_slots
@@ -442,7 +485,11 @@ class StreamPuller:
                 _mem: Any = recv_mem,
             ) -> None:
                 await self._flow.wait_ready(session_id, _wid, [pub])
-                await self._p2p.read_ranges(_mem, region, ranges)
+                if read_sem is not None:
+                    async with read_sem:
+                        await self._p2p.read_ranges(_mem, region, ranges)
+                else:
+                    await self._p2p.read_ranges(_mem, region, ranges)
                 counts[pub] -= 1
                 if counts[pub] == 0:
                     await self._flow.send_consumed(session_id, _wid, [pub])
