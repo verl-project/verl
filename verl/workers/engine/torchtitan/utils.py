@@ -24,7 +24,7 @@ import torch.distributed
 import torch.nn as nn
 from torch.distributed._composable.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
-from torch.nn.attention.flex_attention import _mask_mod_signature, and_masks
+from torch.nn.attention.flex_attention import _DEFAULT_SPARSE_BLOCK_SIZE, _mask_mod_signature, and_masks
 from torchtitan.components.dataloader import BaseDataLoader
 from torchtitan.models.common.attention import (
     AttentionMasksType,
@@ -221,6 +221,10 @@ def _get_document_mask_mod(positions: torch.Tensor) -> _mask_mod_signature:
         return sequence_indices[b, q_idx] == sequence_indices[b, kv_idx]
 
     return document_mask
+
+
+# Block size of the BlockMask built by _get_flex_attention_masks (create_block_mask's default).
+FLEX_ATTENTION_BLOCK_SIZE = _DEFAULT_SPARSE_BLOCK_SIZE
 
 
 def _get_flex_attention_masks(

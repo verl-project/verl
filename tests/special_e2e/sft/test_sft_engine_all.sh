@@ -44,6 +44,10 @@ BACKEND=megatron TP_SIZE=2 PP_SIZE=2 VPP_SIZE=${VPP_SIZE} CP_SIZE=2 NUM_GPUS=8 m
 if [ "${RUN_TORCHTITAN:-1}" != 0 ]; then
     echo "run with torchtitan tp2 pp1 cp2 fsdp2 num_gpus8 pad_to_length"
     BACKEND=torchtitan TP_SIZE=2 PP_SIZE=1 CP_SIZE=2 FSDP_SIZE=2 NUM_GPUS=8 PAD_TO_LENGTH=True bash tests/special_e2e/sft/run_sft_engine.sh
+    # Without pad_to_length the packed length has to be padded for flex CP by the engine itself, and
+    # replicate-only data parallelism still has to average the gradients.
+    echo "run with torchtitan cp2 replicate2 num_gpus4"
+    BACKEND=torchtitan TP_SIZE=1 PP_SIZE=1 CP_SIZE=2 FSDP_SIZE=1 REPLICATE_SIZE=2 NUM_GPUS=4 bash tests/special_e2e/sft/run_sft_engine.sh
 fi
 
 # # test with automodel dp=2

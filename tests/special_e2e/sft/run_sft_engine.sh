@@ -31,6 +31,7 @@ MODEL_PATH=${MODEL_PATH:-${HOME}/models/${MODEL_ID}}
 
 SP_SIZE=${SP_SIZE:-1}
 FSDP_SIZE=${FSDP_SIZE:-1}
+REPLICATE_SIZE=${REPLICATE_SIZE:-1}
 FSDP_STRATEGY=${FSDP_STRATEGY:-"fsdp"}
 
 TP_SIZE=${TP_SIZE:-1}
@@ -116,6 +117,7 @@ TORCHTITAN_ENGINE_CONFIG="\
     engine.pipeline_parallel_size=${PP_SIZE} \
     engine.context_parallel_size=${CP_SIZE} \
     engine.data_parallel_shard_size=${FSDP_SIZE} \
+    engine.data_parallel_replicate_size=${REPLICATE_SIZE} \
     engine.pad_to_length=${PAD_TO_LENGTH} \
     engine.use_torch_compile=False"
 
@@ -147,7 +149,7 @@ elif [ "$backend" = "veomni" ]; then
 elif [ "$backend" = "torchtitan" ]; then
     ENGINE_CONFIG="$TORCHTITAN_ENGINE_CONFIG"
     echo "Using torchtitan engine"
-    exp_name=gsm8k-${backend}-tp${TP_SIZE}-pp${PP_SIZE}-cp${CP_SIZE}-dp${FSDP_SIZE}-pad-${PAD_MODE}-use_remove_padding-${USE_REMOVE_PADDING}-pad_to_length-${PAD_TO_LENGTH}-mode-${mode}
+    exp_name=gsm8k-${backend}-tp${TP_SIZE}-pp${PP_SIZE}-cp${CP_SIZE}-dp${FSDP_SIZE}-rep${REPLICATE_SIZE}-pad-${PAD_MODE}-use_remove_padding-${USE_REMOVE_PADDING}-pad_to_length-${PAD_TO_LENGTH}-mode-${mode}
 elif [ "$backend" = "automodel" ]; then
     ENGINE_CONFIG="$AUTOMODEL_ENGINE_CONFIG"
     echo "Using automodel engine"

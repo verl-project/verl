@@ -76,7 +76,8 @@ max_seq_len: null
 # Round every packed micro-batch up to a multiple of `pad_to_length_bucket` tokens, so the packed
 # shape only takes a handful of distinct values and torch.compile / kernel autotuning stop
 # re-specializing every step. Only applies with use_remove_padding=True. Under context
-# parallelism the padded length is additionally aligned to 2 * context_parallel_size.
+# parallelism the padded length is additionally aligned to 2 * context_parallel_size, and to
+# 128 * context_parallel_size with the flex attention types.
 pad_to_length: false
 
 # Padding granularity in tokens. Only read when pad_to_length=true.
