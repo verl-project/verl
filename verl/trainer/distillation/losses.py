@@ -25,7 +25,7 @@ from verl.trainer.ppo.core_algos import agg_loss, get_policy_loss_fn, kl_penalty
 from verl.utils.logger.metric import AggregationType, Metric
 from verl.utils.tensor.padding import no_padding_2_padding
 from verl.workers.config import ActorConfig, DistillationConfig, DistillationLossConfig
-from verl.workers.utils.losses import ppo_loss
+from verl.workers.utils.losses import get_loss_scale_factor, ppo_loss
 
 DistillationLossFn = Callable[
     [
@@ -324,7 +324,7 @@ def distillation_loss(
     config.global_batch_info["dp_size"] = data["dp_size"]
     config.global_batch_info["batch_num_tokens"] = data["batch_num_tokens"]
     config.global_batch_info["global_batch_size"] = data["global_batch_size"]
-    config.global_batch_info["loss_scale_factor"] = config.loss_scale_factor
+    config.global_batch_info["loss_scale_factor"] = get_loss_scale_factor(config, data)
 
     if loss_config.use_policy_gradient:
         # Use negative distillation loss as reward, as done by https://thinkingmachines.ai/blog/on-policy-distillation/.
