@@ -89,13 +89,16 @@ def test_processed_topk_support_evidence(llm, top_k, top_p):
         assert complete_rows == 0
 
 
-def test_sampled_and_prompt_logprobs_from_flat_rows_match_dict_rows(llm):
+@pytest.mark.parametrize("prompt_logprobs", [0, 4])
+def test_sampled_and_prompt_logprobs_from_flat_rows_match_dict_rows(llm, prompt_logprobs):
     token_ids = llm.get_tokenizer().encode("List three prime numbers.")
     prompts = [{"prompt_token_ids": token_ids}, {"prompt_token_ids": token_ids[:1]}]
     outputs = {
         flat: llm.generate(
             prompts,
-            SamplingParams(temperature=0.0, max_tokens=32, logprobs=0, prompt_logprobs=0, flat_logprobs=flat),
+            SamplingParams(
+                temperature=0.0, max_tokens=32, logprobs=0, prompt_logprobs=prompt_logprobs, flat_logprobs=flat
+            ),
         )
         for flat in (False, True)
     }
@@ -112,8 +115,8 @@ def test_sampled_and_prompt_logprobs_from_flat_rows_match_dict_rows(llm):
             rtol=0,
         )
         dict_prompt, flat_prompt = {}, {}
-        extract_prompt_logprobs(dict_output, 0, dict_prompt)
-        extract_prompt_logprobs(flat_output, 0, flat_prompt)
+        extract_prompt_logprobs(dict_output, prompt_logprobs, dict_prompt)
+        extract_prompt_logprobs(flat_output, prompt_logprobs, flat_prompt)
         assert flat_prompt["prompt_ids"] == dict_prompt["prompt_ids"]
         np.testing.assert_allclose(flat_prompt["prompt_logprobs"], dict_prompt["prompt_logprobs"], atol=1e-2, rtol=0)
 
