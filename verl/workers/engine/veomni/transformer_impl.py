@@ -210,8 +210,12 @@ class VeOmniEngine(FSDPEngine):
             raise ValueError("VeOmniEngine only supports `use_remove_padding=True`.")
         self.use_remove_padding = True
 
-        # VeOmniEngine only supports fsdp2.
-        self.data_parallel_mode = "fsdp2"
+        # VeOmniEngine uses fsdp2, except in one process with accelerator init: VeOmni then applies no FSDP2
+        # wrapper and its FSDP2 config only accepts meta init, so no fsdp2 setting can start (rule from verl#8307).
+        one_device = dist.get_world_size() == 1 and self.engine_config.init_device == get_device_name()
+        self.data_parallel_mode = "ddp" if one_device else "fsdp2"
+        if one_device and (self.engine_config.param_offload or self.engine_config.enable_fsdp_offload):
+            raise ValueError("VeOmni single-device accelerator initialization does not support model offload.")
         self.rank = dist.get_rank()
 
         fsdp_size = self.engine_config.fsdp_size
