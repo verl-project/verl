@@ -479,7 +479,7 @@ def sort_tool_results_by_call_order(messages: list[dict[str, Any]]) -> list[dict
             if len(tool_blocks) > 1 and last_tool_call_order:
                 sorted_blocks = sorted(
                     tool_blocks,
-                    key=lambda b: last_tool_call_order.get(b.get("tool_use_id", ""), 0),
+                    key=lambda b: last_tool_call_order.get(b.get("tool_use_id", ""), len(last_tool_call_order)),
                 )
                 sorted_idx = 0
                 new_blocks = []
