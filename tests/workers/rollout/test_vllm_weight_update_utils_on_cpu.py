@@ -729,7 +729,6 @@ def test_ascend_quantized_reload_preserves_weight_and_scale_across_buckets(monke
     model.load_weights = load_weights
     monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", Receiver)
     monkeypatch.setattr(transfer, "get_torch_device", Mock)
-    monkeypatch.setattr(transfer, "is_support_ipc", lambda: False)
     for weight, scale in [(3, 7), (5, 9), (3, 7)]:
         events.clear()
         loaded.clear()
