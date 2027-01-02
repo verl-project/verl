@@ -2,7 +2,7 @@
 
 **Author:** [Yingru Li](https://richardli.xyz/)
 
-Last updated: 12/08/2026.
+Last updated: 01/02/2027.
 
 ---
 
@@ -331,6 +331,11 @@ When recorded `topk_log_probs` is smaller than an enabled finite sampling `top_k
 recommends increasing the recording budget, because aligning a bounded head is usually cheap.
 This warning does not select the estimator: actual coverage determines alignment per token.
 Configured top-k values or head mass close to one alone do not prove complete coverage.
+
+With vLLM, `structured_outputs` can restrict sampling even at `top_p=1`, `top_k=-1`, and
+`min_p=0`. If any recorded token lacks proof of complete support, the rollout server logs
+an INFO message with `structured_outputs=True`. It logs once per sampling profile, separately
+from requests without structured outputs. Different schemas share the same message.
 
 ## Understanding the Framework: Components and Combinations
 

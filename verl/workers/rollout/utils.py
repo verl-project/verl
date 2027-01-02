@@ -313,14 +313,17 @@ def log_incomplete_topk_coverage(
     logprobs: int | None,
     warned_signatures: set[tuple],
     target_logger: logging.Logger = logger,
+    structured_outputs: bool = False,
 ) -> None:
     """Log incomplete support evidence once per effective request profile."""
-    signature = (temperature, top_p, top_k, min_p, logprobs)
+    profile = (temperature, top_p, top_k, min_p, logprobs)
+    signature = (*profile, structured_outputs)
     if signature not in warned_signatures:
         target_logger.info(
             "The recorded top-k head does not prove complete sampling support for every token; "
             "score centering retains its head-plus-tail approximation for unknown rows. "
-            "Effective request: temperature=%s, top_p=%s, top_k=%s, min_p=%s, logprobs=%s.",
-            *signature,
+            "Effective request: temperature=%s, top_p=%s, top_k=%s, min_p=%s, logprobs=%s%s.",
+            *profile,
+            ", structured_outputs=True" if structured_outputs else "",
         )
         warned_signatures.add(signature)

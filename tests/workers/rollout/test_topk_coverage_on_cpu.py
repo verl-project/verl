@@ -26,6 +26,7 @@ from verl.workers.rollout.utils import (
 )
 from verl.workers.rollout.vllm.utils.logprob_utils import (
     extract_response_topk_logprobs_with_coverage,
+    maybe_log_incomplete_topk_coverage,
     validate_topk_logprob_request,
 )
 
@@ -221,6 +222,43 @@ def test_incomplete_coverage_logs_once_per_profile_to_provider_logger(caplog):
         )
         for logprobs in (2, 3)
     ]
+
+
+def test_vllm_structured_outputs_log_only_when_coverage_is_unknown(caplog):
+    provider = logging.getLogger("test.rollout.vllm")
+    caplog.set_level(logging.INFO, logger=provider.name)
+    params = SimpleNamespace(temperature=1.0, top_p=1.0, top_k=-1, min_p=0.0, logprobs=2)
+    warned = set()
+
+    def check(heads):
+        _, _, _, complete = extract_response_topk_logprobs_with_coverage(_flat(heads), k=2, vocab_size=11)
+        maybe_log_incomplete_topk_coverage(params, complete, warned_signatures=warned, target_logger=provider)
+
+    proven = [0.0, float("-inf")]
+    unknown = [-1.0, -2.0]
+    check([unknown])  # No numeric cutoff or structured output.
+    params.structured_outputs = {"regex": "private-pattern"}
+    check([proven])
+    assert not caplog.records
+
+    check([proven, unknown])
+    assert len(caplog.records) == 1
+    assert "structured_outputs=True" in caplog.messages[0]
+    assert "private-pattern" not in caplog.messages[0]
+
+
+@pytest.mark.parametrize("structured_first", [False, True])
+def test_vllm_coverage_deduplicates_plain_and_structured_requests_separately(caplog, structured_first):
+    provider = logging.getLogger("test.rollout.vllm")
+    caplog.set_level(logging.INFO, logger=provider.name)
+    params = SimpleNamespace(temperature=1.0, top_p=0.9, top_k=-1, min_p=0.0, logprobs=2)
+    warned = set()
+    order = [structured_first, not structured_first]
+    for index, structured in enumerate(order * 2):
+        params.structured_outputs = {"regex": str(index)} if structured else None
+        maybe_log_incomplete_topk_coverage(params, np.array([False]), warned_signatures=warned, target_logger=provider)
+
+    assert [("structured_outputs=True" in msg) for msg in caplog.messages] == order
 
 
 @pytest.mark.asyncio
