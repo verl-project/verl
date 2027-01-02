@@ -130,3 +130,8 @@ logs
 log
 outputs
 .history
+
+/environments/ascend/uv.lock
+/environments/ascend/sources/
+/environments/ascend/sources.lock*
+/environments/ascend/snapshot/
