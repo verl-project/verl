@@ -85,3 +85,37 @@ def test_token_mean_fully_masked_batch_is_zero_not_nan(pass_batch_num_tokens):
 
     assert loss.item() == 0.0
     assert torch.isfinite(loss_mat.grad).all()
+
+
+@pytest.mark.parametrize("loss_agg_mode", ["seq-mean-token-sum", "seq-mean-token-sum-norm", "seq-mean-token-mean"])
+@pytest.mark.parametrize("pass_global_batch_size", [True, False])
+def test_seq_mean_fully_masked_batch_is_zero_not_nan(loss_agg_mode, pass_global_batch_size):
+    loss_mat = torch.tensor([[1.0, 3.0], [5.0, 7.0]], requires_grad=True)
+    loss_mask = torch.zeros(2, 2)
+    kwargs = {"global_batch_size": 0} if pass_global_batch_size else {}
+
+    loss = agg_loss(loss_mat, loss_mask, loss_agg_mode=loss_agg_mode, **kwargs)
+    loss.backward()
+
+    assert loss.item() == 0.0
+    assert torch.isfinite(loss_mat.grad).all()
+
+
+@pytest.mark.parametrize(
+    "loss_agg_mode,expected",
+    [
+        ("seq-mean-token-sum", 3.0),
+        ("seq-mean-token-sum-norm", 1.5),
+        ("seq-mean-token-mean", 1.75),
+    ],
+)
+def test_seq_mean_ignores_nan_at_masked_positions(loss_agg_mode, expected):
+    loss_mat = torch.tensor([[1.0, float("nan")], [2.0, 3.0]], requires_grad=True)
+    loss_mask = torch.tensor([[1.0, 0.0], [1.0, 1.0]])
+
+    loss = agg_loss(loss_mat, loss_mask, loss_agg_mode=loss_agg_mode)
+    loss.backward()
+
+    assert loss.item() == pytest.approx(expected)
+    assert torch.isfinite(loss_mat.grad).all()
+    assert loss_mat.grad[0, 1].item() == 0.0
