@@ -53,11 +53,12 @@ def get_tool_class(cls_name):
 
 
 def initialize_tools_from_config(tools_config_file) -> list:
-    """Instantiate ``BaseTool`` subclasses declared in a yaml config."""
+    """Instantiate native tools and reject ambiguous dispatch names."""
     tools_config = OmegaConf.load(tools_config_file)
     tool_list = []
+    name_to_index: dict[str, int] = {}
 
-    for tool_config in tools_config.tools:
+    for index, tool_config in enumerate(tools_config.tools):
         cls_name = tool_config.class_name
         tool_type = ToolType(tool_config.config.type)
         tool_cls = get_tool_class(cls_name)
@@ -73,6 +74,12 @@ def initialize_tools_from_config(tools_config_file) -> list:
                     config=OmegaConf.to_container(tool_config.config, resolve=True),
                     tool_schema=tool_schema,
                 )
+                if tool.name in name_to_index:
+                    raise ValueError(
+                        f"Duplicate native tool name '{tool.name}' in '{tools_config_file}' "
+                        f"at tools[{name_to_index[tool.name]}] and tools[{index}]."
+                    )
+                name_to_index[tool.name] = index
                 tool_list.append(tool)
             case _:
                 raise NotImplementedError(f"Unsupported tool type: {tool_type}")
