@@ -13,7 +13,7 @@
 # limitations under the License.
 """Orchestrator for Hugging Face transformer monkey-patches.
 
-``apply_monkey_patch`` coordinates four orthogonal patch categories:
+``apply_monkey_patch`` coordinates five orthogonal patch categories:
 - Ulysses sequence parallelism (``ulysses.py``): validates attention/KV head
   divisibility, replaces HF's global ``_flash_attention_forward`` with
   seq<->head All-to-All for remove-padding / Ulysses SP, and wraps VLM text
@@ -25,6 +25,8 @@
 - Model-specific patches (``qwen3_5.py``): patches Qwen3.5 / Qwen3.5-MoE
   ``DecoderLayer`` and ``GatedDeltaNet`` for packed ``cu_seqlens`` and
   context-parallel linear attention.
+- Recurrent layers (``recurrent.py``): calls the Mamba, gated delta net and
+  short-convolution layers of hybrid models with one packed sequence per row.
 - Fused LM-head kernels (``fused_kernel.py``): routes standard HF models
   through ``fused_causal_lm_forward`` (``triton`` / ``liger`` / ``tilelang``)
   inside FSDP2's forward/backward lifecycle, and re-exports the VeOmni fused
@@ -39,6 +41,7 @@ from transformers.modeling_utils import PreTrainedModel
 from verl.workers.engine.fsdp.models.fused_kernel import (
     patch_forward_with_backends,
 )
+from verl.workers.engine.fsdp.models.recurrent import patch_layers_without_sequence_boundaries
 from verl.workers.engine.fsdp.models.ulysses import (
     patch_flash_attention_for_ulysses,
     patch_vlm_for_ulysses_input_slicing,
@@ -105,6 +108,10 @@ def apply_monkey_patch(
     patch_flash_attention_for_ulysses()
 
     patch_forward_with_backends(model, use_fused_kernels=use_fused_kernels, fused_kernels_backend=fused_kernels_backend)
+
+    # Last, since it wraps the forward that the fused kernels replace.
+    if not hasattr(model, _PACKED_CU_SEQLENS_ATTR) and patch_layers_without_sequence_boundaries(model):
+        setattr(model, _PACKED_CU_SEQLENS_ATTR, True)
 
 
 __all__ = [

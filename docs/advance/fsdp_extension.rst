@@ -86,6 +86,12 @@ fused kernels. In that case:
 4. Add focused tests under ``tests/models/`` that compare the patched behavior
    with the upstream implementation.
 
+Recurrent and short-convolution layers, such as Mamba or gated delta net, do not
+read the ``position_ids`` that separate packed sequences. For a new hybrid model,
+add the class names of these layers to
+``verl/workers/engine/fsdp/models/recurrent.py``. verl logs a warning when the
+``layer_types`` of a model name such layers and none of its classes is listed.
+
 Megatron model definitions and checkpoint conversion are separate from the
 FSDP path. See ``verl/workers/engine/megatron/models/`` and :doc:`../workers/model_engine` when
 the training backend is Megatron.
