@@ -1,7 +1,7 @@
 TorchTitan Backend
 ==================
 
-Last updated: 10/08/2026.
+Last updated: 12/16/2026.
 
 We support the `TorchTitan <https://github.com/pytorch/torchtitan>`_ backend by
 implementing the ``TorchTitanEngine`` and ``TorchTitanEngineWithLMHead`` engine
@@ -56,6 +56,14 @@ Enable it with ``model_engine=torchtitan``.
 
 - Pipeline parallelism is not yet supported (``pipeline_parallel_size`` is
   accepted by the config but ``model_forward_step`` raises ``NotImplementedError``).
+
+
+**Learning-rate schedule**
+
+The learning rate is constant after warmup by default. To decay it, set
+``optim.min_lr_factor`` below 1.0: it falls to ``min_lr_factor * lr`` over
+``total_training_steps``, with the shape given by ``optim.decay_type``
+(``linear``, ``sqrt`` or ``cosine``).
 
 
 Installation

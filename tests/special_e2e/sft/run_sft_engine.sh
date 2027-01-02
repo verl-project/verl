@@ -111,7 +111,6 @@ TORCHTITAN_ENGINE_CONFIG="\
     optim.clip_grad=1.0 \
     optim.min_lr_factor=0.1 \
     optim.decay_type=cosine \
-    optim.total_training_steps=1000 \
     engine.tensor_parallel_size=${TP_SIZE} \
     engine.pipeline_parallel_size=${PP_SIZE} \
     engine.context_parallel_size=${CP_SIZE} \

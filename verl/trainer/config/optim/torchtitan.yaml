@@ -31,5 +31,5 @@ eps: 1e-8
 # Decay type: "linear", "sqrt", or "cosine"
 decay_type: linear
 
-# Minimum LR factor for cosine schedule
-min_lr_factor: 0.0
+# LR at the end of training, as a fraction of lr. 1.0 keeps it constant after warmup.
+min_lr_factor: 1.0

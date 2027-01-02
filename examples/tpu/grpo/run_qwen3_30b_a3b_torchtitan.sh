@@ -255,6 +255,7 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.actor.optim.lr="${LEARNING_RATE}" \
     actor_rollout_ref.actor.optim.lr_warmup_steps="${LR_WARMUP_STEPS}" \
     actor_rollout_ref.actor.optim.decay_type=cosine \
+    actor_rollout_ref.actor.optim.min_lr_factor=0.0 \
     actor_rollout_ref.actor.ppo_mini_batch_size="${PPO_MINI_BATCH_SIZE}" \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.actor.use_dynamic_bsz="${USE_DYNAMIC_BSZ}" \
