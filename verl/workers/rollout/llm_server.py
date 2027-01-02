@@ -369,6 +369,9 @@ class FullyAsyncLLMServerClient(LLMServerClient):
         # must carry it forward explicitly or the consumer sees 0. Take the first
         # (initial-prompt) prefill's hit count, matching single-prefill semantics.
         num_cached_tokens = None
+        # Each attempt contributes only its new sampler rows. Defer concatenation
+        # so repeated preemptions do not copy the entire prefix on every retry.
+        topk_chunks: dict[str, list[np.ndarray]] = {}
 
         while True:
             # 1. generate tokens
@@ -398,23 +401,22 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                     )
             if output.num_preempted is not None:
                 final_output.num_preempted += output.num_preempted
-            # sampler top-k heads for score centering, one row per newly generated token
             for key in ("response_topk_ids", "response_topk_log_probs"):
                 if key in output.extra_fields:
-                    previous = final_output.extra_fields.get(key)
-                    final_output.extra_fields[key] = (
-                        output.extra_fields[key]
-                        if previous is None
-                        else np.concatenate([previous, output.extra_fields[key]])
-                    )
+                    chunk = output.extra_fields[key]
+                    # Retain the first empty result for its shape, but do not
+                    # accumulate empty buffers during repeated zero-token retries.
+                    if len(chunk) or key not in topk_chunks:
+                        topk_chunks.setdefault(key, []).append(chunk)
             if "response_topk_ids" in output.extra_fields:
                 current = output.extra_fields.get("response_support_complete")
                 if current is None:
                     current = np.zeros(len(output.extra_fields["response_topk_ids"]), dtype=np.bool_)
-                previous = final_output.extra_fields.get("response_support_complete")
-                if previous is None:
-                    previous = np.zeros(len(final_output.token_ids) - len(output.token_ids), dtype=np.bool_)
-                final_output.extra_fields["response_support_complete"] = np.concatenate([previous, current])
+                if "response_support_complete" not in topk_chunks:
+                    prefix_len = len(final_output.token_ids) - len(output.token_ids)
+                    topk_chunks["response_support_complete"] = [np.zeros(prefix_len, dtype=np.bool_)]
+                if len(current):
+                    topk_chunks["response_support_complete"].append(current)
             final_output.stop_reason = output.stop_reason
 
             # Each resume is a new backend request. Only aggregate reported
@@ -467,6 +469,10 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                 break
 
             await asyncio.sleep(1)
+
+        for key, chunks in topk_chunks.items():
+            final_output.extra_fields[key] = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+            chunks.clear()
 
         final_output.extra_fields["global_steps"] = global_steps
         if min_global_steps is None and global_steps is not None:
