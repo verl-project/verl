@@ -113,6 +113,7 @@ actor_rollout_ref:
 
 - When `linear`, `moe` and `config_file` are all `null` (the default), the rollout runs in the model's native precision.
 - `linear` and `moe` can be set independently. Setting one of them to `null` keeps those layers in BF16, e.g. `linear: null, moe: FP8_BLOCK` quantizes only the routed experts.
+- For an all-MXFP8 SGLang rollout, keep `linear` set. SGLang's native `mxfp8` config has no per-group targets, so it quantizes every layer that is not in `ignored_layers`; with `linear: null` the trainer would send BF16 dense layers that SGLang builds as MXFP8, and verl rejects that config at startup. Either use `linear: MXFP8`, or list the dense modules (for example `self_attn`, `mlp.gate_proj`, `mlp.up_proj`, `mlp.down_proj`, `shared_experts`) in `ignore`.
 - `MXFP4` and `NVFP4` are valid only for `moe`. Use `linear: null` for BF16 dense layers. `NVFP4` always quantizes expert activations per token (`moe_activation: nvfp4_per_token`, the default). vLLM also supports `linear: MXFP8, moe: MXFP4`; that mixed override is not supported by SGLang.
 - The following layers are always kept in BF16: `lm_head`, embeddings, MoE routers (`mlp.gate`, `shared_expert_gate`), vision towers and MTP layers.
 - `ignore` adds more layers on top of these, using HuggingFace layer names. Layers incompatible with the selected scheme are not detected automatically: list them explicitly. For example, MXFP8 on Qwen3.5 requires `["re:.*linear_attn\\.in_proj_[ab]$"]` because these projections are too small for the vLLM kernel.
