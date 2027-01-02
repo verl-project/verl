@@ -185,10 +185,15 @@ def _output(extra_fields: dict) -> AgentLoopOutput:
     )
 
 
-async def _postprocess(monkeypatch, worker: _DummyWorker, output: AgentLoopOutput, validate: bool):
+async def _postprocess(
+    monkeypatch, worker: _DummyWorker, output: AgentLoopOutput | list[AgentLoopOutput], validate: bool
+):
     captured = {}
 
     async def async_kv_batch_put(*, keys, fields, tags, partition_id):
+        count = len(output) if isinstance(output, list) else 1
+        assert keys == [f"u0_0_{i}" for i in range(count)]
+        assert isinstance(fields, TensorDict) and len(fields) == count
         captured["fields"] = fields
 
     monkeypatch.setattr(agent_loop_tq.tq, "async_kv_batch_put", async_kv_batch_put)
@@ -395,3 +400,61 @@ async def test_deterministic_sessions_are_stable_across_uids_and_distinct_across
     ids, seeds = zip(*(first + others), strict=True)
     assert len(set(ids)) == len(set(seeds)) == 16
     assert params == {"temperature": 1.0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [1, 2])
+async def test_postprocess_inline_reward_without_extra_info(monkeypatch, count):
+    outputs = [_output({}) for _ in range(count)]
+    outputs[-1].reward_score = 1.0
+
+    fields = await _postprocess(monkeypatch, _DummyWorker(topk_log_probs=0), outputs, validate=False)
+
+    assert fields["rm_scores"].tolist() == [[0.0, 1.0]] * count
+    for i, output in enumerate(outputs):
+        assert output.reward_score == 1.0
+        assert "reward_extra_info" not in output.extra_fields
+        assert "reward_extra_info" not in fields["extra_fields"][i]
+
+
+@pytest.mark.asyncio
+async def test_postprocess_copies_reward_extra_info_per_trajectory(monkeypatch):
+    info = {"acc": 1.0, "source": "env"}
+    outputs = [_output({}), _output({}), _output({"reward_extra_info": info})]
+    outputs[-1].reward_score = 1.0
+
+    fields = await _postprocess(monkeypatch, _DummyWorker(topk_log_probs=0), outputs, validate=False)
+
+    assert fields["rm_scores"].tolist() == [[0.0, 1.0]] * 3
+    infos = [output.extra_fields["reward_extra_info"] for output in outputs]
+    assert infos == [info] * 3
+    assert len({id(item) for item in infos}) == 3
+    assert all(extra["reward_extra_info"] == info for extra in fields["extra_fields"])
+    infos[0]["acc"] = 0.0
+    assert infos[1]["acc"] == infos[2]["acc"] == 1.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("info", [None, "env"])
+async def test_postprocess_propagates_non_dict_reward_extra_info(monkeypatch, info):
+    outputs = [_output({}), _output({"reward_extra_info": info})]
+    outputs[-1].reward_score = 1.0
+
+    fields = await _postprocess(monkeypatch, _DummyWorker(topk_log_probs=0), outputs, validate=False)
+
+    assert outputs[0].extra_fields["reward_extra_info"] == info
+    assert all(extra["reward_extra_info"] == info for extra in fields["extra_fields"])
+    assert fields["rm_scores"].tolist() == [[0.0, 1.0]] * 2
+
+
+@pytest.mark.asyncio
+async def test_postprocess_preserves_earlier_rewards_without_final_score(monkeypatch):
+    outputs = [_output({}), _output({"reward_extra_info": "early"}), _output({"reward_extra_info": "final"})]
+    outputs[1].reward_score = 0.5
+
+    fields = await _postprocess(monkeypatch, _DummyWorker(topk_log_probs=0), outputs, validate=False)
+
+    assert [output.reward_score for output in outputs] == [None, 0.5, None]
+    assert "reward_extra_info" not in outputs[0].extra_fields
+    assert outputs[1].extra_fields["reward_extra_info"] == "early"
+    assert fields["extra_fields"][1]["reward_extra_info"] == "early"

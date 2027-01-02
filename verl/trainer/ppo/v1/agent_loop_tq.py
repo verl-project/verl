@@ -236,9 +236,14 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
         )
 
         if final_output.reward_score is not None:
+            has_reward_extra_info = "reward_extra_info" in final_output.extra_fields
+            reward_extra_info = final_output.extra_fields.get("reward_extra_info")
             for output in outputs[:-1]:
                 output.reward_score = final_output.reward_score
-                output.extra_fields["reward_extra_info"] = final_output.extra_fields["reward_extra_info"]
+                if has_reward_extra_info:
+                    output.extra_fields["reward_extra_info"] = (
+                        dict(reward_extra_info) if isinstance(reward_extra_info, dict) else reward_extra_info
+                    )
 
         # NOTE: agent loop may has multiple outputs, put each output into TransferQueue.
         keys, fields, tags = [], [], []
