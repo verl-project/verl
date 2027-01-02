@@ -310,6 +310,7 @@ class HttpServerAdapter(EngineBase):
         method: str = "POST",
         timeout: float = DEFAULT_TIMEOUT,
         only_master: bool = True,
+        extra_headers: Optional[dict[str, str]] = None,
     ) -> dict[str, Any]:
         """Make a HTTP request with retry logic and consistent error handling.
 
@@ -335,7 +336,9 @@ class HttpServerAdapter(EngineBase):
             return {}
 
         url = f"http://{self.server_args.host}:{self.server_args.port}/{endpoint}"
-        headers = self._auth_headers(endpoint)
+        headers = dict(self._auth_headers(endpoint))
+        if extra_headers:
+            headers.update(extra_headers)
         req_kwargs: dict[str, Any] = {"headers": headers} if headers else {}
 
         for attempt in range(self.max_attempts):
@@ -460,6 +463,7 @@ class HttpServerAdapter(EngineBase):
         token_ids_logprob: Optional[list[int]] = None,
         lora_path: Optional[str] = None,
         custom_logit_processor: Optional[Callable] = None,
+        routing_key: Optional[str] = None,
     ) -> dict[str, Any]:
         """Generate text using the SGLang server.
 
@@ -505,7 +509,8 @@ class HttpServerAdapter(EngineBase):
         # Filter out None values
         payload = {k: v for k, v in payload.items() if v is not None}
 
-        return self._make_request("generate", payload, only_master=False)
+        extra_headers = {"X-SMG-Routing-Key": routing_key} if routing_key else None
+        return self._make_request("generate", payload, only_master=False, extra_headers=extra_headers)
 
     def reward_score(
         self,
@@ -694,6 +699,7 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
         method: str = "POST",
         timeout: float = DEFAULT_TIMEOUT,
         only_master: bool = True,
+        extra_headers: Optional[dict[str, str]] = None,
     ) -> dict[str, Any]:
         """Make an async HTTP request with retry logic and consistent error handling.
 
@@ -719,7 +725,9 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
             return {}
 
         url = f"http://{self.server_args.host}:{self.server_args.port}/{endpoint}"
-        headers = self._auth_headers(endpoint)
+        headers = dict(self._auth_headers(endpoint))
+        if extra_headers:
+            headers.update(extra_headers)
         req_kwargs: dict[str, Any] = {"headers": headers} if headers else {}
 
         for attempt in range(self.max_attempts):
@@ -897,6 +905,7 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
         token_ids_logprob: Optional[list[int]] = None,
         lora_path: Optional[str] = None,
         custom_logit_processor: Optional[Callable] = None,
+        routing_key: Optional[str] = None,
     ) -> dict[str, Any]:
         """Generate text using the SGLang server asynchronously."""
         logger.info("generate() started")
@@ -918,7 +927,10 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
         payload = {k: v for k, v in payload.items() if v is not None}
 
         # Send request
-        response = await self._make_async_request("generate", payload, timeout=self.timeout, only_master=False)
+        extra_headers = {"X-SMG-Routing-Key": routing_key} if routing_key else None
+        response = await self._make_async_request(
+            "generate", payload, timeout=self.timeout, only_master=False, extra_headers=extra_headers
+        )
 
         return response
 
@@ -934,6 +946,7 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
         token_ids_logprob: Optional[list[int]] = None,
         lora_path: Optional[str] = None,
         custom_logit_processor: Optional[Callable] = None,
+        routing_key: Optional[str] = None,
     ) -> dict[str, Any]:
         """Async generate method that mirrors AsyncEngine.async_generate interface.
 
@@ -979,6 +992,7 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
             token_ids_logprob=token_ids_logprob,
             lora_path=lora_path,
             custom_logit_processor=custom_logit_processor,
+            routing_key=routing_key,
         )
 
     async def reward_score(
