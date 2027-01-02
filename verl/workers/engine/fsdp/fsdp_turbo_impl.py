@@ -23,7 +23,6 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.torch_dtypes import PrecisionType
 from verl.workers.config.model import get_hf_head_dtype
 from verl.workers.engine.fsdp.models.monkey_patch import supports_packed_cu_seqlens
-from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
 
 from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
@@ -159,6 +158,9 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if not self._freeze_vocab:
             return super()._init_language_model(model_cls, torch_dtype)
 
+        if self.engine_config.load_checkpoint_after_shard:
+            raise ValueError("load_checkpoint_after_shard does not support a frozen vocabulary")
+
         from fsdp_turbo.distributed.vocab_parallel import load_frozen_vocab_model
 
         if model_cls is None or self._is_lora:
@@ -174,6 +176,11 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _build_module(self, model_cls=None):
         from fsdp_turbo.models.utils import get_model_by_name
         from fsdp_turbo.utils.model import set_fused_overrides
+
+        if self.engine_config.load_checkpoint_after_shard:
+            plan = self.fsdp_turbo_config.quantization.quantization_plan
+            if plan.converters or plan.quant_recipe:
+                raise ValueError("load_checkpoint_after_shard does not support FSDP-Turbo quantization")
 
         set_fused_overrides(self.model_config.hf_config, self.fsdp_turbo_config)
         if model_cls is None:
@@ -207,7 +214,8 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             # FSDP wraps both the head and the root; preserve native output dtypes.
             self.fsdp_turbo_config.distributed.fsdp_plan.output_dtype = None
 
-        full_state = None if self._streaming_loader is not None else module.state_dict()
+        load_after_shard = self._streaming_loader is not None or self.engine_config.load_checkpoint_after_shard
+        full_state = None if load_after_shard else module.state_dict()
         self._turbo = FSDPTurbo(self.fsdp_turbo_config, module)
         module = self._turbo.model
         self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
@@ -230,7 +238,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             if torch.distributed.is_available() and torch.distributed.is_initialized():
                 torch.distributed.barrier()
         else:
-            fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
+            self._load_fsdp2_weights(module, full_state, None, offload_policy)
 
         return module
 

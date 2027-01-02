@@ -22,6 +22,9 @@ offload_policy: false
 # For FSDP1, `false` enables `ShardingStrategy.SHARD_GRAD_OP`
 reshard_after_forward: true
 
+# Load local HF safetensors after FSDP2 or FSDP-Turbo has sharded the model.
+load_checkpoint_after_shard: false
+
 # Number of GPUs in each FSDP shard group; -1 means auto
 fsdp_size: -1
 
