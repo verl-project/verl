@@ -98,3 +98,14 @@ def test_single_device_snapshot_and_restore():
         engine.restore_model_from_cpu(saved)
 
     torch.testing.assert_close(engine.module.weight, before)
+
+
+def test_single_device_manual_move_to_cpu():
+    engine, _ = _build(1, init_device=DEVICE)
+    engine.module = torch.nn.Linear(4, 4)  # never wrapped by FSDP2, so it has no reshard()
+    engine.optimizer = None
+
+    with patch.object(engine.module, "cpu") as to_cpu:
+        engine.to("cpu", optimizer=False)
+
+    to_cpu.assert_called_once_with()
