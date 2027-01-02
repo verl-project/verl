@@ -99,13 +99,14 @@ class DistillationLossConfig(BaseConfig):
     # global_batch_size: global batch size
     global_batch_info: dict = field(default_factory=dict)
 
+    _mutable_fields = BaseConfig._mutable_fields | {"loss_settings"}
+
     # Store distillation loss settings for computing the specified loss_mode
     # Not set by user, populated at runtime
     loss_settings: Optional[dict] = None
 
     def __post_init__(self):
         """Resolve the loss settings and validate the selected update mode."""
-        self._mutable_fields.add("loss_settings")
         from verl.trainer.distillation.losses import DistillationLossSettings, get_distillation_loss_settings
 
         self.loss_settings: DistillationLossSettings = get_distillation_loss_settings(self.loss_mode)

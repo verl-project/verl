@@ -30,6 +30,15 @@ class BaseConfig(collections.abc.Mapping):
     _mutable_fields = set()
     _target_: str = ""
 
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if "_mutable_fields" not in cls.__dict__ or any(
+            cls._mutable_fields is base.__dict__["_mutable_fields"]
+            for base in cls.__mro__[1:]
+            if "_mutable_fields" in base.__dict__
+        ):
+            cls._mutable_fields = set(cls._mutable_fields)
+
     def __setattr__(self, name: str, value):
         """Set the value of an attribute. Check if the attr is mutable before setting the value."""
         # If the field already exists, it's considered frozen unless it's in _mutable_fields
