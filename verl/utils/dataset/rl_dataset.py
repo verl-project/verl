@@ -521,7 +521,7 @@ class RLHFDataset(Dataset):
         Raises:
             ValueError: if num_splits is not a positive integer
         """
-        if not isinstance(num_splits, int) or num_splits <= 0:
+        if isinstance(num_splits, bool) or not isinstance(num_splits, int) or num_splits <= 0:
             raise ValueError(f"num_splits must be a positive integer, got {num_splits}")
 
         if not hasattr(self, "dataframe"):
@@ -530,37 +530,36 @@ class RLHFDataset(Dataset):
                 "reason: _read_files_and_tokenize() not called or Parquet file loading failed"
             )
         if self.dataframe is None:
-            raise ValueError("RLHFDataset dataframe 为 None!")
+            raise ValueError("RLHFDataset dataframe is None!")
 
         total_samples = len(self.dataframe)
         print(f"total_samples: {total_samples}")
         if total_samples == 0:
             raise ValueError("Cannot split an empty dataset")
+        if total_samples < num_splits:
+            raise ValueError(f"Cannot split dataset of {total_samples} samples into {num_splits} non-empty splits")
 
         # Calculate effective sample count after dropping remainders if needed
         if total_samples % num_splits != 0:
-            total_samples = total_samples - (total_samples % num_splits)
-            logging.warning(f"Dropping {len(self.dataframe) % num_splits} samples, effective samples: {total_samples}")
+            dropped = total_samples % num_splits
+            total_samples = total_samples - dropped
+            logger.warning(f"Dropping {dropped} samples, effective samples: {total_samples}")
 
         split_size = total_samples // num_splits
         splits = []
 
         for i in range(num_splits):
             start_idx = i * split_size
-            end_idx = (i + 1) * split_size if i < num_splits - 1 else total_samples
+            end_idx = start_idx + split_size
 
             split_dataframe = self.dataframe.select(range(start_idx, end_idx))
 
-            split_dataset = RLHFDataset(
-                data_files=self.data_files,
-                tokenizer=self.tokenizer,
-                config=self.config,
-                processor=self.processor,
-                max_samples=self.max_samples,
-            )
+            split_dataset = copy.copy(self)
+            if hasattr(self, "data_files"):
+                split_dataset.data_files = copy.deepcopy(self.data_files)
+            if hasattr(self, "original_data_files"):
+                split_dataset.original_data_files = copy.deepcopy(self.original_data_files)
             split_dataset.dataframe = split_dataframe
-            split_dataset.serialize_dataset = self.serialize_dataset
-            split_dataset.original_data_files = self.original_data_files
 
             splits.append(split_dataset)
 
