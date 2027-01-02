@@ -562,7 +562,7 @@ def _same_device_initiator_worker(
         if type(initiator).__name__ == "HixlEngine":
             assert not initiator._connected, "same-physical-NPU IPC should not open a HIXL connection"
             reg = initiator._known_peers[region.peer]
-            assert list(reg.ipc_views) == [region.addr], "expected exactly one cached IPC view"
+            assert list(reg.ipc_views) == [(region.addr, region.nbytes)], "expected exactly one cached IPC view"
         err_q.put(("initiator", None))
     except BaseException:
         with suppress(Exception):
