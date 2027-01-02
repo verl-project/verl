@@ -13,9 +13,12 @@
 # limitations under the License.
 """vLLM FlatLogprobs extraction and top-k logprob validation helpers."""
 
+import logging
+
 import numpy as np
 
 from verl.workers.rollout.utils import (
+    log_incomplete_topk_coverage,
     validate_complete_topk_head,
     validate_ranked_topk_rows,
     validate_topk_head_mass,
@@ -89,6 +92,29 @@ def validate_topk_logprob_request(sampling_params) -> None:
                 "rollout.topk_log_probs requires stochastic sampling with temperature > 0; "
                 "greedy processed log-probs are not the sampling distribution"
             )
+
+
+def maybe_log_incomplete_topk_coverage(
+    sampling_params,
+    support_complete: np.ndarray,
+    *,
+    warned_signatures: set[tuple],
+    target_logger: logging.Logger,
+) -> None:
+    """Report unknown coverage for requests that can restrict sampling support."""
+    structured = getattr(sampling_params, "structured_outputs", None) is not None
+    truncated = sampling_params.top_p < 1 or sampling_params.top_k > 0 or sampling_params.min_p > 0
+    if (truncated or structured) and not support_complete.all():
+        log_incomplete_topk_coverage(
+            temperature=sampling_params.temperature,
+            top_p=sampling_params.top_p,
+            top_k=sampling_params.top_k,
+            min_p=sampling_params.min_p,
+            logprobs=sampling_params.logprobs,
+            structured_outputs=structured,
+            warned_signatures=warned_signatures,
+            target_logger=target_logger,
+        )
 
 
 def extract_response_topk_logprobs_with_coverage(

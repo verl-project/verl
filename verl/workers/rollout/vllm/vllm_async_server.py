@@ -74,7 +74,6 @@ from verl.workers.rollout.utils import (
     dedup_image_tokens,
     get_max_position_embeddings,
     get_node_visible_devices,
-    log_incomplete_topk_coverage,
     run_uvicorn,
     warn_topk_logprob_budget,
 )
@@ -86,6 +85,7 @@ from verl.workers.rollout.vllm.kv_cache_pool import (
 from verl.workers.rollout.vllm.utils.logprob_utils import (
     extract_response_topk_logprobs_with_coverage,
     extract_sampled_logprobs,
+    maybe_log_incomplete_topk_coverage,
     validate_topk_logprob_request,
 )
 from verl.workers.rollout.vllm.utils.vllm_utils import (
@@ -245,6 +245,7 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         self.gpus_per_node = gpus_per_node
         self.nnodes = nnodes
         self._warned_missing_spec_decode_stats = False
+        self._topk_coverage_warnings: set[tuple] = set()
 
         # vLLM's pause stops requests being scheduled but still accepts them, and a request
         # admitted after the pause is invisible to the drain's liveness check.
@@ -925,20 +926,13 @@ class vLLMHttpServer(BaseRolloutHttpServer):
                 sampling_params.logprobs,
                 vocab_size=self.engine.model_config.get_vocab_size(),
             )
-            truncated = sampling_params.top_p < 1 or sampling_params.top_k > 0 or sampling_params.min_p > 0
-            if truncated and not extra_fields["response_support_complete"].all():
-                # Use the effective request after defaults, hooks and vLLM canonicalization.
-                warned = getattr(self, "_topk_coverage_warnings", set())
-                log_incomplete_topk_coverage(
-                    temperature=sampling_params.temperature,
-                    top_p=sampling_params.top_p,
-                    top_k=sampling_params.top_k,
-                    min_p=sampling_params.min_p,
-                    logprobs=sampling_params.logprobs,
-                    warned_signatures=warned,
-                    target_logger=logger,
-                )
-                self._topk_coverage_warnings = warned
+            # Use the effective request after defaults, hooks and vLLM canonicalization.
+            maybe_log_incomplete_topk_coverage(
+                sampling_params,
+                extra_fields["response_support_complete"],
+                warned_signatures=self._topk_coverage_warnings,
+                target_logger=logger,
+            )
         elif sampling_params.logprobs is not None:
             log_probs = extract_sampled_logprobs(final_res.outputs[0].logprobs)
 
