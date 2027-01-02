@@ -244,6 +244,31 @@ def test_overflow_guard_and_precision(dtype, limit):
     assert not stats["clipped"].any()
 
 
+@pytest.mark.parametrize("max_future_kl", [20.0, 100.0])
+def test_large_max_future_kl_unclipped_stays_finite(max_future_kl):
+    # Regression for max_future_kl exceeding float32 exp range with clip_range=None and positive advantages.
+    current = torch.ones((1, 256), dtype=torch.float32, requires_grad=True)
+    old = torch.zeros_like(current)
+    adv = torch.ones_like(current)
+    mask = torch.ones_like(current, dtype=torch.bool)
+    cfg = _actor_config(decay_rate=256.0, clip_range=None, max_future_kl=max_future_kl)
+
+    weights, stats = compute_fipo_influence(
+        current.detach(), current.detach().exp(), adv, mask, get_fipo_config(cfg), cfg.clip_ratio_c
+    )
+    assert stats["future_kl"][0, 0].item() == pytest.approx(184.915, rel=1e-3)
+    assert torch.isfinite(weights).all()
+    if max_future_kl == 20.0:
+        assert weights[0, 0].item() == pytest.approx(math.exp(20.0), rel=1e-6)
+    else:
+        assert weights[0, 0].item() == pytest.approx(math.exp(math.log(torch.finfo(torch.float32).max) * 0.5), rel=1e-6)
+
+    loss, metrics = compute_policy_loss_fipo(old, current, adv, mask, config=cfg, metrics_as_tensors=True)
+    assert torch.isfinite(loss)
+    assert torch.isfinite(torch.autograd.grad(loss, current)[0]).all()
+    assert all(torch.isfinite(value) for value in metrics.values())
+
+
 @pytest.mark.parametrize("field", ["log_prob", "old_log_prob", "advantages", "rollout_is_weights", "all"])
 def test_nonfinite_padding_does_not_change_loss_metrics_or_gradients(field):
     mask = torch.tensor([[1, 0, 1, 0, 0]], dtype=torch.bool)

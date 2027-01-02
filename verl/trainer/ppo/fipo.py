@@ -135,7 +135,10 @@ def compute_fipo_influence(
     future_kl = compute_discounted_future_kl(
         log_ratio, active, config.decay_rate, participation_mask=participating, chunk_size=config.chunk_size
     )
-    weight = torch.exp(future_kl.clamp(min=-config.max_future_kl, max=config.max_future_kl))
+    # Keep exp(future_kl) well inside the compute dtype's finite range so downstream PPO products and sums stay finite.
+    safe_log_max = math.log(torch.finfo(future_kl.dtype).max) * 0.5
+    max_exp_input = min(config.max_future_kl, safe_log_max)
+    weight = torch.exp(future_kl.clamp(min=-config.max_future_kl, max=max_exp_input))
     if config.clip_range is not None:
         lower = 1.0 if config.clip_high_only else max(0.0, 1.0 - config.clip_range)
         upper = 1.0 + config.clip_range
