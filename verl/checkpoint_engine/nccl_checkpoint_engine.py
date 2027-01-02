@@ -17,8 +17,11 @@
 from __future__ import annotations
 
 import asyncio
+import collections
+import contextlib
 import logging
 import os
+import threading
 import time
 from dataclasses import dataclass
 from typing import AsyncGenerator, Generator
@@ -29,7 +32,9 @@ import zmq
 
 from verl.checkpoint_engine.base import (
     CheckpointEngine,
+    CheckpointEngineAbortedError,
     CheckpointEngineRegistry,
+    CheckpointEngineStallError,
     TensorMeta,
     merge_weight_chunks,
     split_weight_chunks,
@@ -52,6 +57,12 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+# Bound on waiting for a metadata publish in progress before rank 0 sends an abort; a publish is
+# two non-blocking PUB sends, so it never waits on NCCL.
+_ABORT_PUBLISH_TIMEOUT_S = 10.0
+# How often a receiver in device synchronization checks the metadata socket for an abort.
+_ABORT_POLL_S = 0.05
 
 
 @dataclass
@@ -85,6 +96,13 @@ class BroadcastOperation:
         metadata (dict[str, TensorMeta]): The metadata of the tensor.
         socket (zmq.Socket): The zeromq socket to communicate with master.
         topic (str): The topic to subscribe.
+        bucket_index (int): Position of this bucket in the sync, for error messages.
+        stall_timeout_s (float | None): How long a receiver waits for this bucket's metadata, and
+            how long `wait_for_complete` waits for the operation. None waits forever.
+        socket_lock (threading.Lock | None): Rank 0 publishes under it, so an abort is never sent
+            while a publish is in progress on the same socket.
+        inbox (collections.deque | None): Receivers: metadata already read off the socket while
+            waiting for a device sync; it is consumed before the socket.
     """
 
     def __init__(
@@ -95,6 +113,10 @@ class BroadcastOperation:
         metadata: dict[str, TensorMeta],
         socket: zmq.Socket,
         topic: str,
+        bucket_index: int,
+        stall_timeout_s: float | None,
+        socket_lock: threading.Lock | None = None,
+        inbox: collections.deque | None = None,
     ) -> None:
         self.rank = rank
         self.group_name = group_name
@@ -102,6 +124,10 @@ class BroadcastOperation:
         self.metadata = metadata
         self.socket = socket
         self.topic = topic
+        self.bucket_index = bucket_index
+        self.stall_timeout_s = stall_timeout_s
+        self.socket_lock = socket_lock
+        self.inbox = inbox
 
         loop = asyncio.get_running_loop()
         self._task = loop.run_in_executor(None, self._run)
@@ -109,15 +135,33 @@ class BroadcastOperation:
     def _run(self):
         # broadcast tensor meta via zeromq PUB/SUB
         if self.rank == 0:
-            self.socket.send_string(self.topic, flags=zmq.SNDMORE)
-            self.socket.send_pyobj(self.metadata)
+            with self.socket_lock or contextlib.nullcontext():
+                self.socket.send_string(self.topic, flags=zmq.SNDMORE)
+                self.socket.send_pyobj(self.metadata)
         else:
-            self.socket.recv_string()
-            self.metadata = self.socket.recv_pyobj()
+            self.metadata = self._recv_metadata()
             self.bucket = self.bucket[: self.metadata["length"]]
 
         # broadcast tensor via NCCL
         collective.broadcast(self.bucket, src_rank=0, group_name=self.group_name)
+
+    def _recv_metadata(self) -> dict:
+        if self.inbox:
+            metadata = self.inbox.popleft()
+        else:
+            timeout_ms = -1 if self.stall_timeout_s is None else int(self.stall_timeout_s * 1000)
+            if not self.socket.poll(timeout_ms):
+                raise CheckpointEngineStallError(
+                    f"rank {self.rank}: no metadata for bucket {self.bucket_index} within {self.stall_timeout_s}s"
+                )
+            self.socket.recv_string()
+            metadata = self.socket.recv_pyobj()
+        if "abort" in metadata:
+            raise CheckpointEngineAbortedError(
+                f"rank {self.rank}: the sender aborted the weight sync before bucket {self.bucket_index}: "
+                f"{metadata['abort']}"
+            )
+        return metadata
 
     async def wait_for_complete(self) -> dict[str, TensorMeta]:
         """Wait for the broadcast operation to complete.
@@ -126,6 +170,11 @@ class BroadcastOperation:
         Returns:
             dict[str, TensorMeta]: The bucket meta after broadcast.
         """
+        done, _ = await asyncio.wait({self._task}, timeout=self.stall_timeout_s)
+        if not done:
+            raise CheckpointEngineStallError(
+                f"rank {self.rank}: bucket {self.bucket_index} was not handed to NCCL within {self.stall_timeout_s}s"
+            )
         await self._task
         return self.metadata
 
@@ -144,6 +193,9 @@ class NCCLCheckpointEngine(CheckpointEngine):
         multi_sender (bool): Whether to also admit the source's NVLink-local actor workers into the
             broadcast group as relays, widening the fan-out at the root. Defaults to False, which
             keeps the group at one sender (actor rank 0) plus the rollout workers.
+        stall_timeout_s (float | None): How long rank 0 and the rollout workers wait for the next
+            bucket before raising `CheckpointEngineStallError`. The clock restarts at every bucket,
+            so the limit does not grow with model size. None waits forever. Defaults to 300.
     """
 
     def __init__(
@@ -154,8 +206,12 @@ class NCCLCheckpointEngine(CheckpointEngine):
         is_master: bool = False,
         rollout_dtype: torch.dtype = torch.bfloat16,
         multi_sender: bool = True,
+        stall_timeout_s: float | None = 300.0,
     ) -> None:
         self.bucket_size = bucket_size
+        self.stall_timeout_s = stall_timeout_s
+        self._socket_lock = threading.Lock()
+        self._inbox: collections.deque = collections.deque()
         self.group_name = group_name
         self.rebuild_group = rebuild_group
         self.rollout_dtype = rollout_dtype
@@ -349,8 +405,17 @@ class NCCLCheckpointEngine(CheckpointEngine):
             await self._relay_weights(weights)
             return
 
+        try:
+            await self._send_buckets(weights)
+        except Exception as e:
+            await self._abort_receivers(e)
+            raise
+
+    async def _send_buckets(self, weights: Generator[tuple[str, torch.Tensor], None, None]):
+        """Rank 0: pack the weights into buckets and broadcast them, two buffers in flight."""
         send_buf, recv_buf = self.send_buf, self.recv_buf
         broadcast_op = None
+        bucket_index = 0
 
         # In the case of multi senders, the broadcast and all-gather kernels must
         # be queued in a deterministic order, otherwise the NCCL kernel may deadlock.
@@ -370,7 +435,7 @@ class NCCLCheckpointEngine(CheckpointEngine):
                 if pipelined and broadcast_op is not None:
                     await broadcast_op.wait_for_complete()
 
-                torch.cuda.synchronize()
+                await self._synchronize(bucket_index)
 
                 broadcast_op = BroadcastOperation(
                     rank=self.rank,
@@ -379,7 +444,11 @@ class NCCLCheckpointEngine(CheckpointEngine):
                     metadata={"bucket_meta": bucket_meta, "is_last": False, "length": offset},
                     socket=self.socket,
                     topic=self.topic,
+                    bucket_index=bucket_index,
+                    stall_timeout_s=self.stall_timeout_s,
+                    socket_lock=self._socket_lock,
                 )
+                bucket_index += 1
 
                 # swap send_buf and recv_buf
                 send_buf, recv_buf = recv_buf, send_buf
@@ -401,7 +470,7 @@ class NCCLCheckpointEngine(CheckpointEngine):
         # broadcast last bucket
         if pipelined and broadcast_op is not None:
             await broadcast_op.wait_for_complete()
-        torch.cuda.synchronize()
+        await self._synchronize(bucket_index)
 
         broadcast_op = BroadcastOperation(
             rank=self.rank,
@@ -410,15 +479,78 @@ class NCCLCheckpointEngine(CheckpointEngine):
             metadata={"bucket_meta": bucket_meta, "is_last": True, "length": offset},
             socket=self.socket,
             topic=self.topic,
+            bucket_index=bucket_index,
+            stall_timeout_s=self.stall_timeout_s,
+            socket_lock=self._socket_lock,
         )
         await broadcast_op.wait_for_complete()
 
         # the wait_for_complete() function just waits for the NCCL kernel to be enqueued,
         # not for the kernel to finish, hence we need to synchronize to make sure the
         # buffer does not get freed before the kernel finishes.
-        torch.cuda.synchronize()
+        await self._synchronize(bucket_index)
 
         logger.info(f"Rank {self.rank} send weights done, time cost: {time.time() - start_time:.2f}s")
+
+    async def _abort_receivers(self, error: Exception):
+        """Publish an abort on the metadata topic so receivers fail now instead of at their deadline."""
+        # The socket is not thread-safe, so wait for a publish in progress, but not for its broadcast,
+        # which may never finish.
+        loop = asyncio.get_running_loop()
+        acquired = await loop.run_in_executor(None, self._socket_lock.acquire, True, _ABORT_PUBLISH_TIMEOUT_S)
+        if not acquired:
+            logger.error(f"Rank {self.rank} could not tell the receivers to abort: a metadata publish did not finish")
+            return
+        try:
+            self.socket.send_string(self.topic, flags=zmq.SNDMORE)
+            self.socket.send_pyobj({"abort": f"{type(error).__name__}: {error}"})
+        except Exception:
+            logger.exception(f"Rank {self.rank} could not tell the receivers to abort the weight sync")
+        finally:
+            self._socket_lock.release()
+
+    async def _synchronize(self, bucket_index: int):
+        """`torch.cuda.synchronize()` that raises instead of hanging when a peer stops making progress.
+
+        NCCL calls only enqueue the broadcast, so a peer that died leaves the kernel, and this sync,
+        waiting forever. The sync runs in a thread, which stays blocked after the error is raised.
+        A receiver also watches the metadata socket meanwhile, so an abort that rank 0 sends after
+        this bucket's metadata ends the wait at once.
+        """
+        device = torch.cuda.current_device()
+        loop = asyncio.get_running_loop()
+        sync = loop.run_in_executor(None, torch.cuda.synchronize, device)
+        deadline = None if self.stall_timeout_s is None else loop.time() + self.stall_timeout_s
+        while True:
+            timeout = _ABORT_POLL_S if self.rank > 0 else None
+            if deadline is not None:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise CheckpointEngineStallError(
+                        f"rank {self.rank}: no progress within {self.stall_timeout_s}s while at bucket {bucket_index}"
+                    )
+                timeout = remaining if timeout is None else min(timeout, remaining)
+            done, _ = await asyncio.wait({sync}, timeout=timeout)
+            if done:
+                break
+            if self.rank > 0:
+                self._read_ahead_for_abort(bucket_index)
+        await sync
+
+    def _read_ahead_for_abort(self, bucket_index: int):
+        """Receivers: drain the metadata socket, raising on an abort and keeping metadata for later.
+
+        Runs only while no `BroadcastOperation` of this rank is reading the socket.
+        """
+        while self.socket.poll(0):
+            self.socket.recv_string()
+            message = self.socket.recv_pyobj()
+            if "abort" in message:
+                raise CheckpointEngineAbortedError(
+                    f"rank {self.rank}: the sender aborted the weight sync during bucket {bucket_index}: "
+                    f"{message['abort']}"
+                )
+            self._inbox.append(message)
 
     async def _relay_weights(self, weights: Generator[tuple[str, torch.Tensor], None, None]):
         """Join every broadcast as an NVLink-local relay for rank 0, dropping the payload.
@@ -471,9 +603,11 @@ class NCCLCheckpointEngine(CheckpointEngine):
         assert self.rank > 0, "Rank 0 should not receive weights."
         send_buf, recv_buf = self.send_buf, self.recv_buf
         total_bytes, total_params = 0, 0
+        self._inbox.clear()
 
         # receive first bucket
         start_time = time.time()
+        bucket_index = 0
         broadcast_op = BroadcastOperation(
             rank=self.rank,
             group_name=self.group_name,
@@ -481,6 +615,9 @@ class NCCLCheckpointEngine(CheckpointEngine):
             metadata=None,
             socket=self.socket,
             topic=self.topic,
+            bucket_index=bucket_index,
+            stall_timeout_s=self.stall_timeout_s,
+            inbox=self._inbox,
         )
         metadata = await broadcast_op.wait_for_complete()
         total_bytes += metadata["length"]
@@ -489,12 +626,13 @@ class NCCLCheckpointEngine(CheckpointEngine):
         # wait for the NCCL broadcast kernel to finish before we yield the tensors
         # otherwise if the buffer is clone using a non-blocking copy, it may
         # lead to data corruption
-        torch.cuda.synchronize()
+        await self._synchronize(bucket_index)
 
         # swap send_buf and recv_buf
         send_buf, recv_buf = recv_buf, send_buf
         while not metadata["is_last"]:
             # 1. receive next bucket
+            bucket_index += 1
             broadcast_op = BroadcastOperation(
                 rank=self.rank,
                 group_name=self.group_name,
@@ -502,6 +640,9 @@ class NCCLCheckpointEngine(CheckpointEngine):
                 metadata=None,
                 socket=self.socket,
                 topic=self.topic,
+                bucket_index=bucket_index,
+                stall_timeout_s=self.stall_timeout_s,
+                inbox=self._inbox,
             )
 
             # 2. yield tensor from send_buf
@@ -515,7 +656,7 @@ class NCCLCheckpointEngine(CheckpointEngine):
             total_params += len(metadata["bucket_meta"])
 
             # 4. swap send_buf and recv_buf
-            torch.cuda.synchronize()  # sync non-blocking copy
+            await self._synchronize(bucket_index)  # sync non-blocking copy
             send_buf, recv_buf = recv_buf, send_buf
 
         # yield tensor from send_buf
