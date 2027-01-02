@@ -305,7 +305,12 @@ def _classify(
         return BoundaryResult(case, "history", _describe(tokenizer, expected_ids, index, merged_ids, index))
 
     index = _first_difference(expected_ids[offset:], tail)
-    whitespace_only = _squash(tokenizer.decode(expected_ids)).endswith(_squash(tokenizer.decode(tail)))
+    # A plain endswith on the whole render accepts a tail whose squashed text is a proper suffix
+    # of the aligned window, tolerating a builder that dropped non-whitespace tokens at the junction.
+    # Require the tail to cover the end-aligned window, so only whitespace can differ.
+    aligned = _squash(tokenizer.decode(expected_ids[max(offset, anchor) :]))
+    tail_text = _squash(tokenizer.decode(tail))
+    whitespace_only = _squash(tokenizer.decode(expected_ids)).endswith(tail_text) and tail_text.endswith(aligned)
     detail = _describe(tokenizer, expected_ids, offset + index, merged_ids, anchor + index)
     return BoundaryResult(case, "boundary", detail, whitespace_only)
 
