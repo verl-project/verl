@@ -69,14 +69,10 @@ def get_device_flops(unit="T", device_name=None):
     """
 
     def unit_convert(number, level):
-        units = ["B", "K", "M", "G", "T", "P"]
+        scales = {"K": 1e3, "M": 1e6, "B": 1e9, "G": 1e9, "T": 1e12, "P": 1e15}
         if number <= 0:
             return number
-        ptr = 0
-        while ptr < len(units) and units[ptr] != level:
-            number /= 1000
-            ptr += 1
-        return number
+        return number / scales[level]
 
     # pass device_name is for testing purpose only
     if device_name is None:
