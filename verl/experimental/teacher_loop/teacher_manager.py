@@ -11,11 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
+import base64
+import io
 import logging
 import os
 from typing import Any, Optional
 from uuid import uuid4
 
+import aiohttp
+import numpy as np
 import torch
 from omegaconf import DictConfig
 from torch.nn import functional as F
@@ -143,3 +148,114 @@ class AsyncTeacherLLMServerManager:
         teacher_logprobs = torch.tensor(teacher_output.extra_fields["prompt_logprobs"])
         assert teacher_ids.shape[0] == teacher_logprobs.shape[0] == len(sequence_ids)
         return teacher_ids, teacher_logprobs
+
+
+class PerPositionTeacher:
+    """Opt-in vLLM token-in/token-out adapter for live, response-aligned student top-k tensors.
+
+    Pass a caller-owned session (including any auth and timeout) and the server root URL.
+    Each unpadded sequence is a single prefill. vLLM handles chunking within the sequence.
+    """
+
+    def __init__(self, session: aiohttp.ClientSession, base_url: str, model: str, max_concurrency: int = 16):
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be positive")
+        self.session = session
+        self.url = base_url.rstrip("/") + "/inference/v1/generate"
+        self.model = model
+        self.max_concurrency = max_concurrency
+
+    async def _score(self, tokens: list[int], prompt_length: int, rows: torch.Tensor) -> torch.Tensor:
+        payload = {
+            "model": self.model,
+            "token_ids": tokens,
+            "sampling_params": {
+                "max_tokens": 1,
+                "prompt_logprobs": 0,
+                # Causal row j predicts token start + j + 1.
+                "prompt_logprob_start": prompt_length - 1,
+                "prompt_logprob_token_ids": rows.tolist(),
+            },
+        }
+        hint = (
+            "Per-position candidate_ids require vLLM #56984 (nested prompt_logprob_token_ids). "
+            "Check the token-in/token-out endpoint and --max-logprobs >= K."
+        )
+        async with self.session.post(self.url, json=payload) as response:
+            if response.status in (400, 404, 422):
+                raise RuntimeError(f"HTTP {response.status}: {hint} {(await response.text())[:512]}")
+            response.raise_for_status()
+            data = await response.json()
+        if not isinstance(data, dict) or not isinstance(data.get("prompt_token_id_logprobs"), str):
+            raise RuntimeError(f"Missing prompt_token_id_logprobs. {hint}")
+        try:
+            raw = base64.b64decode(data["prompt_token_id_logprobs"], validate=True)
+            scores = np.lib.format.read_array(io.BytesIO(raw), allow_pickle=False)
+        except (ValueError, EOFError, OSError) as exc:
+            raise ValueError("Invalid base64 NPY prompt_token_id_logprobs") from exc
+        if scores.dtype != np.float32 or scores.shape != tuple(rows.shape):
+            raise ValueError(f"Expected float32 scores {tuple(rows.shape)}, got {scores.dtype} {scores.shape}")
+        return torch.from_numpy(scores)
+
+    async def reverse_kl(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        response_mask: torch.Tensor,
+        student_topk_ids: torch.Tensor,
+        student_topk_logprobs: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return masked loss [B,T] and teacher scores [B,T,K] in student order.
+
+        input_ids and attention_mask cover [prompt | response]. The last T slots are
+        response-aligned. Masked tool tokens remain in the context, unlike padding.
+        Supply differentiable student values for training, e.g. log_probs.topk(k).
+        """
+        from verl.trainer.distillation.losses import student_topk_per_pos_reverse_kl
+
+        if student_topk_ids.ndim != 3 or student_topk_ids.shape != student_topk_logprobs.shape:
+            raise ValueError("Expected matching student top-k ids and logprobs [B, T, K]")
+        batch, width, k = student_topk_ids.shape
+        if not k or student_topk_ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError("Expected int32 or int64 candidate IDs with K > 0")
+        if input_ids.ndim != 2 or input_ids.shape != attention_mask.shape or input_ids.size(0) != batch:
+            raise ValueError("Expected input_ids and attention_mask [B, P+T]")
+        prefix = input_ids.size(1) - width
+        if prefix < 1 or response_mask.shape != (batch, width):
+            raise ValueError("Expected a prompt prefix and response_mask [B, T]")
+
+        if input_ids.dtype not in (torch.int32, torch.int64) or not student_topk_logprobs.is_floating_point():
+            raise ValueError("Expected integer input_ids and floating-point student logprobs")
+        tokens = input_ids.cpu()
+        attention = attention_mask.cpu().bool()
+        active = response_mask.cpu().bool()
+        if (active & ~attention[:, prefix:]).any():
+            raise ValueError("Response mask selects padding")
+        ids = student_topk_ids.cpu()
+        selected = ids[active]
+        if (selected < 0).any() or (selected.sort(-1).values.diff(dim=-1) == 0).any():
+            raise ValueError("Active candidate IDs must be nonnegative and unique within each row")
+        teacher = torch.zeros(ids.shape, dtype=torch.float32, device="cpu")
+
+        async def score_sample(i: int):
+            if not active[i].any():
+                return
+            prompt_length = int(attention[i, :prefix].sum())
+            if not prompt_length:
+                raise ValueError("Scoring requires at least one unpadded prompt token")
+            keep = attention[i, prefix:]
+            valid = active[i, keep]
+            rows = ids[i, keep].masked_fill(~valid[:, None], -1)
+            scores = await self._score(tokens[i, attention[i]].tolist(), prompt_length, rows)
+            if not scores[valid].isfinite().all():
+                raise ValueError("Non-finite teacher scores on active candidate IDs")
+            teacher[i, active[i]] = scores[valid]
+
+        for start in range(0, batch, self.max_concurrency):
+            indices = range(start, min(start + self.max_concurrency, batch))
+            results = await asyncio.gather(*(score_sample(i) for i in indices), return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+        teacher = teacher.to(student_topk_logprobs.device)
+        return student_topk_per_pos_reverse_kl(student_topk_logprobs, teacher, response_mask), teacher
