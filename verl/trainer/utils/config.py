@@ -71,8 +71,43 @@ def _validate_score_centering_config(config: DictConfig) -> None:
                 f"score centering requires actor_rollout_ref.actor.policy_loss.rollout_correction.{key} to match "
                 f"algorithm.rollout_correction.{key}."
             )
-    if config.actor_rollout_ref.actor.get("strategy") not in ("fsdp", "fsdp2", "veomni", "megatron"):
+    actor = config.actor_rollout_ref.actor
+    strategy = actor.get("strategy")
+    if strategy not in ("fsdp", "fsdp2", "veomni", "megatron"):
         raise ValueError("score centering requires actor_rollout_ref.actor.strategy=fsdp, fsdp2, veomni or megatron.")
+    model = config.actor_rollout_ref.get("model") or {}
+    if strategy == "megatron" and (
+        not model.get("use_remove_padding", True) or not (actor.get("megatron") or {}).get("use_remove_padding", True)
+    ):
+        raise ValueError(
+            "score centering on Megatron requires actor_rollout_ref.model.use_remove_padding=True "
+            "and actor_rollout_ref.actor.megatron.use_remove_padding=True."
+        )
+    if model.get("use_fused_kernels", False):
+        backend = (model.get("fused_kernel_options") or {}).get("impl_backend")
+        if strategy == "megatron":
+            backend = "liger" if model.get("use_liger", False) else (backend or "triton")
+        # Leave automatic backend selection to the worker, where the accelerator is visible.
+        if backend not in (None, "auto"):
+            backend = backend.lower() if isinstance(backend, str) else backend
+            if backend not in ("triton", "tilelang", "liger"):
+                raise ValueError(
+                    "score centering requires actor_rollout_ref.model.fused_kernel_options.impl_backend "
+                    "to be triton, tilelang, liger or auto."
+                )
+            if strategy == "megatron" and backend == "liger":
+                raise ValueError(
+                    "score centering with Megatron does not support the Liger fused backend; "
+                    "set use_liger=False and choose triton, tilelang or auto."
+                )
+        if actor.get("calculate_sum_pi_squared", False):
+            raise ValueError(
+                "score centering with fused kernels requires actor_rollout_ref.actor.calculate_sum_pi_squared=False."
+            )
+        if strategy in ("fsdp", "fsdp2") and (actor.get("fsdp_config") or {}).get("batch_invariant", False):
+            raise ValueError(
+                "score centering with fused kernels requires actor_rollout_ref.actor.fsdp_config.batch_invariant=False."
+            )
     rollout = config.actor_rollout_ref.rollout
     if rollout.get("name") not in ("vllm", "sglang"):
         raise ValueError("score centering requires actor_rollout_ref.rollout.name to be vllm or sglang.")
