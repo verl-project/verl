@@ -1064,8 +1064,8 @@ def test_shard_spec_cached_meta_fast_path_rejects_swapped_quant_output_names():
         list(src.iter_groups())
 
 
-def test_sequential_backend_preserves_empty_group_quant_dispatch_and_emits_active_only():
-    """Sequential backends still run quantizer on every raw item while iter_groups() emits active-only groups."""
+def test_sequential_backend_skips_inactive_empty_group_quant_and_preserves_collective():
+    """Sequential backends skip quantizer dispatch on inactive non-collective items while preserving collective ones."""
     from verl.workers.engine.hf_shard import ShardSpecHFShardSource
     from verl.workers.engine.spec import BlockPlacement, ShardSpec
 
@@ -1079,6 +1079,12 @@ def test_sequential_backend_preserves_empty_group_quant_dispatch_and_emits_activ
                 place=BlockPlacement(full_shape=(4, 2), local_shape=(0, 2), global_offset=(0, 0)),
                 contributes=False,
             )
+            spec_collective_empty = ShardSpec(
+                full_shape=(4, 2),
+                place=BlockPlacement(full_shape=(4, 2), local_shape=(0, 2), global_offset=(0, 0)),
+                contributes=False,
+                collective_before=True,
+            )
             spec_owned = ShardSpec(
                 full_shape=(4, 2),
                 place=BlockPlacement(full_shape=(4, 2), local_shape=(4, 2), global_offset=(0, 0)),
@@ -1088,6 +1094,7 @@ def test_sequential_backend_preserves_empty_group_quant_dispatch_and_emits_activ
             owned_t = torch.empty((8,), dtype=torch.bfloat16, device="meta") if meta_only else w_owned
             items = [
                 ("empty.weight", empty_t, spec_empty),
+                ("collective_empty.weight", empty_t, spec_collective_empty),
                 ("owned.weight", owned_t, spec_owned),
             ]
             return iter(items), None
@@ -1104,8 +1111,13 @@ def test_sequential_backend_preserves_empty_group_quant_dispatch_and_emits_activ
 
     q = _RecordingQuantizer()
     src = ShardSpecHFShardSource(_SequentialEngine(), cast_fp32_to=None, quantizer=q)
-    assert [g.src_name for g in src.plan()] == ["owned.weight"]
+    planned = src.plan()
+    assert [g.src_name for g in planned] == ["collective_empty.weight", "owned.weight"]
+    assert planned[0].collective is True and planned[0].metas == ()
+    assert planned[1].collective is False and len(planned[1].metas) == 1
+
     groups = list(src.iter_groups())
-    assert [gid for gid, _ in groups] == ["owned.weight"]
-    assert len(groups[0][1]) == 1
-    assert q.replay_names == ["empty.weight", "owned.weight"]
+    assert [gid for gid, _ in groups] == ["collective_empty.weight", "owned.weight"]
+    assert groups[0][1] == ()
+    assert len(groups[1][1]) == 1
+    assert q.replay_names == ["collective_empty.weight", "owned.weight"]
