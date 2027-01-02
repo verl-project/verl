@@ -195,6 +195,55 @@ def test_reject_request_fails_late_arrivals_instead_of_parking():
     asyncio.run(main())
 
 
+def test_reject_request_wakes_requests_already_parked_behind_plain_pause():
+    async def main():
+        server = _make_server()
+        await server.abort_all_requests(reject_request=False)
+
+        parked_1 = asyncio.create_task(server._park_until_admitted("parked-1"))
+        parked_2 = asyncio.create_task(server._park_until_admitted("parked-2"))
+        await asyncio.sleep(0.05)
+        assert not parked_1.done() and not parked_2.done()
+
+        await server.abort_all_requests(reject_request=True)
+
+        out_1, out_2 = await asyncio.wait_for(asyncio.gather(parked_1, parked_2), timeout=2)
+        for out in (out_1, out_2):
+            assert out is not None and out.stop_reason == "aborted"
+            assert out.token_ids == []
+            assert out.extra_fields["global_steps"] == 7
+        assert server._admitting == 0
+        assert server._submission_paused is True
+
+    asyncio.run(main())
+
+
+def test_reject_request_wakes_parked_even_before_plain_pause_re_parks():
+    async def main():
+        server = _make_server()
+        await server.abort_all_requests(reject_request=False)
+
+        parked = asyncio.create_task(server._park_until_admitted("parked-race"))
+        await asyncio.sleep(0.05)
+        assert not parked.done()
+
+        await server.abort_all_requests(reject_request=True)
+        out = await asyncio.wait_for(parked, timeout=2)
+        assert out is not None and out.stop_reason == "aborted"
+
+        # A subsequent plain pause must park new arrivals on a fresh cleared event until resume.
+        await server.abort_all_requests(reject_request=False)
+        next_req = asyncio.create_task(server._park_until_admitted("after-plain"))
+        await asyncio.sleep(0.05)
+        assert not next_req.done()
+
+        await server.resume_generation()
+        assert await asyncio.wait_for(next_req, timeout=2) is None
+        assert server._admitting == 1
+
+    asyncio.run(main())
+
+
 def test_weight_sync_abort_restores_parking_after_a_rejecting_abort():
     # switch_to_trainer aborts with reject_request=True; the weight sync inside the following
     # switch_to_rollout aborts again with the default, and by then a resume is imminent, so

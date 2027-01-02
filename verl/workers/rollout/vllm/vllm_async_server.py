@@ -1435,7 +1435,16 @@ class vLLMHttpServer(BaseRolloutHttpServer):
             # are handled happen together, so no request can observe one without the other.
             self._submission_paused = True
             self._rejecting = reject_request
-            self._resume_event.clear()
+            if reject_request:
+                # Wake requests already parked behind an earlier plain pause so they
+                # re-check _rejecting and fail over instead of hanging until a future
+                # resume_generation(). Swap in a fresh cleared event first so subsequent
+                # plain pauses park on the new event.
+                prev_event = self._resume_event
+                self._resume_event = asyncio.Event()
+                prev_event.set()
+            else:
+                self._resume_event.clear()
             deadline = time.monotonic() + _GATE_BARRIER_TIMEOUT_S
             while self._admitting > 0:
                 if time.monotonic() > deadline:
