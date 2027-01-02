@@ -16,6 +16,7 @@
 """Thin TensorDict adapter for Megatron-Core's Dynamic CP scheduler."""
 
 import math
+from collections.abc import Callable
 
 import torch
 from tensordict import TensorDict
@@ -133,9 +134,13 @@ class DynamicCPScheduler:
         *,
         tp_size: int,
         cp_layout: str = "zigzag",
-        min_local_rows: int | None = None,
+        min_local_rows: Callable[[int], int | None] | None = None,
     ) -> list[TensorDict]:
-        """Return this rank's scheduled micro-batches without rerouting batch data."""
+        """Return this rank's scheduled micro-batches without rerouting batch data.
+
+        ``min_local_rows`` maps a micro-batch's context-parallel size to the minimum rows per rank that the
+        model forward packs at that size.
+        """
         input_ids = batch.get("input_ids", None)
         if not isinstance(input_ids, torch.Tensor) or not input_ids.is_nested:
             raise ValueError("Dynamic CP requires input_ids to be a jagged NestedTensor")
@@ -193,7 +198,7 @@ class DynamicCPScheduler:
                 cp_rank=cp_rank,
                 tp_size=tp_size,
                 cp_layout=cp_layout,
-                min_local_rows=min_local_rows,
+                min_local_rows=None if min_local_rows is None else min_local_rows(local_cp_size),
             )
             tu.assign_non_tensor_data(micro_batch, "local_cp_size", local_cp_size)
             tu.assign_non_tensor_data(micro_batch, DCP_SAMPLE_IDS, list(sample_ids))

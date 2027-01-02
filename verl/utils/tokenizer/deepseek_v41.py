@@ -83,6 +83,7 @@ REASONING_EFFORT_TEMPLATE = (
 REASONING_EFFORT_MAPPINGS: dict[str, int] = {
     "low": 50,
     "high": 75,
+    "xhigh": 75,
     "max": 100,
 }
 DEFAULT_REASONING_EFFORT = "high"
@@ -1123,6 +1124,8 @@ class DeepSeekV41ContinuousTokenBuilder(ContinuousTokenBuilder):
             self._thinking_mode = "thinking" if enable_thinking else "chat"
         self._drop_thinking = bool(template_kwargs.get("drop_thinking", True))
         self._reasoning_effort = template_kwargs.get("reasoning_effort")
+        if self._reasoning_effort == "none":
+            self._thinking_mode, self._reasoning_effort = "chat", None
 
     def build_initial_tokens(
         self,

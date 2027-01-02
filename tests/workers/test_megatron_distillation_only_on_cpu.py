@@ -57,6 +57,7 @@ def _make_logits_processor(keys, packings=None):
         data,
         data_format,
         quant_align_size=None,
+        min_local_rows=None,
         pad_to_length_bucket=None,
         cp_layout="zigzag",
         local_cp_size=None,
@@ -65,6 +66,7 @@ def _make_logits_processor(keys, packings=None):
             packings.append(
                 {
                     "quant_align_size": quant_align_size,
+                    "min_local_rows": min_local_rows,
                     "pad_to_length_bucket": pad_to_length_bucket,
                     "cp_layout": cp_layout,
                     "local_cp_size": local_cp_size,
@@ -144,15 +146,17 @@ def test_megatron_logits_processor_without_topk_always_computes_log_probs():
     [({}, "zigzag", None), ({"cp_layout": "contiguous", "local_cp_size": 2}, "contiguous", 2)],
 )
 @pytest.mark.parametrize(
-    "tf_config, expected",
+    "tf_config, expected, min_rows_across_ranks",
     [
-        (SimpleNamespace(fp8="e4m3", fp8_recipe="mxfp8"), 32),
-        (SimpleNamespace(fp8="hybrid", fp8_recipe="blockwise"), 16),
-        (SimpleNamespace(fp8=None, fp8_recipe="mxfp8"), None),
+        (SimpleNamespace(fp8="e4m3", fp8_recipe="mxfp8"), 32, None),
+        (SimpleNamespace(fp8="hybrid", fp8_recipe="blockwise"), 16, None),
+        (SimpleNamespace(fp8=None, fp8_recipe="mxfp8"), None, None),
+        # DeepSeek-V4.1 packs at least one CSA window per rank when a sequence spans several ranks.
+        (SimpleNamespace(fp8=None, dsv4_version="v4.1", csa_window_size=128), None, 128),
     ],
 )
 def test_megatron_logits_processor_passes_the_student_packing_to_topk_loss(
-    tf_config, expected, packing, cp_layout, local_cp_size
+    tf_config, expected, min_rows_across_ranks, packing, cp_layout, local_cp_size
 ):
     """The top-k loss packs the teacher tensors itself, so it needs the padding and CP split of the student inputs."""
     eng = _make_engine_stub(tf_config)
@@ -167,6 +171,7 @@ def test_megatron_logits_processor_passes_the_student_packing_to_topk_loss(
     assert packings == [
         {
             "quant_align_size": expected,
+            "min_local_rows": min_rows_across_ranks if local_cp_size else None,
             "pad_to_length_bucket": None,
             "cp_layout": cp_layout,
             "local_cp_size": local_cp_size,

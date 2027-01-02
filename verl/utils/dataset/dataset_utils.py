@@ -41,13 +41,22 @@ class SFTTensorCollator:
 
     def __call__(self, batch: list[dict[str, any]]) -> dict[str, any]:
         if self.pad_mode == DatasetPadMode.NO_PADDING:
-            return self.collate_variable_batch(batch)
+            collate = self.collate_variable_batch
         elif self.pad_mode in [DatasetPadMode.RIGHT, DatasetPadMode.LEFT_RIGHT]:
             from torch.utils.data import default_collate
 
-            return default_collate(batch)
+            collate = default_collate
         else:
             raise NotImplementedError(f"pad_mode {self.pad_mode} not implemented")
+
+        if not any("multi_modal_inputs" in item for item in batch):
+            return collate(batch)
+
+        # Image patch counts can differ across samples, and text-only samples may omit this field.
+        samples = [{key: value for key, value in item.items() if key != "multi_modal_inputs"} for item in batch]
+        result = collate(samples)
+        result["multi_modal_inputs"] = torch.stack([NonTensorData(item.get("multi_modal_inputs")) for item in batch])
+        return result
 
     def collate_variable_batch(self, batch: list[dict[str, any]]) -> dict[str, any]:
         """

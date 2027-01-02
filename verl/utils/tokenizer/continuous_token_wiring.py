@@ -36,7 +36,7 @@ from .continuous_token import (
     QwenVLContinuousTokenBuilder,
     VLContinuousTokenBuilder,
 )
-from .deepseek import DeepSeekV4ContinuousTokenBuilder
+from .deepseek import DeepSeekV4ContinuousTokenBuilder, DeepSeekV4VLContinuousTokenBuilder
 from .deepseek_v41 import DeepSeekV41ContinuousTokenBuilder, DeepSeekV41VLContinuousTokenBuilder
 
 logger = logging.getLogger(__name__)
@@ -74,6 +74,7 @@ class ContinuousTokenModelFamily(str, Enum):
     GLM4V = "glm4v"
     DEEPSEEK_VL2 = "deepseekvl2"
     DEEPSEEKV4 = "deepseekv4"
+    DEEPSEEKV4_VL = "deepseekv4vl"
     DEEPSEEKV41 = "deepseekv41"
     DEEPSEEKV41_VL = "deepseekv41vl"
 
@@ -104,6 +105,7 @@ _CONTINUOUS_TOKEN_BUILDER_REGISTRY: dict[ContinuousTokenModelFamily, type[Any]] 
     ContinuousTokenModelFamily.GLM4V: GLM46VContinuousTokenBuilder,
     ContinuousTokenModelFamily.DEEPSEEK_VL2: DeepSeekVL2ContinuousTokenBuilder,
     ContinuousTokenModelFamily.DEEPSEEKV4: DeepSeekV4ContinuousTokenBuilder,
+    ContinuousTokenModelFamily.DEEPSEEKV4_VL: DeepSeekV4VLContinuousTokenBuilder,
     ContinuousTokenModelFamily.DEEPSEEKV41: DeepSeekV41ContinuousTokenBuilder,
     ContinuousTokenModelFamily.DEEPSEEKV41_VL: DeepSeekV41VLContinuousTokenBuilder,
 }
@@ -156,6 +158,7 @@ _TEXT_TO_VL_FAMILY: dict[ContinuousTokenModelFamily, ContinuousTokenModelFamily]
     ContinuousTokenModelFamily.DEFAULT: ContinuousTokenModelFamily.VL_DEFAULT,
     ContinuousTokenModelFamily.GEMMA4: ContinuousTokenModelFamily.GEMMA4_VL,
     ContinuousTokenModelFamily.QWEN35: ContinuousTokenModelFamily.QWEN3_VL,
+    ContinuousTokenModelFamily.DEEPSEEKV4: ContinuousTokenModelFamily.DEEPSEEKV4_VL,
     ContinuousTokenModelFamily.DEEPSEEKV41: ContinuousTokenModelFamily.DEEPSEEKV41_VL,
 }
 
