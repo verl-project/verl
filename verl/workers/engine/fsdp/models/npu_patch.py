@@ -238,16 +238,15 @@ class NPUQwen3VLMoeTextExperts(nn.Module):
         self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_size, 2 * self.expert_dim))
         self.down_proj = nn.Parameter(torch.empty((self.num_experts, self.expert_dim, self.hidden_size)))
         self.act_fn = ACT2FN[config.hidden_act]
+        self.use_swiglu = config.hidden_act == "silu"
 
     def forward(
         self, hidden_states: torch.Tensor, routing_weights: torch.Tensor, router_indices: torch.Tensor
     ) -> torch.Tensor:
         """
-        When training it is more efficient to just loop over the experts and compute the output for each expert
-        as otherwise the memory would explode.
-
-        For inference we can sacrifice some memory and compute the output for all experts at once.
-        By repeating the inputs.
+        Reuse training's routed SwiGLU path for SiLU evaluation with matching
+        FP16 or BF16 inputs and weights and int64 routing indices. Otherwise
+        keep the dense path and its autocast behavior.
 
         Args:
             hidden_states (torch.Tensor): (batch_size * token_num, hidden_size)
@@ -258,7 +257,12 @@ class NPUQwen3VLMoeTextExperts(nn.Module):
         """
         batch_size = hidden_states.shape[0]
         hidden_states = hidden_states.reshape(-1, self.hidden_size)  # (num_tokens, hidden_size)
-        if self.training:
+        if self.training or (
+            self.use_swiglu
+            and router_indices.dtype == torch.int64
+            and hidden_states.dtype in (torch.float16, torch.bfloat16)
+            and hidden_states.dtype == self.gate_up_proj.dtype == self.down_proj.dtype == routing_weights.dtype
+        ):
             permuted_hidden_states, row_ids_map = torch_npu.npu_moe_token_permute(
                 hidden_states, router_indices.to(torch.int32)
             )
