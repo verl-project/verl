@@ -117,11 +117,11 @@ def _parse_rollout_is_threshold(threshold_spec: str | float) -> tuple[float, Opt
     else:
         raise TypeError("rollout_is_threshold must be a float or a string threshold specification.")
 
-    if upper <= 0:
-        raise ValueError(f"rollout_is_threshold upper bound must be positive, got {upper}.")
+    if not math.isfinite(upper) or upper <= 0:
+        raise ValueError(f"rollout_is_threshold upper bound must be finite and positive, got {upper}.")
     if lower is not None:
-        if lower <= 0:
-            raise ValueError(f"rollout_is_threshold lower bound must be positive, got {lower}.")
+        if not math.isfinite(lower) or lower <= 0:
+            raise ValueError(f"rollout_is_threshold lower bound must be finite and positive, got {lower}.")
         if lower > upper:
             raise ValueError("rollout_is_threshold lower bound must be <= upper bound.")
 
@@ -133,6 +133,10 @@ def _parse_rollout_rs_thresholds(
 ) -> dict[str, dict[str, Optional[float]]]:
     if threshold_spec is None:
         raise ValueError("rollout_rs_threshold must be provided for rejection sampling.")
+    if isinstance(threshold_spec, bool):
+        raise TypeError(
+            "rollout_rs_threshold must be a string or numeric value specifying per-option thresholds, not a boolean."
+        )
 
     if isinstance(threshold_spec, int | float):
         raw_specs: list[str] = [str(threshold_spec)]
@@ -158,16 +162,21 @@ def _parse_rollout_rs_thresholds(
         if option.endswith("k1"):
             if "_" in spec:
                 lower_str, upper_str = spec.split("_", 1)
+                try:
+                    lower = float(lower_str)
+                    upper = float(upper_str)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid numeric threshold '{spec}' for option '{option}'.") from exc
             else:
-                upper_str = spec
-                lower_str = str(1.0 / float(upper_str))
-            try:
-                lower = float(lower_str)
-                upper = float(upper_str)
-            except ValueError as exc:
-                raise ValueError(f"Invalid numeric threshold '{spec}' for option '{option}'.") from exc
-            if lower <= 0 or upper <= 0:
-                raise ValueError(f"Thresholds for option '{option}' must be positive, got {spec}.")
+                try:
+                    upper = float(spec)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid numeric threshold '{spec}' for option '{option}'.") from exc
+                if not math.isfinite(upper) or upper <= 0:
+                    raise ValueError(f"Thresholds for option '{option}' must be finite and positive, got {spec}.")
+                lower = 1.0 / upper
+            if not math.isfinite(lower) or not math.isfinite(upper) or lower <= 0 or upper <= 0:
+                raise ValueError(f"Thresholds for option '{option}' must be finite and positive, got {spec}.")
             if lower > upper:
                 raise ValueError(f"Thresholds for option '{option}' must be lower <= upper, got {spec}.")
             thresholds[option] = {
@@ -184,8 +193,8 @@ def _parse_rollout_rs_thresholds(
                 upper = float(spec)
             except ValueError as exc:
                 raise ValueError(f"Invalid numeric threshold '{spec}' for option '{option}'.") from exc
-            if upper <= 0:
-                raise ValueError(f"Threshold for option '{option}' must be positive, got {spec}.")
+            if not math.isfinite(upper) or upper <= 0:
+                raise ValueError(f"Threshold for option '{option}' must be finite and positive, got {spec}.")
             thresholds[option] = {
                 "lower": None,
                 "upper": upper,
@@ -779,9 +788,8 @@ def compute_is_metrics(
     weights_for_ess: torch.Tensor = rollout_is_weights.clamp(min=0.0, max=rollout_is_threshold)
     mean_for_ess: torch.Tensor = verl_F.masked_mean(weights_for_ess, response_mask)
     is_weights_normalized: torch.Tensor = weights_for_ess / (mean_for_ess + 1e-8)  # Avoid division by zero
-    metrics["rollout_is_eff_sample_size"] = (
-        1.0 / verl_F.masked_mean(is_weights_normalized.square(), response_mask).item()
-    )
+    mean_sq_is_weights: float = verl_F.masked_mean(is_weights_normalized.square(), response_mask).item()
+    metrics["rollout_is_eff_sample_size"] = 1.0 / mean_sq_is_weights if mean_sq_is_weights > 0.0 else 0.0
 
     # Add sequence-level metrics if weights have batch dimension
     if rollout_is_weights.dim() > 1:

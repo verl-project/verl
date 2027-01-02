@@ -479,6 +479,91 @@ def test_seq_fraction_high_uses_raw_weights():
     assert metrics["rollout_is_seq_fraction_high"] == pytest.approx(0.5)
 
 
+@pytest.mark.parametrize("rollout_is", ["token", "sequence"])
+@pytest.mark.parametrize("batch_normalize", [False, True])
+def test_icepop_all_rejected_batch_returns_zero_ess_without_zerodivision(rollout_is, batch_normalize):
+    """When IcePop zeroes out every valid token in a batch, ESS must be 0.0 instead of raising ZeroDivisionError."""
+    device = get_device_name() if is_device_available() else "cpu"
+
+    old_log_prob = torch.zeros(2, 3, device=device)
+    # Ratios exp(old - rollout) are ~0.05 and ~20.0, all outside [0.5, 2.0].
+    rollout_log_prob = torch.tensor([[3.0, 3.0, 3.0], [-3.0, -3.0, -3.0]], device=device)
+    response_mask = torch.ones(2, 3, device=device)
+
+    weights_proto, modified_response_mask, metrics = compute_rollout_correction_and_rejection_mask(
+        old_log_prob=old_log_prob,
+        rollout_log_prob=rollout_log_prob,
+        response_mask=response_mask,
+        rollout_is=rollout_is,
+        rollout_is_threshold="0.5_2.0",
+        rollout_is_batch_normalize=batch_normalize,
+        rollout_rs=None,
+    )
+
+    weights = weights_proto.batch["rollout_is_weights"]
+    torch.testing.assert_close(weights, torch.zeros_like(weights))
+    assert torch.equal(modified_response_mask, response_mask)
+    assert metrics["rollout_corr/rollout_is_oob_ratio"] == pytest.approx(1.0)
+    assert metrics["rollout_corr/rollout_is_eff_sample_size"] == pytest.approx(0.0)
+    assert metrics["rollout_corr/rollout_is_mean"] == pytest.approx(0.0)
+    assert metrics["rollout_corr/rollout_is_std"] == pytest.approx(0.0)
+    if batch_normalize:
+        assert metrics["rollout_corr/rollout_is_batch_norm_factor"] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("bad_threshold", [float("nan"), float("inf"), "nan", "inf", "0.5_nan", "nan_2.0", "0.5_inf"])
+def test_non_finite_rollout_is_threshold_is_rejected(bad_threshold):
+    """Non-finite IS thresholds must raise ValueError instead of bypassing <= 0 checks."""
+    device = get_device_name() if is_device_available() else "cpu"
+
+    old_log_prob = torch.zeros(1, 2, device=device)
+    rollout_log_prob = torch.zeros(1, 2, device=device)
+    response_mask = torch.ones(1, 2, device=device)
+
+    with pytest.raises(ValueError, match="finite and positive"):
+        compute_rollout_correction_and_rejection_mask(
+            old_log_prob=old_log_prob,
+            rollout_log_prob=rollout_log_prob,
+            response_mask=response_mask,
+            rollout_is="token",
+            rollout_is_threshold=bad_threshold,
+            rollout_rs=None,
+        )
+
+
+@pytest.mark.parametrize(
+    "option,bad_threshold,exc_type,match",
+    [
+        ("token_k1", True, TypeError, "not a boolean"),
+        ("token_k1", "0", ValueError, "finite and positive"),
+        ("token_k1", 0.0, ValueError, "finite and positive"),
+        ("token_k1", "abc", ValueError, "Invalid numeric threshold"),
+        ("token_k1", "nan", ValueError, "finite and positive"),
+        ("token_k1", "inf", ValueError, "finite and positive"),
+        ("token_k1", "0.5_inf", ValueError, "finite and positive"),
+        ("token_k3", float("nan"), ValueError, "finite and positive"),
+        ("token_k3", "inf", ValueError, "finite and positive"),
+    ],
+)
+def test_invalid_rollout_rs_thresholds_raise_clean_errors(option, bad_threshold, exc_type, match):
+    """RS threshold parser must reject bool/zero/non-numeric/non-finite specs with clean errors."""
+    device = get_device_name() if is_device_available() else "cpu"
+
+    old_log_prob = torch.zeros(1, 2, device=device)
+    rollout_log_prob = torch.zeros(1, 2, device=device)
+    response_mask = torch.ones(1, 2, device=device)
+
+    with pytest.raises(exc_type, match=match):
+        compute_rollout_correction_and_rejection_mask(
+            old_log_prob=old_log_prob,
+            rollout_log_prob=rollout_log_prob,
+            response_mask=response_mask,
+            rollout_is=None,
+            rollout_rs=option,
+            rollout_rs_threshold=bad_threshold,
+        )
+
+
 if __name__ == "__main__":
     print("=" * 60)
     print("Rollout Correction Test Suite")
