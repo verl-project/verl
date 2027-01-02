@@ -187,9 +187,7 @@ def test_colocated_128_hsdp_achieves_100pct_local_ipc_and_zero_cross_domain(dp_r
         ridx = peer_rank_map[pid]
         lpubs = local_publisher_sets(rollout_locs[g], pub_loc_map)
         skips = assign_stream_duplicates(windows, reader=ridx, num_readers=n, local_publishers=lpubs)
-        active = active_publishers_for_layouts(
-            window_layouts, reader=ridx, num_readers=n, local_publishers=lpubs
-        )
+        active = active_publishers_for_layouts(window_layouts, reader=ridx, num_readers=n, local_publishers=lpubs)
         per_reader_active.append(active)
         expected_dp = g // dp_shard
         expected_pubs = list(range(expected_dp * dp_shard, (expected_dp + 1) * dp_shard))
@@ -247,10 +245,7 @@ def test_colocated_non_contiguous_megatron_dp_and_permuted_rollout():
     dp_groups = build_trainer_dp_groups(trainer_dp_ranks)
     assert dp_groups == [(0, 1, 8, 9), (2, 3, 10, 11), (4, 5, 12, 13), (6, 7, 14, 15)]
 
-    trainer_locs = [
-        PeerLocality(host_id=f"node-{r // 4}", phy_dev_id=str(r % 4))
-        for r in range(n)
-    ]
+    trainer_locs = [PeerLocality(host_id=f"node-{r // 4}", phy_dev_id=str(r % 4)) for r in range(n)]
     # Permute rollout worker order completely (reversed!).
     perm = list(reversed(range(n)))
     rollout_peer_ids = [f"r-{i}" for i in range(n)]
@@ -267,9 +262,7 @@ def test_colocated_non_contiguous_megatron_dp_and_permuted_rollout():
     for g, pid in enumerate(rollout_peer_ids):
         ridx = peer_rank_map[pid]
         lpubs = local_publisher_sets(rollout_locs[g], pub_loc_map)
-        active = active_publishers_for_layouts(
-            window_layouts, reader=ridx, num_readers=n, local_publishers=lpubs
-        )
+        active = active_publishers_for_layouts(window_layouts, reader=ridx, num_readers=n, local_publishers=lpubs)
         colocated_trainer = perm[g]
         expected_dp = (colocated_trainer % 8) // 2
         assert active == list(dp_groups[expected_dp])
@@ -284,8 +277,8 @@ def test_nested_multifactor_replication_ep_and_dp_stay_consistent_and_balanced()
     n = 16
     per_rank_groups: list[list[ExportGroup]] = [[] for _ in range(n)]
     for r in range(n):
-        ep_shard = r % 8   # ep_replicate = 2: {0..7}, {8..15}
-        dp_shard = r % 4   # dp_replicate = 4: {0..3}, {4..7}, {8..11}, {12..15}
+        ep_shard = r % 8  # ep_replicate = 2: {0..7}, {8..15}
+        dp_shard = r % 4  # dp_replicate = 4: {0..3}, {4..7}, {8..11}, {12..15}
         per_rank_groups[r] = [
             ExportGroup(
                 "moe.experts.weight",
@@ -326,9 +319,7 @@ def test_nested_multifactor_replication_ep_and_dp_stay_consistent_and_balanced()
         ridx = peer_rank_map[pid]
         lpubs = local_publisher_sets(trainer_locs[g], pub_loc_map)
         skips = assign_stream_duplicates(windows, reader=ridx, num_readers=n, local_publishers=lpubs)
-        active = active_publishers_for_layouts(
-            window_layouts, reader=ridx, num_readers=n, local_publishers=lpubs
-        )
+        active = active_publishers_for_layouts(window_layouts, reader=ridx, num_readers=n, local_publishers=lpubs)
         ep_grp = g // 8
         dp_grp = g // 4
         # Active peers stay strictly inside the reader's EP group (size 8), never touching the other half!
@@ -586,7 +577,9 @@ def test_end_to_end_domain_aligned_loopback_transfer_and_concurrency_cap():
                 return bs
 
             loop = asyncio.get_running_loop()
-            trainer_tasks = [asyncio.create_task(e.send_weights(sources[r], global_steps=1)) for r, e in enumerate(engines)]
+            trainer_tasks = [
+                asyncio.create_task(e.send_weights(sources[r], global_steps=1)) for r, e in enumerate(engines)
+            ]
             reader_tasks = [
                 loop.run_in_executor(
                     None,
@@ -611,6 +604,3 @@ def test_end_to_end_domain_aligned_loopback_transfer_and_concurrency_cap():
                 e.close()
 
     asyncio.run(_run())
-
-
-

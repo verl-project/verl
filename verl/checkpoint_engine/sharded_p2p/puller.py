@@ -265,9 +265,7 @@ class StreamPuller:
             self._compiled_install_plans = None
             self._compiled_install_cache_key = None
 
-        pub_localities = {
-            t.rank: PeerLocality.from_wire_dict(t.locality) for t in targets if t.locality is not None
-        }
+        pub_localities = {t.rank: PeerLocality.from_wire_dict(t.locality) for t in targets if t.locality is not None}
         new_local_pubs = local_publisher_sets(self._locality, pub_localities)
         if new_local_pubs != self._local_publishers:
             self._local_publishers = new_local_pubs

@@ -805,7 +805,9 @@ def _assign_replica_affinity_skips(
                             keep = block_cand
                         else:
                             node_hits = [o for o in preferred if o in same_node_pubs]
-                            keep = node_hits[reader % len(node_hits)] if node_hits else preferred[reader % len(preferred)]
+                            keep = (
+                                node_hits[reader % len(node_hits)] if node_hits else preferred[reader % len(preferred)]
+                            )
                     elif block_cand in affinity_pubs:
                         keep = block_cand
                     else:
@@ -814,7 +816,9 @@ def _assign_replica_affinity_skips(
                             keep = dev_hits[reader % len(dev_hits)]
                         else:
                             node_hits = [o for o in preferred if o in same_node_pubs]
-                            keep = node_hits[reader % len(node_hits)] if node_hits else preferred[reader % len(preferred)]
+                            keep = (
+                                node_hits[reader % len(node_hits)] if node_hits else preferred[reader % len(preferred)]
+                            )
                 else:
                     keep = block_cand
             else:

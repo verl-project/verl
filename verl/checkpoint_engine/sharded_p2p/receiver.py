@@ -129,9 +129,7 @@ class ShardedP2PWeightReceiver:
         if peer_rank_map is not None and self._puller.peer_id in peer_rank_map:
             reader_idx = int(peer_rank_map[self._puller.peer_id])
         resolved_num_readers = (
-            int(num_readers)
-            if num_readers is not None
-            else (len(peer_rank_map) if peer_rank_map is not None else None)
+            int(num_readers) if num_readers is not None else (len(peer_rank_map) if peer_rank_map is not None else None)
         )
         if self._puller.connect_targets(
             targets,
