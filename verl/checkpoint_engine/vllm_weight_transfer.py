@@ -373,6 +373,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
         self._trainer_engine: Any = None
         self._weight_source: VerlEngineWeightSource | None = None
         self._shard_seeded = False
+        self._needs_full_seed = not self.skip_seed
 
     def prepare(self) -> dict[str, Any]:
         return {}
@@ -394,6 +395,10 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
             return
         self._shutdown_trainer_engine()
         self._client = VerlRayVLLMWeightSyncClient(server_handles, replica_world_sizes)
+        if self._shard_seeded and not set(sig).issubset(self._target_sig or ()):
+            # skip_seed only covers the initial checkpoint. New or resized replicas need current weights.
+            self._shard_seeded = False
+            self._needs_full_seed = True
         self._target_sig = sig
 
     def _shutdown_trainer_engine(self) -> None:
@@ -484,7 +489,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
                 _push(name, tuple(tensor.shape), torch.arange(s, e, dtype=torch.int32, device=flat.device), flat[s:e])
 
         if not self._shard_seeded:
-            if not self.skip_seed:
+            if self._needs_full_seed:
                 for name, tensor in _iter_engine_params(engine, layered_summon=self.layered_summon):
                     tensor = tensor.detach()
                     if not tensor.is_floating_point():
@@ -505,8 +510,6 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
                             expert, offset = divmod(part.src_elem_offset, canonical[0].numel())
                             row = offset // part.shape[1]
                             _seed(part.name, canonical[expert, row : row + part.shape[0]])
-            engine.prime_delta_snapshots()
-            self._shard_seeded = True
         else:
             weights, _ = engine.get_per_tensor_param_delta_shard()
 
@@ -532,14 +535,16 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
                 gq.put(pg, slots, dtype_str, counts, hf_idx, hf_val)
             gq.flush_all()
 
-        if not is_sender:
-            return None
         if pending:
             trainer_engine.send_weight_chunk(pending)
             flushes += 1
         if started:
             self._client.finish_weight_update()
-        if not total_elems:
+        if not self._shard_seeded:
+            engine.prime_delta_snapshots()
+            self._shard_seeded = True
+            self._needs_full_seed = False
+        if not is_sender or not total_elems:
             return None
         return {
             "checkpoint_engine/changed_ratio": changed_elems / total_elems,
