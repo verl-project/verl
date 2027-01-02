@@ -14,6 +14,7 @@
 import ast
 import json
 import logging
+import math
 import os
 from abc import ABC, abstractmethod
 from typing import Any, Optional
@@ -739,6 +740,10 @@ class DeepSeekV4ToolParser(ToolParser):
         return content
 
 
+_GEMMA4_STRING_DELIM = '<|"|>'
+_GEMMA4_DELIM_LEN = len(_GEMMA4_STRING_DELIM)
+
+
 @ToolParser.register("gemma4")
 class Gemma4ToolParser(ToolParser):
     """Tool parser for Google Gemma 4 models.
@@ -752,45 +757,136 @@ class Gemma4ToolParser(ToolParser):
         super().__init__(tokenizer)
         self.tool_call_start_token = "<|tool_call>"
         self.tool_call_end_token = "<tool_call|>"
-        self._stop_token_id = tokenizer.convert_tokens_to_ids("<tool_call|>")
-        self.tool_call_regex = regex.compile(r"<\|tool_call>call:(\w+)\{(.*?)\}<tool_call\|>", regex.DOTALL)
-        self.arg_regex = regex.compile(r'(\w+):(?:<\|"\|>(.*?)<\|"\|>|([^,}]*))')
+        self.tool_call_block_regex = regex.compile(
+            r"<\|tool_call>((?:<\|\"\|>.*?<\|\"\|>|.)*?)(?:<tool_call\|>|<turn\|>)",
+            regex.DOTALL,
+        )
+        self.call_header_regex = regex.compile(r"^(?:call)?:([^{\s]+)\s*\{(.*)\}$", regex.DOTALL)
 
     @property
     def stop_token_ids(self) -> list[int]:
         """Gemma4 doesn't emit EOS after <tool_call|> — it continues generating.
         Stop on <tool_call|> so the agent loop can execute the tool between calls."""
-        return [self._stop_token_id]
+        if self.tokenizer is None:
+            return []
+        token_id = self.tokenizer.convert_tokens_to_ids(self.tool_call_end_token)
+        unk_token_id = getattr(self.tokenizer, "unk_token_id", None)
+        if (
+            isinstance(token_id, int)
+            and token_id >= 0
+            and not (isinstance(unk_token_id, int) and token_id == unk_token_id)
+        ):
+            return [token_id]
+        return []
 
-    def _parse_arguments(self, args_str: str) -> dict:
-        result = {}
-        for match in self.arg_regex.finditer(args_str):
-            key = match.group(1)
-            str_val, bare_val = match.group(2), match.group(3)
-            if str_val is not None:
-                result[key] = str_val
-            elif bare_val is not None:
-                bare_val = bare_val.strip()
-                if bare_val.lower() == "true":
-                    result[key] = True
-                elif bare_val.lower() == "false":
-                    result[key] = False
-                elif bare_val.lower() == "null":
-                    result[key] = None
-                else:
-                    try:
-                        result[key] = int(bare_val)
-                    except ValueError:
-                        try:
-                            result[key] = float(bare_val)
-                        except ValueError:
-                            result[key] = bare_val
-        return result
+    @staticmethod
+    def _convert_bare_scalar(raw: str) -> Any:
+        val = raw.strip()
+        lower = val.lower()
+        if lower == "true":
+            return True
+        if lower == "false":
+            return False
+        if lower == "null":
+            return None
+        if "_" not in val:
+            try:
+                return int(val)
+            except ValueError:
+                try:
+                    num = float(val)
+                    if math.isfinite(num):
+                        return num
+                except ValueError:
+                    pass
+        return val
+
+    @classmethod
+    def _parse_value(cls, s: str, i: int) -> tuple[Any, int]:
+        n = len(s)
+        while i < n and s[i] in " \t\r\n":
+            i += 1
+        if i >= n:
+            return "", i
+        if s.startswith(_GEMMA4_STRING_DELIM, i):
+            i += _GEMMA4_DELIM_LEN
+            end = s.find(_GEMMA4_STRING_DELIM, i)
+            return (s[i:], n) if end == -1 else (s[i:end], end + _GEMMA4_DELIM_LEN)
+        if s[i] == "{":
+            return cls._parse_object(s, i + 1)
+        if s[i] == "[":
+            return cls._parse_array(s, i + 1)
+        start = i
+        while i < n and s[i] not in (",", "}", "]"):
+            i += 1
+        return cls._convert_bare_scalar(s[start:i]), i
+
+    @classmethod
+    def _parse_object(cls, s: str, i: int) -> tuple[dict[str, Any], int]:
+        result: dict[str, Any] = {}
+        n = len(s)
+        while i < n:
+            while i < n and s[i] in " \t\r\n,":
+                i += 1
+            if i >= n:
+                break
+            if s[i] == "}":
+                return result, i + 1
+            if s.startswith(_GEMMA4_STRING_DELIM, i):
+                key, i = cls._parse_value(s, i)
+                while i < n and s[i] in " \t\r\n":
+                    i += 1
+                if i >= n:
+                    break
+                if s[i] != ":":
+                    continue
+                i += 1
+            else:
+                key_start = i
+                while i < n and s[i] not in (":", ",", "}"):
+                    i += 1
+                if i >= n:
+                    break
+                if s[i] != ":":
+                    if s[i] == "}":
+                        return result, i + 1
+                    i += 1
+                    continue
+                key = s[key_start:i].strip()
+                i += 1
+            val, next_i = cls._parse_value(s, i)
+            if key:
+                result[key] = val
+            i = i + 1 if (next_i <= i and i < n and s[i] not in (",", "}")) else next_i
+        return result, i
+
+    @classmethod
+    def _parse_array(cls, s: str, i: int) -> tuple[list[Any], int]:
+        items: list[Any] = []
+        n = len(s)
+        while i < n:
+            while i < n and s[i] in " \t\r\n,":
+                i += 1
+            if i >= n:
+                break
+            if s[i] == "]":
+                return items, i + 1
+            val, next_i = cls._parse_value(s, i)
+            if next_i <= i:
+                i += 1
+                continue
+            items.append(val)
+            i = next_i
+        return items, i
+
+    def _parse_arguments(self, args_str: str) -> dict[str, Any]:
+        return self._parse_object(args_str, 0)[0]
 
     @rollout_trace_op
     async def extract_tool_calls(
         self, responses_ids: list[int], tools: list[OpenAIFunctionToolSchema] = None
     ) -> tuple[str, list[FunctionCall]]:
+        del tools
         loop = get_event_loop()
         text = await loop.run_in_executor(None, lambda: self.tokenizer.decode(responses_ids, skip_special_tokens=False))
         if self.tokenizer.pad_token:
@@ -799,17 +895,25 @@ class Gemma4ToolParser(ToolParser):
         if self.tool_call_start_token not in text:
             return text, []
 
-        matches = self.tool_call_regex.findall(text)
-        if not matches:
+        blocks = self.tool_call_block_regex.findall(text)
+        if not blocks:
             return text, []
 
         function_calls = []
-        for name, args_str in matches:
+        for block in blocks:
+            header_match = self.call_header_regex.match(block.strip())
+            if header_match is None:
+                logger.warning(f"Skipping malformed Gemma4 tool call block: {block!r}")
+                continue
+            name, args_str = header_match.group(1), header_match.group(2)
             try:
                 arguments = self._parse_arguments(args_str)
                 function_calls.append(FunctionCall(name=name, arguments=json.dumps(arguments, ensure_ascii=False)))
             except Exception as e:
                 logger.error(f"Failed to parse Gemma4 tool call: {e}")
+
+        if not function_calls:
+            return text, []
 
         content_idx = text.find(self.tool_call_start_token)
         content = text[:content_idx] if content_idx >= 0 else text
