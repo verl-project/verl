@@ -17,9 +17,11 @@
 """File-system agnostic IO APIs"""
 
 import hashlib
+import math
 import os
 import shutil
 import tempfile
+import time
 
 try:
     from hdfs_io import copy, exists, makedirs  # for internal use only
@@ -334,28 +336,51 @@ def find_latest_ckpt_path(path, directory_format="global_step_{}"):
     return ckpt_path
 
 
+_MILLISECOND_TIMESTAMP_THRESHOLD = 1e11
+
+
 def should_save_ckpt_esi(max_steps_duration: float, save_ckpt_duration: float = 60, redundant_time: float = 0) -> bool:
-    """Determine if checkpoint should be saved based on capacity esi expiration."""
+    """Determine if checkpoint should be saved based on capacity ESI expiration.
+
+    Reads ``MLP_CURRENT_CAPACITY_BLOCK_EXPIRATION_TIMESTAMP`` (Unix seconds) first,
+    falling back to ``SAGEMAKER_CURRENT_CAPACITY_BLOCK_EXPIRATION_TIMESTAMP``
+    (Unix milliseconds per AWS SageMaker Training Plans documentation, or Unix
+    seconds for backwards compatibility).
+
+    Args:
+        max_steps_duration: Maximum historical step duration in seconds.
+        save_ckpt_duration: Estimated checkpoint save duration in seconds.
+        redundant_time: Additional safety buffer in seconds.
+
+    Returns:
+        bool: True if the capacity block has not yet expired, ``max_steps_duration > 0``,
+        and the remaining time is within ``save_ckpt_duration + max_steps_duration + redundant_time``.
+    """
     exp_ts_mlp = os.getenv("MLP_CURRENT_CAPACITY_BLOCK_EXPIRATION_TIMESTAMP")  # vemlp
     exp_ts_aws = os.getenv("SAGEMAKER_CURRENT_CAPACITY_BLOCK_EXPIRATION_TIMESTAMP")  # aws
     if exp_ts_mlp:
-        try:
-            import time
-
-            remaining = float(exp_ts_mlp) - time.time()
-        except ValueError:
-            return False
-        return (
-            remaining > 0
-            and max_steps_duration > 0
-            and remaining <= save_ckpt_duration + max_steps_duration + redundant_time
-        )
+        raw_ts = exp_ts_mlp
+        allow_milliseconds = False
     elif exp_ts_aws:
-        from datetime import datetime, timedelta
-
-        expiration_time = datetime.fromtimestamp(int(exp_ts_aws))
-        time_difference = expiration_time - datetime.now()
-        threshold_minutes = (save_ckpt_duration + max_steps_duration + redundant_time) / 60
-        return time_difference < timedelta(minutes=threshold_minutes)
+        raw_ts = exp_ts_aws
+        allow_milliseconds = True
     else:
         return False
+
+    try:
+        exp_ts = float(raw_ts)
+    except ValueError:
+        return False
+
+    if not math.isfinite(exp_ts):
+        return False
+
+    if allow_milliseconds and exp_ts >= _MILLISECOND_TIMESTAMP_THRESHOLD:
+        exp_ts /= 1000.0
+
+    remaining = exp_ts - time.time()
+    return (
+        remaining > 0
+        and max_steps_duration > 0
+        and remaining <= save_ckpt_duration + max_steps_duration + redundant_time
+    )
