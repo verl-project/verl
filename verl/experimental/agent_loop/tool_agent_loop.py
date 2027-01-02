@@ -189,7 +189,7 @@ class ToolAgentLoop(AgentLoopBase):
                 state = AgentState.TERMINATED
 
         # Finalize output
-        response_ids = agent_data.prompt_ids[-len(agent_data.response_mask) :]
+        response_ids = agent_data.prompt_ids[-len(agent_data.response_mask) :] if agent_data.response_mask else []
         prompt_ids = agent_data.prompt_ids[: len(agent_data.prompt_ids) - len(agent_data.response_mask)]
         multi_modal_data = {}
         if agent_data.image_data is not None:
@@ -272,11 +272,16 @@ class ToolAgentLoop(AgentLoopBase):
         else:
             # Multi-round calls, only update the maximum max_global_steps.
             max_global_steps = output.extra_fields.get("max_global_steps", None)
-            if max_global_steps:
-                agent_data.extra_fields["max_global_steps"] = max_global_steps
+            if max_global_steps is not None:
+                existing_max_steps = agent_data.extra_fields.get("max_global_steps", None)
+                agent_data.extra_fields["max_global_steps"] = (
+                    max_global_steps if existing_max_steps is None else max(existing_max_steps, max_global_steps)
+                )
             for key in SPEC_DECODE_EXTRA_KEYS:
-                if key in output.extra_fields and key in agent_data.extra_fields:
-                    agent_data.extra_fields[key] = int(agent_data.extra_fields[key]) + int(output.extra_fields[key])
+                value = output.extra_fields.get(key)
+                if value is not None:
+                    existing = agent_data.extra_fields.get(key)
+                    agent_data.extra_fields[key] = (int(existing) if existing is not None else 0) + int(value)
 
         agent_data.assistant_turns += 1
         agent_data.response_ids = output.token_ids
