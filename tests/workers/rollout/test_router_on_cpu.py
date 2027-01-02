@@ -144,6 +144,60 @@ def _plugin_lb(servers, tmp_path, **kwargs):
     return get_router_handle(servers=servers, router_config_path=yaml_path)
 
 
+class TestLeastLoaded:
+    @pytest.mark.parametrize("size", [4, 128])
+    def test_candidates_follow_sticky_requests_and_releases(self, monkeypatch, size):
+        """Every draw must include each least-loaded server exactly once."""
+        balancer = GlobalRequestLoadBalancer({str(i): i for i in range(size)})
+
+        def check_candidates(candidates):
+            counts = balancer.get_status()["servers"]
+            minimum = min(counts.values())
+            assert sorted(candidates) == sorted(sid for sid, count in counts.items() if count == minimum)
+            return candidates[0]
+
+        monkeypatch.setattr("verl.workers.rollout.router.random.choice", check_candidates)
+        first, handle = balancer.acquire_server("sticky")
+        assert handle == int(first)
+        for i in range(size - 1):
+            balancer.acquire_server(f"fresh-{i}")
+        # All servers now have load one and the first server's entry is clean.
+        assert balancer.acquire_server("sticky") == (first, handle)
+        assert balancer.get_inflight_count(first) == 2
+        assert balancer.acquire_server("after-sticky")[0] != first
+
+        balancer.release_server(first)
+        balancer.release_server(first)
+        balancer.release_server(first)
+        assert balancer.acquire_server("fresh") == (first, handle)
+        balancer.clear_sticky_cache()
+        balancer.acquire_server("sticky")
+
+    def test_rebuild_after_pool_changes(self):
+        """Reconcile removed sticky destinations, replacement handles and an empty pool."""
+        servers = {str(i): i for i in range(129)}
+        balancer = GlobalRequestLoadBalancer(servers)
+        first, _ = balancer.acquire_server("old")
+        balancer.remove_servers([first])
+        balancer.release_server(first)
+        assert balancer.acquire_server("old")[0] != first
+        for i in range(127):
+            balancer.acquire_server(str(i))
+        balancer.add_servers({first: "replacement"})
+        assert balancer.acquire_server("new") == (first, "replacement")
+        balancer.remove_servers(list(servers))
+        with pytest.raises(RuntimeError, match="No available servers"):
+            balancer.acquire_server("new")
+
+    def test_deterministic_pool_uses_original_order(self):
+        servers = {str(i): i for i in range(128)}
+        balancer = GlobalRequestLoadBalancer(servers, full_determinism=True)
+        for i in range(10):
+            key = f"req-{i}"
+            expected = hash(key) % len(servers)
+            assert balancer.acquire_server(key) == (str(expected), expected)
+
+
 class TestGetRouterHandleDefault:
     @pytest.mark.parametrize("path", [None, ""])
     def test_none_or_empty_path_defaults_to_sticky_inflight(self, ray_session, path):
