@@ -21,6 +21,8 @@ run_4_rank_tests() {
     torchrun --nproc-per-node=4 --standalone tests/special_distributed/test_torch_functional.py
     torchrun --nproc-per-node=4 --standalone -m pytest -svv \
         tests/special_distributed/test_megatron_dynamic_cp_features.py
+    torchrun --nproc-per-node=4 --standalone -m pytest -svv \
+        tests/special_distributed/test_router_replay_empty_pp.py
 }
 
 run_2_rank_tests() {

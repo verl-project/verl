@@ -698,6 +698,53 @@ def get_current_rank_layer_info(tf_config, vp_rank=None):
     return local
 
 
+def _gather_jagged_routes(routes, pp_group, world_size):
+    """Gather packed CPU int16 routes as bytes, keeping the sample boundaries separate."""
+    if not torch.distributed.is_initialized():
+        return None
+    backends = torch.distributed.get_backend_config(pp_group).split(",")
+    if f"{device_name}:{torch.distributed.Backend.NCCL}" not in backends:
+        return None
+    # Object gather prefers CPU on mixed Gloo/NCCL groups. Keep its device placement.
+    device = "cpu" if "cpu:gloo" in backends else device_name
+
+    # Decide collectively. Empty PP stages participate even if they have no router payload.
+    meta = None
+    if routes.layout == torch.jagged and routes.dtype == torch.int16 and routes.is_contiguous():
+        values = routes.values()
+        if values.ndim == 3 and routes.lengths() is None and getattr(routes, "_ragged_idx", 1) == 1:
+            offsets = routes.offsets().tolist()
+            if offsets and offsets[0] == 0 and offsets[-1] == values.size(0) and not values.is_neg():
+                meta = (offsets, *values.shape)
+    stages = [None] * world_size
+    torch.distributed.all_gather_object(stages, meta, pp_group)
+    if any(stage is None for stage in stages):
+        return None
+    offsets, tokens, _, topk = stages[0]
+    if any((s[0], s[1], s[3]) != (offsets, tokens, topk) for s in stages):
+        return None
+
+    counts = [stage[2] for stage in stages]
+    max_bytes = tokens * max(counts) * topk * values.element_size()
+    if not max_bytes:
+        return [values.new_empty(1, tokens, layers, topk) for layers in counts]
+    # NCCL has no int16 type. Pad at the end of the flat buffer, not within every token.
+    # A single-element view can be contiguous and still have a non-unit stride.
+    raw = values.unsqueeze(-1).view(torch.uint8).reshape(-1)
+    if raw.numel() == max_bytes:
+        send = raw.to(device)
+    else:
+        send = torch.empty(max_bytes, dtype=torch.uint8, device=device)
+        send[: raw.numel()].copy_(raw)
+        send[raw.numel() :].zero_()
+    recv = send.new_empty(world_size * max_bytes)
+    torch.distributed.all_gather_into_tensor(recv, send, group=pp_group)
+    return [
+        row.view(torch.int16)[: tokens * layers * topk].view(1, tokens, layers, topk)
+        for row, layers in zip(recv.cpu().view(world_size, max_bytes).unbind(), counts, strict=True)
+    ]
+
+
 def pp_gather(local_layers_router_map, tf_config):
     """
     Gather local router maps from all PP ranks into a global router map.
@@ -718,12 +765,16 @@ def pp_gather(local_layers_router_map, tf_config):
     world_size = torch.distributed.get_world_size(pp_group)
     if world_size != pp_size:
         raise RuntimeError(f"pipeline group size {world_size} does not match configured PP size {pp_size}.")
+    offsets = None
     if local_layers_router_map.is_nested:
-        # all_gather_object preserves each sender's CUDA device, so normalize
-        # jagged route maps before concatenating routes from local PP ranks.
         local_layers_router_map = local_layers_router_map.to("cpu")
-        layers_topk_idx_global_list = [None] * world_size
-        torch.distributed.all_gather_object(layers_topk_idx_global_list, local_layers_router_map, pp_group)
+        layers_topk_idx_global_list = _gather_jagged_routes(local_layers_router_map, pp_group, world_size)
+        if layers_topk_idx_global_list is None:
+            layers_topk_idx_global_list = [None] * world_size
+            torch.distributed.all_gather_object(layers_topk_idx_global_list, local_layers_router_map, pp_group)
+        else:
+            # VPP can slice the flat layer views directly. Rebuild the jagged batch only once.
+            offsets = local_layers_router_map.offsets()
     else:
         # PP stages may own different numbers of MoE layers, including zero. Exchange
         # layer counts, pad only that dimension for NCCL, then remove the padding.
@@ -782,6 +833,8 @@ def pp_gather(local_layers_router_map, tf_config):
     else:
         global_router_map = torch.cat(layers_topk_idx_global_list, dim=2).to("cpu")
 
+    if offsets is not None:
+        return torch.nested.nested_tensor_from_jagged(global_router_map.squeeze(0), offsets=offsets)
     return global_router_map
 
 

@@ -13,9 +13,17 @@
 # limitations under the License.
 """Run with torchrun --nproc-per-node=4 -m pytest to exercise real PP collectives."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.distributed as dist
+
+from verl.utils.distributed.device import is_npu_available
+
+if is_npu_available:
+    # As in the neighboring four-rank test, patch Megatron before importing its core.
+    import megatron_adaptor  # noqa: F401
 
 pytest.importorskip("megatron.core")
 
@@ -68,12 +76,15 @@ def test_empty_and_uneven_pp_collectives(monkeypatch, nested, vpp_size, all_dens
     )
 
     def make_routes(layer_numbers):
-        lengths = [3, 5] if nested else [5, 5]
+        lengths = [3, 0, 5] if nested else [5, 5]
         samples = []
         for sample_id, length in enumerate(lengths):
             routes = torch.empty(length, len(layer_numbers), 2, dtype=torch.int16)
             for column, layer in enumerate(layer_numbers):
-                routes[:, column, :] = layer * 100 + sample_id * 10 + torch.arange(length).unsqueeze(-1)
+                # Exercise both bytes of the int16 route ids with distinct top-k columns.
+                routes[:, column, :] = (
+                    layer * 256 + sample_id * 10 + torch.arange(length).unsqueeze(-1) * 2 + torch.arange(2)
+                )
             samples.append(routes)
         return torch.nested.as_nested_tensor(samples, layout=torch.jagged) if nested else torch.stack(samples)
 
@@ -85,9 +96,20 @@ def test_empty_and_uneven_pp_collectives(monkeypatch, nested, vpp_size, all_dens
         chunks.append(make_routes(layers))
         layers_by_chunk.append(layers)
     local_routes = reorder_and_merge_vpp_layers(chunks, 1, vpp_size, 1) if vpp_size else chunks[0]
+    if nested and "cuda:nccl" in dist.get_backend_config(mpu.get_pipeline_model_parallel_group()):
+        gather = dist.all_gather_object
+
+        def check_metadata(output, value, group):
+            assert not isinstance(value, torch.Tensor), "full route tensors should not be pickled"
+            return gather(output, value, group)
+
+        monkeypatch.setattr(dist, "all_gather_object", check_metadata)
     gathered = pp_gather(local_routes, config)
     expected = make_routes([idx + 1 for idx, flag in enumerate(frequency) if flag])
 
+    if nested:
+        assert gathered.layout == torch.jagged
+        torch.testing.assert_close(gathered.offsets(), expected.offsets())
     assert gathered.dtype == torch.int16
     assert gathered.device.type == "cpu"
     for actual_sample, expected_sample in zip(gathered.unbind(), expected.unbind(), strict=True):
@@ -100,3 +122,16 @@ def test_empty_and_uneven_pp_collectives(monkeypatch, nested, vpp_size, all_dens
         monkeypatch.setattr(RouterReplay, "router_instances", registry)
         for vp_stage, layers in enumerate(layers_by_chunk):
             assert RouterReplayHelper.get_micro_batch_router_list(config, vp_stage) == layers
+
+
+def test_pp_gather_single_strided_route():
+    # The one route is contiguous by size, but cannot be viewed as bytes on this axis.
+    rank = dist.get_rank(mpu.get_pipeline_model_parallel_group())
+    values = torch.tensor([[[256 + rank, 0]]], dtype=torch.int16)[..., ::2]
+    assert values.is_contiguous() and values.stride(-1) == 2
+    local = torch.nested.nested_tensor_from_jagged(values, offsets=torch.tensor([0, 1]))
+    config = SimpleNamespace(pipeline_model_parallel_size=4, virtual_pipeline_model_parallel_size=None)
+    gathered = pp_gather(local, config)
+    expected = torch.arange(256, 260, dtype=torch.int16).view(1, 4, 1)
+    torch.testing.assert_close(gathered.values(), expected)
+    torch.testing.assert_close(gathered.offsets(), local.offsets())
