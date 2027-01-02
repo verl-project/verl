@@ -27,6 +27,7 @@ from typing import Any, Callable, Optional
 
 import ray
 import vllm.entrypoints.cli.serve
+from packaging.version import Version
 from ray.actor import ActorHandle
 from vllm import SamplingParams
 from vllm.engine.arg_utils import AsyncEngineArgs
@@ -61,6 +62,7 @@ from verl.utils.profiler import (
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.config.rollout import validate_vllm_head_dtype
+from verl.workers.qat.quant_config import qat_modes_for_config
 from verl.workers.rollout.replica import (
     VLLM_NATIVE_BACKEND_NAMES,
     RolloutMode,
@@ -445,12 +447,17 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         effective_quantization_config = hf_overrides.get("quantization_config") or hf_quantization_config
         from verl.workers.rollout.vllm.patch.quant_patch import (
             check_nvfp4_per_token_rollout,
+            request_bf16_moe_activations,
             set_default_vllm_quantization_backends,
         )
 
         set_default_vllm_quantization_backends(
             effective_quantization_config, engine_kwargs, hf_config=self.model_config.hf_config
         )
+        if self.config.quantization.enabled:
+            # from the scheme, so that weight-only MXFP4 experts in a config_file count too
+            w4a16 = "mxfp4_w4a16" in qat_modes_for_config(effective_quantization_config)
+            request_bf16_moe_activations("bf16" if w4a16 else None, engine_kwargs, Version(vllm.__version__))
 
         compilation_config = engine_kwargs.pop("compilation_config", None) or {}
         if isinstance(compilation_config, str):

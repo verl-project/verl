@@ -111,7 +111,8 @@ def test_nvfp4_training_is_switched_on_by_fp4():
     assert not real_nvfp4_enabled({})
     assert not real_nvfp4_enabled({"fp8": "e4m3"})
     assert real_nvfp4_enabled(_fp4_overrides())
-    with pytest.raises(ValueError, match="fp4_recipe='nvfp4'"):
+    assert not real_nvfp4_enabled({"fp4": "e2m1", "fp4_recipe": "mxfp4"})
+    with pytest.raises(ValueError, match="fp4_recipe in"):
         real_nvfp4_enabled({"fp4": "e2m1", "fp4_recipe": "custom"})
 
 

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import json
 from dataclasses import make_dataclass
 from types import SimpleNamespace
@@ -382,6 +383,86 @@ def test_ascend_mxfp8_hf_overrides_match_presets_and_config_file(
     path.write_text(json.dumps({"quantization_config": recipe} if wrap_in_hf_config else recipe))
     server.config.quantization = RolloutQuantizationConfig(config_file=str(path))
     assert server._apply_quantization() == expected
+
+
+class _CliArgsBuilt(Exception):
+    """Stops launch_server once the CLI arguments are built, before the engine starts."""
+
+
+def _launch_server_cli_args(monkeypatch, *, vllm_version, **quantization):
+    """CLI arguments that ``vLLMHttpServer.launch_server`` builds for a rollout quantization."""
+    from verl.workers.config import RolloutConfig
+    from verl.workers.config.rollout import RolloutQuantizationConfig
+    from verl.workers.rollout.vllm import vllm_async_server
+
+    server = object.__new__(vllm_async_server.vLLMHttpServer)
+    server.config = RolloutConfig(
+        name="vllm",
+        max_model_len=1024,
+        quantization=RolloutQuantizationConfig(**quantization),
+    )
+    server.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type="qwen3_moe"),
+        local_path="/model",
+        trust_remote_code=False,
+        lora={},
+        lora_rank=0,
+    )
+    server.node_rank = server.replica_rank = 0
+    server.nnodes = server.gpus_per_node = 1
+    server._disaggregation_role, server._aggregation_kv_transfer_config = "null", None
+    monkeypatch.setattr(server, "_should_profile", lambda: False)
+    # keep launch_server's own VLLM_RELOAD_MODE default out of the other tests
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    monkeypatch.setattr(vllm_async_server.vllm, "__version__", vllm_version)
+    built = []
+
+    def capture(args):
+        built.extend(build_cli_args_from_config(args))
+        raise _CliArgsBuilt
+
+    monkeypatch.setattr(vllm_async_server, "build_cli_args_from_config", capture)
+    with pytest.raises(_CliArgsBuilt):
+        asyncio.run(server.launch_server())
+    return built
+
+
+@pytest.mark.parametrize(
+    ("quantization", "requested"),
+    [
+        ({"moe": "MXFP4", "moe_activation": "bf16"}, '{"moe": {"activation": null}}'),
+        ({"linear": "MXFP8", "moe": "MXFP4", "moe_activation": "bf16"}, '{"moe": {"activation": null}}'),
+        ({"moe": "MXFP4"}, None),
+        ({}, None),
+    ],
+)
+def test_launch_server_requests_bf16_moe_activations_only_for_w4a16(monkeypatch, quantization, requested):
+    args = _launch_server_cli_args(monkeypatch, vllm_version="0.36.0rc1.dev63+g0ee82a2db", **quantization)
+    assert ("--quantization_config" in args) is (requested is not None)
+    if requested is not None:
+        assert args[args.index("--quantization_config") + 1] == requested
+
+
+def _w4a16_config_file(tmp_path):
+    """A ``rollout.quantization.config_file`` with the scheme of ``moe=MXFP4``, ``moe_activation=bf16``."""
+    from verl.workers.config.rollout import RolloutQuantizationConfig
+
+    presets = RolloutQuantizationConfig(moe="MXFP4", moe_activation="bf16")
+    path = tmp_path / "w4a16.json"
+    path.write_text(json.dumps(presets.build_quantization_config("/model")))
+    return str(path)
+
+
+def test_launch_server_requests_bf16_moe_activations_for_a_w4a16_config_file(monkeypatch, tmp_path):
+    args = _launch_server_cli_args(monkeypatch, vllm_version="0.36.0", config_file=_w4a16_config_file(tmp_path))
+    assert args[args.index("--quantization_config") + 1] == '{"moe": {"activation": null}}'
+
+
+def test_launch_server_refuses_w4a16_on_older_vllm(monkeypatch, tmp_path):
+    for w4a16 in ({"moe": "MXFP4", "moe_activation": "bf16"}, {"config_file": _w4a16_config_file(tmp_path)}):
+        with pytest.raises(ValueError, match="needs vLLM 0.36.0rc0 or later"):
+            _launch_server_cli_args(monkeypatch, vllm_version="0.35.0", **w4a16)
+    assert "--quantization_config" not in _launch_server_cli_args(monkeypatch, vllm_version="0.35.0", moe="MXFP4")
 
 
 if __name__ == "__main__":

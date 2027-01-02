@@ -157,7 +157,7 @@ class QATEngineConfig(BaseConfig):
 
     Args:
         enable (bool): Whether to enable QAT, default False
-        mode (str): Quantization mode, "fp8", "mxfp8", "mxfp4", or "nvfp4", default "fp8"
+        mode (str): Quantization mode, "fp8", "mxfp8", "mxfp4", "mxfp4_w4a16", or "nvfp4", default "fp8"
         group_size (int): Group size for blockwise quantization, default 16
         ignore_patterns (list[str]): Module name patterns to exclude from quantization
     """
@@ -240,15 +240,17 @@ class McoreEngineConfig(EngineConfig):
         """config validation logics go here"""
         assert self.strategy == "megatron"
         assert self.dtype in ["bfloat16", "float16"], f"dtype {self.dtype} not supported"
-        from verl.workers.qat.low_precision import real_nvfp4_enabled
+        from verl.workers.qat.low_precision import fp4_training_recipe
 
-        if real_nvfp4_enabled(self.override_transformer_config):
+        fp4_recipe = fp4_training_recipe(self.override_transformer_config)
+        if fp4_recipe is not None:
+            name = fp4_recipe.upper()
             if self.qat.enable:
                 raise ValueError("override_transformer_config.fp4 and ModelOpt QAT are mutually exclusive")
             if self.dtype != "bfloat16":
-                raise ValueError("NVFP4 training currently requires dtype='bfloat16'")
+                raise ValueError(f"{name} training currently requires dtype='bfloat16'")
             if self.use_megatron_fsdp:
-                raise ValueError("NVFP4 training is a Megatron-DDP path and does not support Megatron-FSDP")
+                raise ValueError(f"{name} training is a Megatron-DDP path and does not support Megatron-FSDP")
         if self.dynamic_context_parallel and (
             not isinstance(self.max_seqlen_per_dp_cp_rank, int)
             or isinstance(self.max_seqlen_per_dp_cp_rank, bool)

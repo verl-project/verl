@@ -1,6 +1,6 @@
 # MXFP4 MoE QAT on Blackwell
 
-Last updated: 11/06/2026
+Last updated: 12/28/2026
 
 MXFP4 is the OCP microscaling FP4 format: E2M1 elements with one E8M0 scale per 32-element block. In verl it covers
 the routed experts of MoE models. The rollout serves MXFP4 expert weights, quantized on the trainer side, and
@@ -17,7 +17,8 @@ in [Low-Precision Rollout and Quantization-Aware Training](qat.md). For MXFP8 en
 - Blackwell GPUs for the rollout: the MXFP4-weight × FP8-activation experts are served by vLLM's DeepGEMM FP4 MoE
   kernel (SM100/SM120). Hopper has no such kernel and is outside this recipe; see [qat.md](qat.md).
 - Training: the Megatron-Bridge model path; QAT uses NVIDIA ModelOpt.
-- Rollout: vLLM (the version verl locks).
+- Rollout: vLLM (the version verl locks). W4A16 needs vLLM 0.36.0rc0 or later, which is newer than the locked version:
+  install it separately and run the example script with `VERL_USE_UV=0`.
 
 ## Configuration
 
@@ -26,6 +27,7 @@ in [Low-Precision Rollout and Quantization-Aware Training](qat.md). For MXFP8 en
 actor_rollout_ref.rollout.quantization:
   linear: null
   moe: MXFP4
+  # moe_activation: bf16   # optional: BF16 expert inputs (W4A16), with qat.mode: mxfp4_w4a16
 
 # optional: MXFP4 QAT on the routed experts
 actor_rollout_ref.actor.megatron.qat:
@@ -44,6 +46,18 @@ Notes:
   grouped expert linears included, so tensor and expert parallelism can be combined. All expert weights of a grouped
   linear are fake-quantized in one kernel launch.
 - QAT and Transformer Engine FP8 training are mutually exclusive; the engine refuses the combination.
+- `moe_activation: bf16` with `qat.mode: mxfp4_w4a16` runs the MXFP4 experts as W4A16: the rollout and the QAT quantize
+  only their weights and keep their inputs in BF16. The example script runs this pair as `PRECISION=mxfp4_w4a16_qat`.
+  verl refuses a QAT mode that does not match the rollout quantization. This QAT mode needs these settings (or an
+  equivalent `config_file`) even if the checkpoint itself is W4A16, and the vLLM rollout: SGLang is not supported.
+- For W4A16 set through `rollout.quantization`, verl starts vLLM with `quantization_config.moe.activation: null`, which
+  asks it not to quantize the expert inputs. A `quantization_config` set in `rollout.engine_kwargs.vllm` replaces this
+  request. Older vLLM versions ignore it and may silently quantize the inputs, so verl refuses these settings on vLLM
+  before 0.36.0rc0. A checkpoint's own W4A16 config gets neither the request nor this check.
+- W4A16 on NVIDIA GPUs (untested with verl) needs `rollout.engine_kwargs.vllm.moe_backend: auto`, because verl's default,
+  `deep_gemm`, has no kernel with BF16 inputs. The example script sets it.
+- W4A16 on ROCm needs vLLM and AITER versions with support for these experts, pending upstream. Without it, vLLM stops
+  with an error when its AITER MoE is enabled.
 
 ## Example: Qwen3-30B-A3B on DAPO-Math-17k
 
@@ -51,13 +65,14 @@ Notes:
 is the MXFP4 counterpart of the MXFP8 Qwen3-30B-A3B example, with the same data and hyper-parameters on one
 4-GPU Blackwell node (tested on 4×B300; 4×B200 untested): training TP2 × EP2 with full recompute and the whole
 optimizer on the CPU, the rollout vLLM with TP2. `PRECISION` selects the arm: `mxfp4_qat` (MXFP4 rollout experts and
-MXFP4 QAT), `mxfp4` (MXFP4 rollout experts only) and `bf16` (the baseline). The script reads DAPO-Math-17k in verl's
-format from `TRAIN_FILE`, as
+MXFP4 QAT), `mxfp4_w4a16_qat` (the same with BF16 expert inputs), `mxfp4` (MXFP4 rollout experts only) and `bf16` (the
+baseline). The script reads DAPO-Math-17k in verl's format from `TRAIN_FILE`, as
 [verl-recipe's `dapo/prepare_dapo_data.sh`](https://github.com/verl-project/verl-recipe/blob/main/dapo/prepare_dapo_data.sh)
 downloads it, and runs without a validation set.
 
 ```bash
 PRECISION=mxfp4_qat TOTAL_TRAINING_STEPS=10 bash examples/mxfp4/run_qwen3_30b_a3b_megatron.sh
+VERL_USE_UV=0 PRECISION=mxfp4_w4a16_qat TOTAL_TRAINING_STEPS=10 bash examples/mxfp4/run_qwen3_30b_a3b_megatron.sh
 PRECISION=mxfp4 TOTAL_TRAINING_STEPS=10 bash examples/mxfp4/run_qwen3_30b_a3b_megatron.sh
 PRECISION=bf16 TOTAL_TRAINING_STEPS=10 bash examples/mxfp4/run_qwen3_30b_a3b_megatron.sh
 ```
