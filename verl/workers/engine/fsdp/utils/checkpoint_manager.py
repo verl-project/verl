@@ -76,7 +76,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
     Manage FSDP checkpointing in SPMD training.
 
     - Saves/loads per-rank sharded model & optimizer states
-    - Persists full lr_scheduler and RNG state
+    - Persists full lr_scheduler, RNG, and optional GradScaler state
     - Stores HF tokenizer/processor and model/config for unified restore
 
     Args:
@@ -95,6 +95,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         hf_export_dtype: Optional dtype the forward computes parameters in (the mixed-precision param_dtype).
             fp32 parameters are exported in this dtype; buffers and parameters of modules excluded from mixed
             precision keep their dtype, as the forward uses them unconverted.
+        scaler: Optional ``GradScaler`` / ``ShardedGradScaler`` whose state is persisted in ``extra_state``.
     """
 
     def __init__(
@@ -109,6 +110,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             Callable[[], tuple[Generator[tuple[str, torch.Tensor], None, None], Optional[dict]]]
         ] = None,
         hf_export_dtype: Optional[torch.dtype] = None,
+        scaler: Optional[torch.amp.GradScaler] = None,
         **kwargs,
     ):
         if processing_class is None and "tokenizer" in kwargs:
@@ -129,6 +131,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             raise ValueError("Saving 'hf_model' requires `per_tensor_param_fn` to stream the full HF weights.")
         self.per_tensor_param_fn = per_tensor_param_fn
         self.hf_export_dtype = hf_export_dtype
+        self.scaler = scaler
 
     def _to_export_names(self, unwrap_model: torch.nn.Module, names) -> set[str]:
         """Map module FQNs to the HF names ``per_tensor_param_fn`` yields."""
@@ -368,6 +371,11 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                 self.lr_scheduler.load_state_dict(lr_scheduler_state_dict)
                 log_with_rank(f"Loaded lr_scheduler from {remote_extra_state_path}", rank=self.rank, logger=logger)
 
+            scaler_state_dict = extra_state_dict.get("scaler")
+            if scaler_state_dict and self.scaler is not None:
+                self.scaler.load_state_dict(scaler_state_dict)
+                log_with_rank(f"Loaded scaler from {remote_extra_state_path}", rank=self.rank, logger=logger)
+
         if self.rank == 0 and del_local_after_load:
             try:
                 os.remove(local_model_path) if is_non_local(local_model_path) else None
@@ -468,9 +476,11 @@ class FSDPCheckpointManager(BaseCheckpointManager):
 
                 if self.should_save_extra:
                     lr_scheduler_state_dict = self.lr_scheduler.state_dict() if self.lr_scheduler is not None else None
+                    scaler_state_dict = self.scaler.state_dict() if self.scaler is not None else None
                     extra_state_dict = {
                         "lr_scheduler": lr_scheduler_state_dict,
                         "rng": self.get_rng_state(),
+                        "scaler": scaler_state_dict,
                     }
                     torch.save(extra_state_dict, extra_path)
                     log_with_rank(f"Saved extra_state to {os.path.abspath(extra_path)}", rank=self.rank, logger=logger)
