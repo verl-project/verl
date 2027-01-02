@@ -650,7 +650,8 @@ def ascend_weight_reload(runner, models, reload_context):
     with ExitStack() as patches:
         patches.enter_context(_patch_layerwise_npu_e8m0_loaders())
         direct_mxfp4 = _prepare_quantized_reload(models, patches) if runner.vllm_config.quant_config is not None else ()
-        with reload_context as copy_views, _wrap_direct_npu_e8m0_loaders(models):
+        with reload_context as copy_views:
             for layer in direct_mxfp4:
                 _materialize_mxfp4(layer)
-            yield copy_views
+            with _wrap_direct_npu_e8m0_loaders(models):
+                yield copy_views
