@@ -1,6 +1,6 @@
 # MXFP4 MoE QAT on Blackwell
 
-Last updated: 11/06/2026
+Last updated: 12/28/2026
 
 MXFP4 is the OCP microscaling FP4 format: E2M1 elements with one E8M0 scale per 32-element block. In verl it covers
 the routed experts of MoE models. The rollout serves MXFP4 expert weights, quantized on the trainer side, and
@@ -16,8 +16,19 @@ in [Low-Precision Rollout and Quantization-Aware Training](qat.md). For MXFP8 en
 
 - Blackwell GPUs for the rollout: the MXFP4-weight × FP8-activation experts are served by vLLM's DeepGEMM FP4 MoE
   kernel (SM100/SM120). Hopper has no such kernel and is outside this recipe; see [qat.md](qat.md).
+- Or AMD gfx950 GPUs for the rollout: vLLM's own compressed-tensors W4A8 MXFP4 method serves the experts through
+  AITER's a8w4 fused MoE, which quantizes the expert inputs to FP8 in 1x32 blocks with E8M0 scales (MXFP8, the
+  format of the QAT input fake quant). vLLM uses it only with `VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1`,
+  which the example script exports on ROCm; without them vLLM emulates the experts with BF16 inputs. On ROCm the
+  script also sets Megatron's `attention_backend=fused`, which the ROCm images' `NVTE_FUSED_ATTN=1` requires, and runs
+  the image's python instead of `uv run` (the uv extras in `uv.lock` are CUDA builds). verl's TileLang MXFP4 kernels
+  (the weight export and the QAT fake quant) also need two fixes to TileLang's HIP codegen that no TileLang release
+  has yet: [tile-ai/tilelang#5298](https://github.com/tile-ai/tilelang/pull/5298), without which the export fails to
+  compile, and [tile-ai/tilelang#5299](https://github.com/tile-ai/tilelang/pull/5299), without which a block whose
+  amax is `6 * 2^k` gets twice its scale.
 - Training: the Megatron-Bridge model path; QAT uses NVIDIA ModelOpt.
-- Rollout: vLLM (the version verl locks).
+- Rollout: vLLM (the version verl locks). W4A16 needs vLLM 0.36.0rc0 or later, which is newer than the locked version:
+  install it separately and run the example script with `VERL_USE_UV=0`.
 
 ## Configuration
 
@@ -26,6 +37,7 @@ in [Low-Precision Rollout and Quantization-Aware Training](qat.md). For MXFP8 en
 actor_rollout_ref.rollout.quantization:
   linear: null
   moe: MXFP4
+  # moe_activation: bf16   # optional: BF16 expert inputs (W4A16), with qat.mode: mxfp4_w4a16
 
 # optional: MXFP4 QAT on the routed experts
 actor_rollout_ref.actor.megatron.qat:
@@ -44,6 +56,18 @@ Notes:
   grouped expert linears included, so tensor and expert parallelism can be combined. All expert weights of a grouped
   linear are fake-quantized in one kernel launch.
 - QAT and Transformer Engine FP8 training are mutually exclusive; the engine refuses the combination.
+- `moe_activation: bf16` with `qat.mode: mxfp4_w4a16` runs the MXFP4 experts as W4A16: the rollout and the QAT quantize
+  only their weights and keep their inputs in BF16. The example script runs this pair as `PRECISION=mxfp4_w4a16_qat`.
+  verl refuses a QAT mode that does not match the rollout quantization. This QAT mode needs these settings (or an
+  equivalent `config_file`) even if the checkpoint itself is W4A16, and the vLLM rollout: SGLang is not supported.
+- For W4A16 set through `rollout.quantization`, verl starts vLLM with `quantization_config.moe.activation: null`, which
+  asks it not to quantize the expert inputs. A `quantization_config` set in `rollout.engine_kwargs.vllm` replaces this
+  request. Older vLLM versions ignore it and may silently quantize the inputs, so verl refuses these settings on vLLM
+  before 0.36.0rc0. A checkpoint's own W4A16 config gets neither the request nor this check.
+- W4A16 on NVIDIA GPUs (untested with verl) needs `rollout.engine_kwargs.vllm.moe_backend: auto`, because verl's default,
+  `deep_gemm`, has no kernel with BF16 inputs. The example script sets it.
+- W4A16 on ROCm needs vLLM and AITER versions with support for these experts, pending upstream. Without it, vLLM stops
+  with an error when its AITER MoE is enabled.
 
 ## Example: Qwen3-30B-A3B on DAPO-Math-17k
 
@@ -51,13 +75,14 @@ Notes:
 is the MXFP4 counterpart of the MXFP8 Qwen3-30B-A3B example, with the same data and hyper-parameters on one
 4-GPU Blackwell node (tested on 4×B300; 4×B200 untested): training TP2 × EP2 with full recompute and the whole
 optimizer on the CPU, the rollout vLLM with TP2. `PRECISION` selects the arm: `mxfp4_qat` (MXFP4 rollout experts and
-MXFP4 QAT), `mxfp4` (MXFP4 rollout experts only) and `bf16` (the baseline). The script reads DAPO-Math-17k in verl's
-format from `TRAIN_FILE`, as
+MXFP4 QAT), `mxfp4_w4a16_qat` (the same with BF16 expert inputs), `mxfp4` (MXFP4 rollout experts only) and `bf16` (the
+baseline). The script reads DAPO-Math-17k in verl's format from `TRAIN_FILE`, as
 [verl-recipe's `dapo/prepare_dapo_data.sh`](https://github.com/verl-project/verl-recipe/blob/main/dapo/prepare_dapo_data.sh)
 downloads it, and runs without a validation set.
 
 ```bash
 PRECISION=mxfp4_qat TOTAL_TRAINING_STEPS=10 bash examples/mxfp4/run_qwen3_30b_a3b_megatron.sh
+VERL_USE_UV=0 PRECISION=mxfp4_w4a16_qat TOTAL_TRAINING_STEPS=10 bash examples/mxfp4/run_qwen3_30b_a3b_megatron.sh
 PRECISION=mxfp4 TOTAL_TRAINING_STEPS=10 bash examples/mxfp4/run_qwen3_30b_a3b_megatron.sh
 PRECISION=bf16 TOTAL_TRAINING_STEPS=10 bash examples/mxfp4/run_qwen3_30b_a3b_megatron.sh
 ```
@@ -114,3 +139,50 @@ Results and observations:
 - The MXFP4 rollout does not speed this job up: generation takes about as long as in BF16 (+6 s) and the expert
   export adds about 10 s per step.
 - Ten steps are enough for speed and mismatch, not for the score.
+
+## Example on ROCm: Qwen3-30B-A3B on DAPO-Math-17k
+
+[`examples/mxfp4/run_qwen3_30b_a3b_megatron_rocm.sh`](https://github.com/verl-project/verl/blob/main/examples/mxfp4/run_qwen3_30b_a3b_megatron_rocm.sh)
+is the ROCm version of the example above for one node with four gfx950 GPUs, with the defaults of the ROCm MXFP8
+example (see [MXFP8 RL on AMD ROCm](mxfp8_rocm.md)): training TP1 × EP4 × ETP1 with selective recompute of
+`core_attn` and `moe_act`, the whole optimizer on the CPU and the BF16 expert GEMMs on Transformer Engine's CK grouped
+GEMM (`NVTE_USE_CK_GROUPED_GEMM=1`); the rollout on four vLLM engines with TP1, `gpu_memory_utilization=0.6` and
+AITER's unified attention. `PRECISION` selects the arm: `mxfp4_qat`, `mxfp4_w4a16_qat`, `mxfp4` and `bf16` as above,
+and `mxfp4_w4a16` (W4A16 rollout experts without QAT). The `bf16` arm passes `main_ppo` the same arguments as the ROCm
+MXFP8 example's `bf16` arm, apart from the W&B project name. The MXFP4 arms export
+`VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1` unless they are set; the `bf16` arm leaves them to the caller, as
+the MXFP8 script does.
+
+Besides the gfx950 requirements above, the MXFP4 arms need:
+
+- W4A8 (`mxfp4_qat`, `mxfp4`): going by vLLM's source, the version verl locks is enough. vLLM 0.35.0 has the
+  compressed-tensors W4A8 MXFP4 method ([vllm-project/vllm#59815](https://github.com/vllm-project/vllm/pull/59815)) and
+  picks AITER's a8w4 fused MoE for it on gfx950, but has not been run there. The arm was tested on gfx950 with vLLM
+  built from source, at v0.36.0 and at `0ee82a2db9` of
+  [vllm-project/vllm#72541](https://github.com/vllm-project/vllm/pull/72541), and AITER main plus
+  [ROCm/aiter#9336](https://github.com/ROCm/aiter/pull/9336). vLLM's own 0.36.0 packages and images, and the AITER
+  release they pin, are untested.
+- W4A16 (`mxfp4_w4a16_qat`, `mxfp4_w4a16`): vLLM with
+  [vllm-project/vllm#72541](https://github.com/vllm-project/vllm/pull/72541), for vLLM to accept verl's request for
+  BF16 expert inputs, and AITER with [ROCm/aiter#9336](https://github.com/ROCm/aiter/pull/9336), for AITER to run SiLU
+  experts with BF16 inputs and MXFP4 weights on gfx950. Neither is merged yet, so no release of vLLM or AITER has
+  them; vLLM 0.36.0 stops with an error at startup.
+
+The CK grouped GEMM needs Transformer Engine 2.21
+([ROCm/TransformerEngine#783](https://github.com/ROCm/TransformerEngine/pull/783)), which `rocm/primus:v26.10` has. With
+an older one, `run_qwen3_30b_a3b_megatron.sh` can stop in the QAT arm with `OutOfResources: shared memory` if
+`NVTE_USE_GROUPED_GEMM_TRITON=1`, as in `docker/rocm/Dockerfile.rocm`; set it to 0.
+
+`docker/rocm/Dockerfile.rocm103` (vLLM 0.34.0, TileLang 0.1.15) does not meet these requirements yet.
+
+```bash
+export VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1   # the MXFP4 arms default to these, the bf16 arm does not
+COMMON=(SEED=42 TOTAL_TRAINING_STEPS=10 MODEL_PATH=Qwen/Qwen3-30B-A3B TRAIN_FILE=$HOME/data/dapo-math-17k/train.parquet)
+env "${COMMON[@]}" PRECISION=mxfp4_qat bash examples/mxfp4/run_qwen3_30b_a3b_megatron_rocm.sh
+env "${COMMON[@]}" PRECISION=mxfp4_w4a16_qat bash examples/mxfp4/run_qwen3_30b_a3b_megatron_rocm.sh
+env "${COMMON[@]}" PRECISION=mxfp4 bash examples/mxfp4/run_qwen3_30b_a3b_megatron_rocm.sh
+env "${COMMON[@]}" PRECISION=mxfp4_w4a16 bash examples/mxfp4/run_qwen3_30b_a3b_megatron_rocm.sh
+env "${COMMON[@]}" PRECISION=bf16 bash examples/mxfp4/run_qwen3_30b_a3b_megatron_rocm.sh
+```
+
+`SEED` fixes the data order so steps pair across runs; as in the MXFP8 script, it is unset by default.

@@ -175,8 +175,9 @@ actor_rollout_ref:
 ```
 
 QAT requires a quantized rollout: set `rollout.quantization` or use a checkpoint
-with a native `quantization_config` that verl supports for export and refit. verl
-checks at startup that the QAT mode matches the effective rollout configuration.
+with a native `quantization_config` that verl supports for export and refit
+(`mxfp4_w4a16` always needs `rollout.quantization`). verl checks at startup that
+the QAT mode matches the effective rollout configuration.
 Megatron QAT uses [NVIDIA ModelOpt](https://github.com/NVIDIA/Model-Optimizer) to
 install and dispatch fake quantizers. FP8_BLOCK, MXFP8 and MXFP4 dispatch to
 verl's TileLang kernels with fused quantize-dequantize and straight-through
