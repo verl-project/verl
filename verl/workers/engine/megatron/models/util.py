@@ -289,6 +289,7 @@ def preprocess_thd_engine(
     min_local_rows: int | None = None,
     pad_to_length_bucket: int | None = None,
     cp_layout: ContextParallelLayout = "zigzag",
+    pad_value: int = 0,
 ) -> tuple[torch.Tensor, PackedSeqParams, torch.Tensor | None]:
     """Pack nested THD sequences and shard their rows across CP ranks.
 
@@ -365,7 +366,10 @@ def preprocess_thd_engine(
     shape = list(input_ids.shape[1:])
     shape[0] = sum(seqlens_in_batch_padded_cpu) // cp_size
     if pre_process:
-        input_ids_rmpad = torch.zeros(shape, dtype=input_ids.dtype, device=input_ids.device)
+        if pad_value == 0:
+            input_ids_rmpad = torch.zeros(shape, dtype=input_ids.dtype, device=input_ids.device)
+        else:
+            input_ids_rmpad = torch.full(shape, pad_value, dtype=input_ids.dtype, device=input_ids.device)
         position_ids_rmpad = torch.zeros(shape[0], dtype=torch.long, device=input_ids.device)
         if need_roll:
             saved_roll_dict = {}
@@ -389,8 +393,13 @@ def preprocess_thd_engine(
                 d = input_ids[i]
                 if need_roll:
                     source_indices = torch.arange(source_start, source_end, device=d.device)
+                    is_sample_end = source_indices == (seqlens_in_batch_cpu[i] - 1)
                     source_indices = (source_indices + 1) % seqlens_in_batch_cpu[i]
-                    input_ids_rmpad[destination_start:destination_end] = torch.index_select(d, 0, source_indices)
+                    rolled_slice = torch.index_select(d, 0, source_indices)
+                    if pad_value != 0 and bool(is_sample_end.any()):
+                        rolled_slice = rolled_slice.clone()
+                        rolled_slice[is_sample_end] = pad_value
+                    input_ids_rmpad[destination_start:destination_end] = rolled_slice
                     position_ids_rmpad[destination_start:destination_end] = source_indices
                 else:
                     input_ids_rmpad[destination_start:destination_end] = d[source_start:source_end]
@@ -421,7 +430,10 @@ def preprocess_thd_engine(
             pad_target = max(align_size, seqlen_padded_i)
             if d.shape[0] < pad_target:
                 original_size = d.shape[0]
-                pad = torch.zeros((pad_target - d.shape[0], *d.shape[1:]), dtype=d.dtype, device=d.device)
+                if pad_value == 0:
+                    pad = torch.zeros((pad_target - d.shape[0], *d.shape[1:]), dtype=d.dtype, device=d.device)
+                else:
+                    pad = torch.full((pad_target - d.shape[0], *d.shape[1:]), pad_value, dtype=d.dtype, device=d.device)
                 d = torch.cat([d, pad], dim=0)
                 logger.warning_once(
                     f"Padding tensor for context parallel alignment, original_size={original_size}, "
@@ -460,7 +472,9 @@ def preprocess_thd_engine(
                 saved_position_roll_dict[start_idx + half_seqlen - 1] = position_ids_rmpad[start_idx + half_seqlen - 1]
                 if remain_len > 0:
                     if remain_end == d.shape[0]:
-                        saved_roll_dict[start_idx + half_seqlen + remain_len - 1] = d[0]
+                        saved_roll_dict[start_idx + half_seqlen + remain_len - 1] = (
+                            d[0] if pad_value == 0 else torch.full_like(d[0], pad_value)
+                        )
                         saved_position_roll_dict[start_idx + half_seqlen + remain_len - 1] = 0
                     else:
                         saved_roll_dict[start_idx + half_seqlen + remain_len - 1] = d[remain_end]
@@ -476,6 +490,14 @@ def preprocess_thd_engine(
                     input_ids_rmpad[k] = v
                 for k, v in saved_position_roll_dict.items():
                     position_ids_rmpad[k] = v
+            elif cp_size <= 1 and pad_value != 0:
+                for i in range(batch_size):
+                    seqlen_i = seqlens_in_batch_cpu[i]
+                    sample_end = cu_seqlens_padded_cpu[i] + seqlen_i
+                    mask_start = sample_end - 1 if seqlen_i > 0 else cu_seqlens_padded_cpu[i]
+                    pad_end = cu_seqlens_padded_cpu[i + 1]
+                    if pad_end > mask_start:
+                        input_ids_rmpad[mask_start:pad_end] = pad_value
 
     if _PACKED_SEQ_PARAMS_HAS_CP_PARTITION_MODE:
         # Tell the attention kernels how the rows above were sharded across CP ranks. The rows

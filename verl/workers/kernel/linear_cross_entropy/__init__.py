@@ -22,6 +22,129 @@ import torch
 import torch.distributed as dist
 
 
+class _AllIgnoredZeroLCE(torch.autograd.Function):
+    """Return value-independent differentiable zero ``(logprobs, entropy)`` when all rows are ignored."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden: torch.Tensor,
+        weight: torch.Tensor,
+        bias: typing.Optional[torch.Tensor],
+        labels_shape: torch.Size,
+        entropy_shape: torch.Size,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
+        ctx.hidden_shape, ctx.hidden_dtype = hidden.shape, hidden.dtype
+        ctx.weight_shape, ctx.weight_dtype = weight.shape, weight.dtype
+        ctx.bias_meta = (bias.shape, bias.dtype) if isinstance(bias, torch.Tensor) else None
+        ctx.device = hidden.device
+        logprobs = torch.zeros(labels_shape, dtype=torch.float32, device=hidden.device)
+        entropy = torch.zeros(entropy_shape, dtype=torch.float32, device=hidden.device)
+        return logprobs, entropy
+
+    @staticmethod
+    def backward(
+        ctx,
+        dlogprobs: typing.Optional[torch.Tensor],
+        dentropy: typing.Optional[torch.Tensor],
+    ) -> tuple[
+        typing.Optional[torch.Tensor],
+        typing.Optional[torch.Tensor],
+        typing.Optional[torch.Tensor],
+        None,
+        None,
+    ]:
+        if dlogprobs is None and dentropy is None:
+            return None, None, None, None, None
+        d_hidden = (
+            torch.zeros(ctx.hidden_shape, dtype=ctx.hidden_dtype, device=ctx.device)
+            if ctx.needs_input_grad[0]
+            else None
+        )
+        d_weight = (
+            torch.zeros(ctx.weight_shape, dtype=ctx.weight_dtype, device=ctx.device)
+            if ctx.needs_input_grad[1]
+            else None
+        )
+        d_bias = (
+            torch.zeros(ctx.bias_meta[0], dtype=ctx.bias_meta[1], device=ctx.device)
+            if (ctx.bias_meta is not None and ctx.needs_input_grad[2])
+            else None
+        )
+        return d_hidden, d_weight, d_bias, None, None
+
+
+def _call_rocm_gluon_with_ignore_index(
+    rocm_gluon_lce: typing.Callable[..., tuple[torch.Tensor, torch.Tensor]],
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    labels: torch.Tensor,
+    temperature: float,
+    dist_process_group: typing.Optional[dist.ProcessGroup],
+    bias: typing.Optional[torch.Tensor],
+    softcap: typing.Optional[float],
+    ignore_index: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compact ``labels != ignore_index`` rows around the ROCm gfx950 Gluon ``reduction='none'`` kernel."""
+    if hidden.ndim < 2 or hidden.shape[-1] == 0 or labels.dtype not in (torch.int32, torch.int64):
+        return rocm_gluon_lce(hidden, weight, labels, temperature, dist_process_group, bias, softcap)
+
+    original_hidden_shape = hidden.shape
+    original_labels_shape = labels.shape
+    num_tokens = hidden.numel() // hidden.shape[-1]
+    is_single_label = original_labels_shape == original_hidden_shape[:-1] or (
+        labels.ndim == 1 and labels.numel() == num_tokens
+    )
+    is_multi_label = labels.ndim == hidden.ndim and original_labels_shape[:-1] == original_hidden_shape[:-1]
+    if num_tokens == 0 or not (is_single_label or is_multi_label) or labels.numel() == 0:
+        return rocm_gluon_lce(hidden, weight, labels, temperature, dist_process_group, bias, softcap)
+
+    labels_2d = labels.reshape(num_tokens, -1)
+    active_idx = torch.nonzero(labels_2d[:, 0] != ignore_index, as_tuple=False).squeeze(-1)
+    num_active = active_idx.numel()
+    if num_active == num_tokens:
+        return rocm_gluon_lce(hidden, weight, labels, temperature, dist_process_group, bias, softcap)
+
+    if num_active == 0:
+        return _AllIgnoredZeroLCE.apply(hidden, weight, bias, original_labels_shape, original_hidden_shape[:-1])
+
+    hidden_active = hidden.reshape(num_tokens, hidden.shape[-1]).index_select(0, active_idx)
+    if is_single_label:
+        labels_active = labels.reshape(num_tokens).index_select(0, active_idx)
+    else:
+        labels_active = labels_2d.index_select(0, active_idx)
+
+    lp_active, ent_active = rocm_gluon_lce(
+        hidden_active,
+        weight,
+        labels_active,
+        temperature,
+        dist_process_group,
+        bias,
+        softcap,
+    )
+    ent_full = (
+        ent_active.new_zeros((num_tokens,))
+        .index_copy(0, active_idx, ent_active.reshape(num_active))
+        .reshape(original_hidden_shape[:-1])
+    )
+    if is_single_label:
+        lp_full = (
+            lp_active.new_zeros((num_tokens,))
+            .index_copy(0, active_idx, lp_active.reshape(num_active))
+            .reshape(original_labels_shape)
+        )
+    else:
+        topk = labels_2d.shape[1]
+        lp_full = (
+            lp_active.new_zeros((num_tokens, topk))
+            .index_copy(0, active_idx, lp_active.reshape(num_active, topk))
+            .reshape(original_labels_shape)
+        )
+    return lp_full, ent_full
+
+
 def configure_liger_flsce(
     *,
     max_tokens: int,
@@ -63,6 +186,7 @@ def linear_cross_entropy(
     *,
     bias: typing.Optional[torch.Tensor] = None,
     softcap: typing.Optional[float] = None,
+    ignore_index: int = -100,
     impl_backend: str = "triton",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute fused linear projection, target log-probabilities, and token-level Shannon entropy.
@@ -86,7 +210,8 @@ def linear_cross_entropy(
             ``hidden.shape[:-1] + (topk,)`` with ``reduction="none"`` and ``torch.int32`` or
             ``torch.int64`` dtype. ``"liger"`` supports multi-label queries only without a TP
             group: column zero is the target and subsequent columns are selected token IDs.
-            A target of ``-100`` zeros all outputs and gradients for that row in Liger.
+            Rows whose target (column zero for multi-label queries) equals ``ignore_index``
+            are skipped and produce zero outputs and zero gradients across all backends.
         temperature (float, optional): Positive scaling factor dividing the logits before
             softmax. Defaults to ``1.0`` (``None`` is treated as ``1.0``).
         reduction (str, optional): Reduction applied to ``logprobs``. ``"triton"`` supports
@@ -107,6 +232,9 @@ def linear_cross_entropy(
             ``softcap * tanh(logits / softcap)`` in float32 before dividing by ``temperature``.
             Supported by ``"triton"`` and ``"tilelang"`` on CUDA GPUs and Ascend NPUs.
             Defaults to ``None``.
+        ignore_index (int, optional): Target index to skip in projection, log-probability,
+            entropy, and backward gradient computation (e.g., prompt, tool-observation, and
+            sequence-padding tokens). Defaults to ``-100``.
         impl_backend (str, optional): Kernel implementation backend to dispatch to:
             - ``"triton"``: Triton fused kernel on CUDA GPUs and Ascend NPUs. On AMD gfx950 GPUs
               (MI350X / MI355X) with bfloat16 inputs and ``reduction="none"`` it dispatches to the
@@ -127,6 +255,8 @@ def linear_cross_entropy(
     """
     if not isinstance(impl_backend, str):
         raise TypeError(f"impl_backend must be a string, got {type(impl_backend)}")
+    if isinstance(ignore_index, bool) or not isinstance(ignore_index, int):
+        raise TypeError(f"ignore_index must be an int, got {type(ignore_index)}")
     impl_backend = impl_backend.lower()
     if impl_backend == "auto":
         from verl.workers.config.model import resolve_fused_kernel_backend
@@ -147,7 +277,8 @@ def linear_cross_entropy(
             if use_rocm_gluon(hidden, weight, reduction):
                 from .triton.lce_rocm_kernel_gfx950 import linear_cross_entropy as rocm_gluon_lce
 
-                return rocm_gluon_lce(
+                return _call_rocm_gluon_with_ignore_index(
+                    rocm_gluon_lce,
                     hidden,
                     weight,
                     labels,
@@ -155,6 +286,7 @@ def linear_cross_entropy(
                     dist_process_group,
                     bias,
                     softcap,
+                    ignore_index,
                 )
 
         from .triton import linear_cross_entropy as triton_lce
@@ -168,6 +300,7 @@ def linear_cross_entropy(
             dist_process_group,
             bias,
             softcap,
+            ignore_index,
         )
 
     if impl_backend == "liger":
@@ -182,6 +315,7 @@ def linear_cross_entropy(
             dist_process_group,
             bias=bias,
             softcap=softcap,
+            ignore_index=ignore_index,
         )
 
     if impl_backend == "tilelang":
@@ -200,6 +334,7 @@ def linear_cross_entropy(
             dist_process_group,
             bias,
             softcap,
+            ignore_index,
         )
 
     raise ValueError(

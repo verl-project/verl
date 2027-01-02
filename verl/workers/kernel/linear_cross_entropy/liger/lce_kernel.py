@@ -117,6 +117,7 @@ def linear_cross_entropy(
     *,
     bias: Optional[torch.Tensor] = None,
     softcap: Optional[float] = None,
+    ignore_index: int = -100,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute target log-probabilities and entropy with Liger FLSCE / TP-FLSCE.
 
@@ -128,7 +129,7 @@ def linear_cross_entropy(
             when ``dist_process_group`` is provided).
         labels: One global vocabulary index per token, or non-TP queries with
             shape ``hidden.shape[:-1] + (num_labels,)``. Column zero is the target;
-            remaining columns are selected token IDs. A target of ``-100`` masks
+            remaining columns are selected token IDs. A target of ``ignore_index`` masks
             the entire row, including selected log-probabilities and entropy.
         temperature: Positive logits scaling temperature.
         reduction: Output reduction. Only ``"none"`` is supported.
@@ -136,10 +137,13 @@ def linear_cross_entropy(
             uses single-rank ``LigerFusedLinearScaledCrossEntropyFunction``.
         bias: Not supported by Liger FLSCE; raises ``NotImplementedError`` if provided.
         softcap: Not supported by Liger FLSCE; raises ``NotImplementedError`` if provided.
+        ignore_index: Target index masked out from outputs and gradients. Defaults to ``-100``.
 
     Returns:
         A pair containing per-token target log-probabilities and entropy.
     """
+    if isinstance(ignore_index, bool) or not isinstance(ignore_index, int):
+        raise TypeError(f"ignore_index must be an int, got {type(ignore_index)}")
     if bias is not None:
         raise NotImplementedError("The Liger FLSCE backend does not support lm_head bias")
     if softcap is not None:
@@ -184,7 +188,7 @@ def linear_cross_entropy(
             weight,
             labels[:, 0],
             temperature=temperature,
-            ignore_index=-100,
+            ignore_index=ignore_index,
             return_entropy=True,
             selected_token_ids=labels[:, 1:],
         )
@@ -198,7 +202,7 @@ def linear_cross_entropy(
             weight,
             labels,
             temperature=temperature,
-            ignore_index=-100,
+            ignore_index=ignore_index,
             return_entropy=True,
         )
     else:
@@ -208,7 +212,7 @@ def linear_cross_entropy(
             labels,
             dist_process_group,
             temperature=temperature,
-            ignore_index=-100,
+            ignore_index=ignore_index,
             return_entropy=True,
         )
     return (-nll).reshape(original_labels_shape), entropy.reshape(original_hidden_shape[:-1])

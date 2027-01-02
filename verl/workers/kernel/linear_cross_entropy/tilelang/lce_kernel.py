@@ -132,6 +132,7 @@ class LinearCrossEntropy(torch.autograd.Function):
         dist_process_group: torch.distributed.ProcessGroup = None,
         bias: torch.Tensor | None = None,
         softcap: float | None = None,
+        ignore_index: int = -100,
     ):
         """Forward pass.
 
@@ -143,11 +144,14 @@ class LinearCrossEntropy(torch.autograd.Function):
             dist_process_group: ColumnParallelLinear process group, megatron only.
             bias: optional lm head bias of shape (vocab_size/tp_size,).
             softcap: optional positive finite logit softcapping value.
+            ignore_index: target index skipped from projection, softmax, and backward gradients.
 
         Returns:
             logprobs: logprobs tensor matching labels.
             entropy: entropy tensor matching hidden.shape[:-1].
         """
+        if isinstance(ignore_index, bool) or not isinstance(ignore_index, int):
+            raise TypeError(f"ignore_index must be an int, but got {type(ignore_index)}")
         if isinstance(temperature, bool) or not isinstance(temperature, int | float) or temperature <= 0.0:
             raise ValueError(f"temperature must be a positive float, but got {temperature!r}")
         if softcap is not None:
@@ -200,11 +204,46 @@ class LinearCrossEntropy(torch.autograd.Function):
                 f"hidden shape {tuple(original_hidden_shape)}"
             )
 
-        hidden = hidden.reshape(num_tokens, hidden.shape[-1]).contiguous()
+        total_num_tokens = num_tokens
+        hidden = hidden.reshape(total_num_tokens, hidden.shape[-1]).contiguous()
         weight = weight.contiguous()
-        labels = labels.reshape(num_tokens, -1).to(torch.int64).contiguous()
-        if num_tokens == 0 or weight.shape[0] == 0 or labels.shape[1] == 0:
+        labels = labels.reshape(total_num_tokens, -1).to(torch.int64).contiguous()
+        topk = labels.shape[1]
+        if total_num_tokens == 0 or weight.shape[0] == 0 or topk == 0:
             raise ValueError("M, N, and topk must be positive")
+
+        active_idx = torch.nonzero(labels[:, 0] != ignore_index, as_tuple=False).squeeze(-1)
+        num_active = active_idx.numel()
+        is_compacted = 0 < num_active < total_num_tokens
+
+        ctx.set_materialize_grads(False)
+        ctx.temperature = temperature
+        ctx.dist_process_group = dist_process_group
+        ctx.has_bias = has_bias
+        ctx.bias_dtype = bias_dtype
+        ctx.softcap = softcap
+        ctx.original_hidden_shape = original_hidden_shape
+        ctx.original_labels_shape = original_labels_shape
+        ctx.total_num_tokens = total_num_tokens
+        ctx.topk = topk
+        ctx.all_ignored = num_active == 0
+        ctx.is_compacted = is_compacted
+
+        if num_active == 0:
+            ctx.hidden_dtype = hidden.dtype
+            ctx.weight_shape = weight.shape
+            ctx.weight_dtype = weight.dtype
+            ctx.device = hidden.device
+            ctx.save_for_backward()
+            return (
+                torch.zeros(original_labels_shape, dtype=torch.float32, device=hidden.device),
+                torch.zeros(original_hidden_shape[:-1], dtype=torch.float32, device=hidden.device),
+            )
+
+        if is_compacted:
+            hidden = hidden.index_select(0, active_idx)
+            labels = labels.index_select(0, active_idx)
+
         bias_fp32 = (
             bias.to(torch.float32).contiguous()
             if has_bias
@@ -217,7 +256,6 @@ class LinearCrossEntropy(torch.autograd.Function):
         num_tokens, hidden_size = hidden.shape
         local_vocab_size = weight.shape[0]
         vocab_start = tp_rank * local_vocab_size
-        topk = labels.shape[1]
 
         arch_tier = _cuda_arch_tier(hidden.device, hidden_size, hidden.dtype)
         if arch_tier == "sm90":
@@ -372,16 +410,15 @@ class LinearCrossEntropy(torch.autograd.Function):
             )
             max_logits = global_max
 
-        ctx.set_materialize_grads(False)
+        if is_compacted:
+            ctx.save_for_backward(hidden, weight, labels, max_logits, sum_exp, mean_logits, bias_fp32, active_idx)
+            logprobs_full = torch.zeros((total_num_tokens, topk), dtype=torch.float32, device=hidden.device)
+            logprobs_full.index_copy_(0, active_idx, logprobs)
+            entropy_full = torch.zeros((total_num_tokens,), dtype=torch.float32, device=hidden.device)
+            entropy_full.index_copy_(0, active_idx, entropy)
+            return logprobs_full.reshape(original_labels_shape), entropy_full.reshape(original_hidden_shape[:-1])
+
         ctx.save_for_backward(hidden, weight, labels, max_logits, sum_exp, mean_logits, bias_fp32)
-        ctx.temperature = temperature
-        ctx.dist_process_group = dist_process_group
-        ctx.has_bias = has_bias
-        ctx.bias_dtype = bias_dtype
-        ctx.softcap = softcap
-        ctx.original_hidden_shape = original_hidden_shape
-        ctx.original_labels_shape = original_labels_shape
-        ctx.topk = topk
         return logprobs.reshape(original_labels_shape), entropy.reshape(original_hidden_shape[:-1])
 
     @staticmethod
@@ -398,9 +435,38 @@ class LinearCrossEntropy(torch.autograd.Function):
             grad_bias: gradient of the optional lm head bias tensor of shape (vocab_size/tp_size,), or None.
         """
         if grad_logprobs is None and grad_entropy is None:
-            return None, None, None, None, None, None, None
+            return None, None, None, None, None, None, None, None
 
-        hidden, weight, labels, max_logits, sum_exp, mean_logits, bias_fp32 = ctx.saved_tensors
+        if grad_logprobs is not None and grad_logprobs.shape != ctx.original_labels_shape:
+            raise ValueError(
+                f"grad_logprobs must have shape {tuple(ctx.original_labels_shape)}, got {tuple(grad_logprobs.shape)}"
+            )
+        if grad_entropy is not None and grad_entropy.shape != ctx.original_hidden_shape[:-1]:
+            raise ValueError(
+                f"grad_entropy must have shape {tuple(ctx.original_hidden_shape[:-1])}, got {tuple(grad_entropy.shape)}"
+            )
+
+        if ctx.all_ignored:
+            grad_hidden = (
+                torch.zeros(ctx.original_hidden_shape, dtype=ctx.hidden_dtype, device=ctx.device)
+                if ctx.needs_input_grad[0]
+                else None
+            )
+            grad_weight = (
+                torch.zeros(ctx.weight_shape, dtype=ctx.weight_dtype, device=ctx.device)
+                if ctx.needs_input_grad[1]
+                else None
+            )
+            grad_bias = (
+                torch.zeros((ctx.weight_shape[0],), dtype=ctx.bias_dtype, device=ctx.device)
+                if (ctx.has_bias and ctx.needs_input_grad[5])
+                else None
+            )
+            return grad_hidden, grad_weight, None, None, None, grad_bias, None, None
+
+        saved = ctx.saved_tensors
+        hidden, weight, labels, max_logits, sum_exp, mean_logits, bias_fp32 = saved[:7]
+        active_idx = saved[7] if ctx.is_compacted else None
         temperature = ctx.temperature
         dist_process_group = ctx.dist_process_group
         has_bias = ctx.has_bias
@@ -420,21 +486,21 @@ class LinearCrossEntropy(torch.autograd.Function):
         has_logprobs_grad = grad_logprobs is not None
         has_entropy_grad = grad_entropy is not None
         if has_logprobs_grad:
-            if grad_logprobs.shape != ctx.original_labels_shape:
-                raise ValueError(
-                    f"grad_logprobs must have shape {tuple(ctx.original_labels_shape)}, "
-                    f"got {tuple(grad_logprobs.shape)}"
+            if active_idx is not None:
+                grad_logprobs = (
+                    grad_logprobs.reshape(ctx.total_num_tokens, topk).index_select(0, active_idx).float().contiguous()
                 )
-            grad_logprobs = grad_logprobs.reshape(num_tokens, topk).float().contiguous()
+            else:
+                grad_logprobs = grad_logprobs.reshape(num_tokens, topk).float().contiguous()
         else:
             grad_logprobs = torch.empty((num_tokens, topk), dtype=torch.float32, device=hidden.device)
         if has_entropy_grad:
-            if grad_entropy.shape != ctx.original_hidden_shape[:-1]:
-                raise ValueError(
-                    f"grad_entropy must have shape {tuple(ctx.original_hidden_shape[:-1])}, "
-                    f"got {tuple(grad_entropy.shape)}"
+            if active_idx is not None:
+                grad_entropy = (
+                    grad_entropy.reshape(ctx.total_num_tokens).index_select(0, active_idx).float().contiguous()
                 )
-            grad_entropy = grad_entropy.reshape(num_tokens).float().contiguous()
+            else:
+                grad_entropy = grad_entropy.reshape(num_tokens).float().contiguous()
         else:
             # The no-entropy specialization does not read this argument.
             grad_entropy = max_logits
@@ -597,11 +663,14 @@ class LinearCrossEntropy(torch.autograd.Function):
                 )
 
         del dlogits, dlogits_valid
-        if single_chunk:
-            grad_hidden = grad_hidden_2d.reshape(ctx.original_hidden_shape)
+        grad_hidden_exec = grad_hidden_2d if single_chunk else grad_hidden_accum.to(hidden.dtype)
+        if active_idx is not None:
+            grad_hidden_full = grad_hidden_exec.new_zeros((ctx.total_num_tokens, hidden_size))
+            grad_hidden_full.index_copy_(0, active_idx, grad_hidden_exec)
+            grad_hidden = grad_hidden_full.reshape(ctx.original_hidden_shape)
         else:
-            grad_hidden = grad_hidden_accum.to(hidden.dtype).reshape(ctx.original_hidden_shape)
-        return grad_hidden, grad_weight, None, None, None, grad_bias, None
+            grad_hidden = grad_hidden_exec.reshape(ctx.original_hidden_shape)
+        return grad_hidden, grad_weight, None, None, None, grad_bias, None, None
 
 
 linear_cross_entropy = LinearCrossEntropy.apply

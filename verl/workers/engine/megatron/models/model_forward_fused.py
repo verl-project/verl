@@ -380,6 +380,7 @@ def fused_forward_model_engine(vision_model: bool = False):
         topk_labels: Tensor | None = None,
         auxiliary_logits_processor=None,
         distillation_only: bool = False,
+        label_pad_value: int | None = None,
     ):
         pre_process = unwrap_model(model).pre_process
         post_process = unwrap_model(model).post_process
@@ -420,8 +421,7 @@ def fused_forward_model_engine(vision_model: bool = False):
         if "video_grid_thw" in multi_modal_inputs:
             model_kwargs["video_grid_thw"] = multi_modal_inputs["video_grid_thw"].to(input_ids.device)
 
-        labels_rmpad, _, _ = preprocess_thd_engine(
-            labels,
+        label_preprocess_kwargs = dict(
             pre_process=True,
             need_roll=True,
             quant_align_size=quant_align_size,
@@ -430,6 +430,9 @@ def fused_forward_model_engine(vision_model: bool = False):
             cp_layout=cp_layout,
             local_cp_size=local_cp_size,
         )
+        if label_pad_value is not None:
+            label_preprocess_kwargs["pad_value"] = label_pad_value
+        labels_rmpad, _, _ = preprocess_thd_engine(labels, **label_preprocess_kwargs)
         labels_rmpad = labels_rmpad.contiguous()
         topk_labels_rmpad = None
         if topk_labels is not None:
