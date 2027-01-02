@@ -1125,6 +1125,119 @@ def test_compute_old_log_prob_skips_save_model_to_cpu_when_sync_step_is_one(monk
     ]
 
 
+def test_compute_old_log_prob_restores_weights_and_clears_slot_on_error(monkeypatch):
+    """If ``super()._compute_old_log_prob`` or ``restore_model_from_cpu(0)`` fails on
+    ``local_trigger_step >= 1``, live weights must be restored and the temporary CPU slot freed."""
+    events: list[tuple[str, object]] = []
+
+    class FakeWorkerGroup:
+        def __init__(self, initial_weight: float):
+            self.gpu_weight = initial_weight
+            self.cpu_slots: dict[int, float] = {}
+            self.fail_on: dict[tuple[str, int], Exception] = {}
+
+        def save_model_to_cpu(self, slot: int):
+            events.append(("save", slot))
+            if ("save", slot) in self.fail_on:
+                raise self.fail_on[("save", slot)]
+            self.cpu_slots[slot] = self.gpu_weight
+
+        def restore_model_from_cpu(self, slot: int):
+            events.append(("restore", slot))
+            if ("restore", slot) in self.fail_on:
+                raise self.fail_on[("restore", slot)]
+            self.gpu_weight = self.cpu_slots[slot]
+
+        def clear_cpu_model(self, slot: int):
+            events.append(("clear", slot))
+            self.cpu_slots.pop(slot, None)
+
+    def make_trainer(wg: FakeWorkerGroup, trigger_step: int) -> PPOTrainerSeparateAsync:
+        trainer = object.__new__(PPOTrainerSeparateAsync)
+        trainer.config = OmegaConf.create({"algorithm": {"rollout_correction": {"bypass_mode": False}}})
+        trainer.parameter_sync_step = 4
+        trainer.local_trigger_step = trigger_step
+        trainer.actor_rollout_wg = wg
+        return trainer
+
+    # Case 1: super()._compute_old_log_prob raises after pi_old (1.0) was loaded onto GPU.
+    wg = FakeWorkerGroup(initial_weight=1.0)
+    wg.save_model_to_cpu(0)
+    wg.gpu_weight = 5.0
+    events.clear()
+
+    def failing_super(self, batch, metrics):
+        events.append(("super", self.local_trigger_step, self.actor_rollout_wg.gpu_weight))
+        raise RuntimeError("simulated OOM during old_log_prob")
+
+    monkeypatch.setattr(trainer_module.PPOTrainer, "_compute_old_log_prob", failing_super)
+    trainer = make_trainer(wg, trigger_step=1)
+    with pytest.raises(RuntimeError, match="simulated OOM"):
+        trainer._compute_old_log_prob("b1", {})
+
+    assert wg.gpu_weight == 5.0
+    assert list(wg.cpu_slots.keys()) == [0]
+    assert events == [
+        ("save", 1),
+        ("restore", 0),
+        ("super", 1, 1.0),
+        ("restore", 1),
+        ("clear", 1),
+    ]
+
+    # Case 2: restore_model_from_cpu(0) raises after save_model_to_cpu(2) succeeded.
+    wg2 = FakeWorkerGroup(initial_weight=1.0)
+    wg2.save_model_to_cpu(0)
+    wg2.gpu_weight = 7.0
+    wg2.fail_on[("restore", 0)] = RuntimeError("restore pi_old failed")
+    events.clear()
+    trainer2 = make_trainer(wg2, trigger_step=2)
+    with pytest.raises(RuntimeError, match="restore pi_old failed"):
+        trainer2._compute_old_log_prob("b2", {})
+
+    assert wg2.gpu_weight == 7.0
+    assert list(wg2.cpu_slots.keys()) == [0]
+    assert events == [
+        ("save", 2),
+        ("restore", 0),
+        ("restore", 2),
+        ("clear", 2),
+    ]
+
+    # Case 3: save_model_to_cpu(3) itself raises; nothing was saved or overwritten.
+    wg3 = FakeWorkerGroup(initial_weight=1.0)
+    wg3.save_model_to_cpu(0)
+    wg3.gpu_weight = 9.0
+    wg3.fail_on[("save", 3)] = RuntimeError("save snapshot failed")
+    events.clear()
+    trainer3 = make_trainer(wg3, trigger_step=3)
+    with pytest.raises(RuntimeError, match="save snapshot failed"):
+        trainer3._compute_old_log_prob("b3", {})
+
+    assert wg3.gpu_weight == 9.0
+    assert list(wg3.cpu_slots.keys()) == [0]
+    assert events == [("save", 3)]
+
+    # Case 4: restore_model_from_cpu(local_trigger_step) raises during cleanup; slot is still cleared.
+    wg4 = FakeWorkerGroup(initial_weight=1.0)
+    wg4.save_model_to_cpu(0)
+    wg4.gpu_weight = 11.0
+    wg4.fail_on[("restore", 1)] = RuntimeError("restore current failed")
+    events.clear()
+    trainer4 = make_trainer(wg4, trigger_step=1)
+    with pytest.raises(RuntimeError, match="restore current failed"):
+        trainer4._compute_old_log_prob("b4", {})
+
+    assert list(wg4.cpu_slots.keys()) == [0]
+    assert events == [
+        ("save", 1),
+        ("restore", 0),
+        ("super", 1, 1.0),
+        ("restore", 1),
+        ("clear", 1),
+    ]
+
+
 def test_detach_actor_worker_delegates_cpu_snapshot_to_engine(monkeypatch):
     from verl.workers.engine.base import BaseEngine
     from verl.workers.engine.fsdp import transformer_impl as fsdp_impl
