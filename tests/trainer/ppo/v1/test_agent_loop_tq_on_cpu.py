@@ -185,15 +185,25 @@ def _output(extra_fields: dict) -> AgentLoopOutput:
     )
 
 
-async def _postprocess(monkeypatch, worker: _DummyWorker, output: AgentLoopOutput, validate: bool):
+async def _postprocess(
+    monkeypatch, worker: _DummyWorker, output: AgentLoopOutput | list[AgentLoopOutput], validate: bool, **extra_kwargs
+):
     captured = {}
 
     async def async_kv_batch_put(*, keys, fields, tags, partition_id):
         captured["fields"] = fields
+        captured["tags"] = tags
 
     monkeypatch.setattr(agent_loop_tq.tq, "async_kv_batch_put", async_kv_batch_put)
     await _WorkerTQ._agent_loop_postprocess(
-        worker, output, validate, uid="u0", session_id=0, global_steps=1, raw_prompt=[{"role": "user", "content": "hi"}]
+        worker,
+        output,
+        validate,
+        uid="u0",
+        session_id=0,
+        global_steps=1,
+        raw_prompt=[{"role": "user", "content": "hi"}],
+        **extra_kwargs,
     )
     return captured["fields"]
 
@@ -395,3 +405,153 @@ async def test_deterministic_sessions_are_stable_across_uids_and_distinct_across
     ids, seeds = zip(*(first + others), strict=True)
     assert len(set(ids)) == len(set(seeds)) == 16
     assert params == {"temperature": 1.0}
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_tq_postprocess_preserves_agent_fields_over_dataloader_collisions(monkeypatch):
+    output = AgentLoopOutput(
+        prompt_ids=[11],
+        response_ids=[12, 13, 14],
+        response_mask=[1, 0, 1],
+        response_logprobs=[-1.0, -2.0, -3.0],
+        reward_score=0.0,
+        num_turns=4,
+        metrics=AgentLoopMetrics(),
+        extra_fields={"min_global_steps": 1, "max_global_steps": 2},
+    )
+
+    fields = await _postprocess(
+        monkeypatch,
+        _DummyWorker(topk_log_probs=0),
+        output,
+        validate=False,
+        prompts=torch.tensor([999], dtype=torch.long),
+        responses=torch.tensor([999, 999, 999], dtype=torch.long),
+        response_mask=torch.ones(3, dtype=torch.long),
+        loss_mask=torch.ones(3, dtype=torch.long),
+        rollout_log_probs=torch.tensor([-7.0, -8.0, -9.0], dtype=torch.float32),
+        rm_scores=torch.tensor([0.0, 0.0, 9.0], dtype=torch.float32),
+        num_turns=99,
+        extra_fields="not-a-dict",
+        source_mask=torch.ones(3, dtype=torch.long),
+        cached_log_probs=torch.tensor([-7.0, -8.0, -9.0], dtype=torch.float32),
+        data_source="custom_source",
+    )
+
+    assert fields["prompts"][0].tolist() == [11]
+    assert fields["responses"][0].tolist() == [12, 13, 14]
+    assert fields["response_mask"][0].tolist() == [1, 0, 1]
+    assert fields["loss_mask"][0].tolist() == [1, 0, 1]
+    assert fields["rollout_log_probs"][0].tolist() == pytest.approx([-1.0, -2.0, -3.0])
+    assert fields["rm_scores"][0].tolist() == pytest.approx([0.0, 0.0, 0.0])
+    assert int(fields["num_turns"][0]) == 4
+    assert fields["extra_fields"][0] == {"min_global_steps": 1, "max_global_steps": 2}
+    # Unrelated custom dataloader metadata must still be preserved.
+    assert fields["source_mask"][0].tolist() == [1, 1, 1]
+    assert fields["cached_log_probs"][0].tolist() == pytest.approx([-7.0, -8.0, -9.0])
+    assert fields["data_source"][0] == "custom_source"
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_tq_postprocess_drops_reserved_optional_loader_fields_when_unset(monkeypatch):
+    output = AgentLoopOutput(
+        prompt_ids=[11],
+        response_ids=[12, 13, 14],
+        response_mask=[1, 0, 1],
+        num_turns=4,
+        metrics=AgentLoopMetrics(),
+        extra_fields={},
+    )
+
+    fields = await _postprocess(
+        monkeypatch,
+        _DummyWorker(topk_log_probs=0),
+        output,
+        validate=False,
+        rollout_log_probs=torch.tensor([-7.0, -8.0, -9.0], dtype=torch.float32),
+        rm_scores=torch.tensor([0.0, 0.0, 9.0], dtype=torch.float32),
+        routed_experts=torch.zeros((4, 1, 1), dtype=torch.int16),
+        teacher_ids=torch.tensor([1, 2, 3], dtype=torch.long),
+        teacher_logprobs=torch.tensor([-0.5, -0.5, -0.5], dtype=torch.float32),
+        rollout_topk_ids=torch.zeros((4, 2), dtype=torch.int32),
+        rollout_topk_log_probs=torch.zeros((4, 2), dtype=torch.float32),
+        rollout_support_complete=torch.ones(4, dtype=torch.bool),
+        old_log_probs=torch.tensor([-5.0, -6.0, -7.0], dtype=torch.float32),
+        ref_log_prob=torch.tensor([-5.0, -6.0, -7.0], dtype=torch.float32),
+        entropy=torch.tensor([0.1, 0.2, 0.3], dtype=torch.float32),
+        values=torch.tensor([0.1, 0.2, 0.3], dtype=torch.float32),
+        advantages=torch.tensor([1.0, 1.0, 1.0], dtype=torch.float32),
+        returns=torch.tensor([1.0, 1.0, 1.0], dtype=torch.float32),
+        token_level_scores=torch.tensor([0.0, 0.0, 1.0], dtype=torch.float32),
+        token_level_rewards=torch.tensor([0.0, 0.0, 1.0], dtype=torch.float32),
+        rollout_is_weights=torch.tensor([1.0, 1.0, 1.0], dtype=torch.float32),
+        multi_modal_data={"image": ["raw"]},
+        cached_log_probs=torch.tensor([-7.0, -8.0, -9.0], dtype=torch.float32),
+        cached_scores=torch.tensor([0.0, 0.0, 9.0], dtype=torch.float32),
+    )
+
+    reserved_absent = (
+        "rollout_log_probs",
+        "rm_scores",
+        "routed_experts",
+        "teacher_ids",
+        "teacher_logprobs",
+        "rollout_topk_ids",
+        "rollout_topk_log_probs",
+        "rollout_support_complete",
+        "old_log_probs",
+        "ref_log_prob",
+        "entropy",
+        "values",
+        "advantages",
+        "returns",
+        "token_level_scores",
+        "token_level_rewards",
+        "rollout_is_weights",
+        "multi_modal_data",
+    )
+    for key in reserved_absent:
+        assert key not in fields.keys(), f"loader field {key!r} should not leak into trajectory"
+
+    assert fields["response_mask"][0].tolist() == [1, 0, 1]
+    assert fields["loss_mask"][0].tolist() == [1, 0, 1]
+    assert fields["cached_log_probs"][0].tolist() == pytest.approx([-7.0, -8.0, -9.0])
+    assert fields["cached_scores"][0].tolist() == pytest.approx([0.0, 0.0, 9.0])
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_tq_postprocess_preserves_masks_across_multi_output_trajectory(monkeypatch):
+    outputs = [
+        AgentLoopOutput(
+            prompt_ids=[11],
+            response_ids=[12, 13],
+            response_mask=[1, 0],
+            num_turns=2,
+            metrics=AgentLoopMetrics(),
+            extra_fields={},
+        ),
+        AgentLoopOutput(
+            prompt_ids=[11, 12, 13],
+            response_ids=[14, 15, 16],
+            response_mask=[1, 0, 1],
+            num_turns=4,
+            metrics=AgentLoopMetrics(),
+            extra_fields={},
+        ),
+    ]
+
+    fields = await _postprocess(
+        monkeypatch,
+        _DummyWorker(topk_log_probs=0),
+        outputs,
+        validate=False,
+        response_mask=torch.ones(3, dtype=torch.long),
+        source_mask=torch.tensor([1, 1, 1], dtype=torch.long),
+    )
+
+    assert fields["response_mask"][0].tolist() == [1, 0]
+    assert fields["loss_mask"][0].tolist() == [1, 0]
+    assert fields["response_mask"][1].tolist() == [1, 0, 1]
+    assert fields["loss_mask"][1].tolist() == [1, 0, 1]
+    assert fields["source_mask"][0].tolist() == [1, 1, 1]
+    assert fields["source_mask"][1].tolist() == [1, 1, 1]
