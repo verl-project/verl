@@ -154,14 +154,54 @@ class WorkerGroup:
         """Check if a worker is alive. Must be implemented by derived classes."""
         raise NotImplementedError("WorkerGroup._is_worker_alive called, should be implemented in derived class.")
 
+    def _is_worker_dead(self, worker) -> bool:
+        """Check if a worker is in a terminal dead state and can never become alive.
+
+        Derived classes may override this to let ``_block_until_all_workers_alive``
+        fail fast instead of polling indefinitely when a worker has permanently exited.
+
+        Args:
+            worker: Worker handle to inspect.
+
+        Returns:
+            bool: True if the worker has permanently terminated, False otherwise.
+        """
+        return False
+
+    def _get_worker_aliveness_state(self, worker) -> str:
+        """Return startup aliveness state for a worker.
+
+        Args:
+            worker: Worker handle to inspect.
+
+        Returns:
+            str: ``"alive"`` if the worker is running, ``"dead"`` if it has
+            permanently terminated, or ``"pending"`` if it is still starting.
+        """
+        if self._is_worker_alive(worker):
+            return "alive"
+        if self._is_worker_dead(worker):
+            return "dead"
+        return "pending"
+
     def _block_until_all_workers_alive(self) -> None:
-        """Blocks until all workers in the group are alive."""
+        """Blocks until all workers in the group are alive.
+
+        Raises:
+            RuntimeError: If any worker enters a terminal dead state before
+                all workers become alive.
+        """
         while True:
-            all_state = [self._is_worker_alive(worker) for worker in self._workers]
-            if False in all_state:
-                time.sleep(1)
-            else:
+            all_alive = True
+            for worker in self._workers:
+                state = self._get_worker_aliveness_state(worker)
+                if state == "dead":
+                    raise RuntimeError(f"Worker {worker} is already dead and cannot become alive.")
+                if state != "alive":
+                    all_alive = False
+            if all_alive:
                 break
+            time.sleep(1)
 
     def start_worker_aliveness_check(self, every_n_seconds=1) -> None:
         """Starts a background thread to monitor worker aliveness.
