@@ -24,7 +24,8 @@ trust_remote_code: False
 # custom chat template for the model
 custom_chat_template: null
 
-# whether to use external libs for the model
+# Import a module or list of modules, or call a trusted package.module:function
+# with no arguments before each HFModelConfig load. Registration must be repeatable.
 external_lib: null
 
 # override hf config

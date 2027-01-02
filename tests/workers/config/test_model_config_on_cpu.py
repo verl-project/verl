@@ -13,13 +13,61 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from omegaconf import OmegaConf
 
 from verl.workers.config import model as model_config
 from verl.workers.config.model import HFModelConfig
+
+
+def test_model_registration_runs_before_each_hf_load(monkeypatch, tmp_path):
+    from transformers import Qwen2Config
+
+    Qwen2Config(architectures=["Qwen2ForCausalLM"]).save_pretrained(tmp_path)
+    calls = []
+    plugin = ModuleType("example_model")
+    plugin.register = lambda: calls.append("register")
+    monkeypatch.setitem(sys.modules, plugin.__name__, plugin)
+    monkeypatch.setattr(model_config, "hf_tokenizer", lambda *a, **kw: calls.append("tokenizer"))
+    monkeypatch.setattr(model_config, "hf_processor", lambda *a, **kw: calls.append("processor"))
+    for _ in range(2):
+        HFModelConfig(path=str(tmp_path), external_lib="example_model:register")
+    assert calls == ["register", "tokenizer", "processor"] * 2
+
+
+@pytest.mark.parametrize("spec", [None, "example_model", ["example_model", "another_model"]])
+def test_model_external_lib_preserves_module_imports(monkeypatch, spec):
+    calls = []
+    monkeypatch.setattr(model_config, "import_external_libs", calls.append)
+    model_config._load_model_external_lib(spec)
+    assert calls == [spec]
+
+
+@pytest.mark.parametrize(
+    "spec, error",
+    [
+        (":register", ValueError),
+        ("example_model:", ValueError),
+        ("example_model:register:extra", ValueError),
+        ("missing_example_module:register", ModuleNotFoundError),
+        ("example_model:missing", AttributeError),
+        ("example_model:version", TypeError),
+        ("example_model:register", RuntimeError),
+    ],
+)
+def test_model_registration_propagates_errors(monkeypatch, spec, error):
+    def register():
+        raise RuntimeError("registration failed")
+
+    plugin = ModuleType("example_model")
+    plugin.version = "1.0"
+    plugin.register = register
+    monkeypatch.setitem(sys.modules, plugin.__name__, plugin)
+    with pytest.raises(error):
+        model_config._load_model_external_lib(spec)
 
 
 class TestHFModelConfigCPU:
