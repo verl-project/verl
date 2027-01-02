@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
-import os
 from typing import Generator
 
 import ray
@@ -20,7 +19,6 @@ import torch
 from transformers import AutoModelForCausalLM
 
 from verl.checkpoint_engine import CheckpointEngineRegistry, CheckpointEngineWorker
-from verl.checkpoint_engine.sharded_p2p_layout import owned_name_filter, slices_digest
 from verl.single_controller.base.decorator import Dispatch, register
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
 from verl.utils.distributed.device import get_device_name
@@ -35,9 +33,6 @@ from verl.workers.config import (
 from verl.workers.engine.fsdp.utils.fsdp_utils import unfuse_moe_params
 from verl.workers.engine_workers import TrainingWorker, TrainingWorkerConfig
 from verl.workers.rollout import BaseRollout, RolloutReplica
-from verl.workers.rollout.base import RolloutLayout
-
-RANK_LOCAL = "rank_local_named_tensors"
 
 
 class TrainingWorkerTest(TrainingWorker):
@@ -46,7 +41,7 @@ class TrainingWorkerTest(TrainingWorker):
 
         backend = checkpoint_engine_config.backend
         bucket_size = checkpoint_engine_config.update_weights_bucket_megabytes << 20
-        engine_kwargs = checkpoint_engine_config.engine_kwargs.get(backend, {})
+        engine_kwargs = dict(checkpoint_engine_config.engine_kwargs.get(backend, {}))
         if torch.distributed.get_rank() == 0:
             engine_kwargs["is_master"] = True
         self.checkpoint_engine = CheckpointEngineRegistry.new(backend, bucket_size=bucket_size, **engine_kwargs)
@@ -58,18 +53,21 @@ class TrainingWorkerTest(TrainingWorker):
         per_tensor_param, _ = self.engine.get_per_tensor_param()
         await self.checkpoint_engine.send_weights(per_tensor_param, global_steps=global_steps)
 
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def plan_sharded_p2p(self, force_replan: bool = False):
+        return self.engine.get_hf_shard_source().plan()
+
     @register(dispatch_mode=Dispatch.DP_COMPUTE, blocking=False)
     def execute_checkpoint_engine(self, method: str, *args, **kwargs):
         return getattr(self.checkpoint_engine, method)(*args, **kwargs)
 
 
-def qwen3_tp_slices(hf_config, tp_size: int, tp_rank: int) -> dict[str, dict]:
-    """vLLM's TP slicing of dense Qwen3 (and Qwen2) as a ``RolloutLayout.slices`` table, written
-    independently of the engine's planning code.
+def qwen3_tp_boxes(hf_config, tp_size: int, tp_rank: int) -> dict[str, tuple[tuple[int, ...], tuple[int, ...]]]:
+    """vLLM's TP slicing of dense Qwen3 (and Qwen2) as ``{name: (offset, shape)}`` boxes.
 
     Column-parallel (q/k/v and their Qwen2 biases, gate/up, vocab rows) splits dim 0, row-parallel
     (o_proj, down_proj) dim 1; when tp >= num_kv_heads, ``tp // num_kv_heads`` ranks share one kv
-    head. Norms stay full.
+    head. Norms stay full (omitted from this strict-sub-box table).
     """
     cfg = hf_config
     t, r = int(tp_size), int(tp_rank)
@@ -80,21 +78,21 @@ def qwen3_tp_slices(hf_config, tp_size: int, tp_rank: int) -> dict[str, dict]:
     qkv_bias = getattr(cfg, "attention_bias", True)
     assert nh % t == 0 and inter % t == 0, (nh, inter, t)
 
-    def rows(shape, n):  # dim-0 block r of size n
-        return {"full_shape": list(shape), "box": [[r * n, n], [0, shape[1]]]}
+    def rows(shape: tuple[int, int], n: int) -> tuple[tuple[int, int], tuple[int, int]]:
+        return (r * n, 0), (n, shape[1])
 
-    def cols(shape, n):  # dim-1 block r of size n
-        return {"full_shape": list(shape), "box": [[0, shape[0]], [r * n, n]]}
+    def cols(shape: tuple[int, int], n: int) -> tuple[tuple[int, int], tuple[int, int]]:
+        return (0, r * n), (shape[0], n)
 
     q, kv = nh * hd, nkv * hd
     if t >= nkv:
         assert t % nkv == 0, (t, nkv)
         blk = r // (t // nkv)
-        kv_box = {"full_shape": [kv, H], "box": [[blk * hd, hd], [0, H]]}
+        kv_box = ((blk * hd, 0), (hd, H))
     else:
         assert nkv % t == 0, (t, nkv)
         kv_box = rows((kv, H), kv // t)
-    out: dict[str, dict] = {}
+    out: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] = {}
     if V % t == 0:
         for name in ("model.embed_tokens.weight", "lm_head.weight"):
             out[name] = rows((V, H), V // t)
@@ -104,8 +102,8 @@ def qwen3_tp_slices(hf_config, tp_size: int, tp_rank: int) -> dict[str, dict]:
         out[p + "self_attn.k_proj.weight"] = kv_box
         out[p + "self_attn.v_proj.weight"] = kv_box
         if qkv_bias:
-            out[p + "self_attn.q_proj.bias"] = {"full_shape": [q], "box": [[r * (q // t), q // t]]}
-            out[p + "self_attn.k_proj.bias"] = {"full_shape": [kv], "box": kv_box["box"][:1]}
+            out[p + "self_attn.q_proj.bias"] = ((r * (q // t),), (q // t,))
+            out[p + "self_attn.k_proj.bias"] = ((kv_box[0][0],), (kv_box[1][0],))
             out[p + "self_attn.v_proj.bias"] = out[p + "self_attn.k_proj.bias"]
         out[p + "self_attn.o_proj.weight"] = cols((H, q), q // t)
         out[p + "mlp.gate_proj.weight"] = rows((inter, H), inter // t)
@@ -114,22 +112,10 @@ def qwen3_tp_slices(hf_config, tp_size: int, tp_rank: int) -> dict[str, dict]:
     return out
 
 
-def slice_by_box(t: torch.Tensor, spec: dict) -> torch.Tensor:
-    """The local tensor a ``slices`` entry describes: ``t[s0:s0+n0, s1:s1+n1]``."""
-    assert list(t.shape) == list(spec["full_shape"]), (t.shape, spec["full_shape"])
-    return t[tuple(slice(s, s + n) for s, n in spec["box"])]
-
-
-def qwen3_tp_layout(hf_config, tp_size: int, tp_rank: int) -> dict:
-    """A ``RolloutLayout`` dict advertising ``rank_local_named_tensors`` with Qwen3 TP slices."""
-    slices = qwen3_tp_slices(hf_config, tp_size, tp_rank)
-    return {
-        "tp_size": tp_size,
-        "tp_rank": tp_rank,
-        "wire_formats": ["named_tensors", RANK_LOCAL],
-        "slices": slices,
-        "slice_digest": slices_digest(slices),
-    }
+def slice_tensor_by_box(t: torch.Tensor, box: tuple[tuple[int, ...], tuple[int, ...]]) -> torch.Tensor:
+    """Slice ``t`` by ``(offset, shape)``."""
+    offset, shape = box
+    return t[tuple(slice(o, o + s) for o, s in zip(offset, shape, strict=True))]
 
 
 class MockServerAdapter(BaseRollout):
@@ -139,20 +125,12 @@ class MockServerAdapter(BaseRollout):
         model_config: HFModelConfig,
         check_allclose: bool = True,
         bit_exact: bool = False,
-        rollout_layout: dict | None = None,
     ):
         super().__init__(config, model_config, device_mesh=None)
         self.check_allclose = check_allclose
         self.bit_exact = bit_exact
         self.model = None
         self.received_weights: dict[str, torch.Tensor] = {}
-        # what this worker reports from get_weight_ownership, in place of a real vLLM layout
-        self.rollout_layout = RolloutLayout.from_dict(rollout_layout)
-        self.owns = owned_name_filter(self.rollout_layout)
-        self.slices = (self.rollout_layout.slices or {}) if self.rollout_layout is not None else {}
-
-    async def get_weight_ownership(self):
-        return self.rollout_layout
 
     async def resume(self, tags: list[str]):
         raise NotImplementedError()
@@ -170,13 +148,10 @@ class MockServerAdapter(BaseRollout):
             if self.check_allclose:
                 self.received_weights[name] = weight.clone()
 
-    def check_weights(self, wire_format: str = "named_tensors"):
-        """Compare the received weights with the HF checkpoint. Weights this worker does not own
-        must not arrive; with ``rank_local_named_tensors`` the sliced ones arrive as their box."""
+    def check_weights(self):
+        """Compare the received weights with the HF checkpoint."""
         if not self.check_allclose:
             return
-        rank_local = wire_format == RANK_LOCAL
-        assert not rank_local or self.slices, "rank-local sync on a worker that reported no slices"
 
         if self.model is None:
             local_path = copy_to_local(self.model_config.path)
@@ -186,13 +161,8 @@ class MockServerAdapter(BaseRollout):
         reference = dict(unfuse_moe_params(self.model.state_dict().items(), model_type))
         checked = 0
         for name, weight in reference.items():
-            if not self.owns(name):
-                assert name not in self.received_weights, f"weight {name} received but not owned by this worker"
-                continue
             assert name in self.received_weights, f"weight {name} not received"
             received = self.received_weights[name]
-            if rank_local and name in self.slices:
-                weight = slice_by_box(weight, self.slices[name])
             assert received.shape == weight.shape, (
                 f"weight {name}: shape {tuple(received.shape)} != {tuple(weight.shape)}"
             )
@@ -203,7 +173,7 @@ class MockServerAdapter(BaseRollout):
                 assert torch.allclose(expected, received), f"weight {name} not equal"
             checked += 1
         self.received_weights.clear()
-        print(f"Check passed ({wire_format}), {checked} weights are equal!")
+        print(f"Check passed, {checked} weights are equal!")
 
 
 class MockReplica(RolloutReplica):
@@ -218,23 +188,15 @@ class CheckpointEngineWorkerTest(CheckpointEngineWorker):
         model_config: HFModelConfig,
         check_allclose: bool = True,
         bit_exact: bool = False,
-        rollout_layouts: list[dict | None] | None = None,
-        rank_local: bool = False,
         *args,
         **kwargs,
     ) -> None:
-        rank = int(os.environ.get("RANK", "0"))
-        layout = rollout_layouts[rank % len(rollout_layouts)] if rollout_layouts else None
-        if rank_local:
-            # replicas take consecutive workers, so the rank within a TP replica is RANK % tp
-            tp = rollout_config.tensor_model_parallel_size
-            layout = {**(layout or {}), **qwen3_tp_layout(model_config.hf_config, tp, rank % tp)}
-        server_adapter = MockServerAdapter(rollout_config, model_config, check_allclose, bit_exact, layout)
+        server_adapter = MockServerAdapter(rollout_config, model_config, check_allclose, bit_exact)
         super().__init__(rollout_config, model_config, server_adapter, *args, **kwargs)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def check_weights(self):
-        self.server_adapter.check_weights(getattr(self.checkpoint_engine, "active_wire_format", "named_tensors"))
+        self.server_adapter.check_weights()
 
 
 def create_trainer_worker_group(
@@ -284,8 +246,6 @@ async def create_rollout_worker_group(
     rollout_config: RolloutConfig,
     check_allclose: bool = True,
     bit_exact: bool = False,
-    rollout_layouts: list[dict | None] | None = None,
-    rank_local: bool = False,
 ) -> tuple[RayWorkerGroup, list[MockReplica]]:
     # create rollout worker group
     ray_cls_with_init = RayClassWithInitArgs(
@@ -294,8 +254,6 @@ async def create_rollout_worker_group(
         rollout_config=rollout_config,
         check_allclose=check_allclose,
         bit_exact=bit_exact,
-        rollout_layouts=rollout_layouts,
-        rank_local=rank_local,
     )
     wg = RayWorkerGroup(resource_pool=resource_pool, ray_cls_with_init=ray_cls_with_init, device_name=get_device_name())
 

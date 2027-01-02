@@ -35,6 +35,7 @@ import verl.utils.tensor.torch_functional as verl_F
 from verl.utils.distributed.determinism import enable_full_determinism
 from verl.utils.distributed.device import get_device_id, get_device_name, get_torch_device
 from verl.utils.profiler import log_gpu_memory_usage
+from verl.utils.profiler.memory_utils import aggressive_empty_cache
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import convert_weight_keys
 from verl.workers.config import CheckpointConfig, HFModelConfig, VeOmniEngineConfig, VeOmniOptimizerConfig
@@ -157,6 +158,7 @@ def _get_veomni_fsdp_basic_modules(module: nn.Module, extra_basic_modules: Optio
 
 class VeOmniEngine(FSDPEngine):
     _veomni_handles_position_ids = True
+    supports_sharded_p2p_quant: bool = True
 
     def _apply_veomni_input_transforms(self, model_inputs: dict, micro_batch: TensorDict):
         """Apply VeOmni-specific input transforms shared by LM and value heads.
@@ -715,6 +717,17 @@ class VeOmniEngine(FSDPEngine):
         elif device == "cpu":
             if model:
                 offload_veomni_model_to_cpu(self.module)
+            elif getattr(self, "_uses_fsdp2_cpu_offload_policy", False):
+                # Under FSDP2 CPUOffloadPolicy, parameters already live on CPU so
+                # param_offload is False and model.cpu() must not be called. Still
+                # reshard every FSDP submodule (FSDPModule.reshard() is not recursive)
+                # and flush PyTorch's caching allocator so colocated rollout engines
+                # (e.g. vLLM) reclaim full device memory before waking up.
+                if fsdp_version(self.module) == 2:
+                    for submodule in self.module.modules():
+                        if hasattr(submodule, "reshard"):
+                            submodule.reshard()
+                aggressive_empty_cache(force_sync=True)
             if optimizer and self.optimizer is not None:
                 offload_veomni_optimizer(self.optimizer)
         else:
@@ -765,7 +778,15 @@ class VeOmniEngine(FSDPEngine):
         if self._is_offload_optimizer:
             offload_veomni_optimizer(self.optimizer)
 
-    def get_per_tensor_param_shard(self, **kwargs):
+    def get_per_tensor_param_shard(
+        self,
+        meta_only: bool = False,
+        keep_fp32_for_quant: Optional[bool] = None,
+        omit_empty_experts: bool = False,
+        publish_all_replicas: bool = False,
+        dense_only: bool = False,
+        **kwargs,
+    ):
         """Yield each rank's *local* HF-mapped shard ``(hf_name, local_shard, ShardSpec)``.
 
         Pure ``weight -> HF safetensor`` mapping (unquantized): the DTensor + EP +
@@ -777,19 +798,35 @@ class VeOmniEngine(FSDPEngine):
         """
         from .utils.veomni_utils import veomni_shard_export
 
-        manual_offload = not getattr(self, "_uses_fsdp2_cpu_offload_policy", False)
-        if manual_offload:
-            load_veomni_model_to_gpu(self.module)
-        gen, meta = veomni_shard_export(
-            self.module,
-            keep_fp32_for_quant=self._rollout_weight_quantizer is not None,
+        keep_fp32 = (
+            self._rollout_weight_quantizer is not None if keep_fp32_for_quant is None else bool(keep_fp32_for_quant)
         )
+        need_gpu_load = (
+            (not meta_only)
+            and (not getattr(self, "_uses_fsdp2_cpu_offload_policy", False))
+            and (self._is_offload_param or any(p.device.type == "cpu" for p in self.module.parameters()))
+        )
+        if need_gpu_load:
+            load_veomni_model_to_gpu(self.module)
+        try:
+            gen, meta = veomni_shard_export(
+                self.module,
+                keep_fp32_for_quant=keep_fp32,
+                meta_only=meta_only,
+                omit_empty_experts=omit_empty_experts,
+                publish_all_replicas=publish_all_replicas,
+                dense_only=dense_only,
+            )
+        except BaseException:
+            if need_gpu_load and self._is_offload_param:
+                offload_veomni_model_to_cpu(self.module)
+            raise
 
         def _with_offload_back():
             try:
                 yield from gen
             finally:
-                if manual_offload and self._is_offload_param:
+                if need_gpu_load and self._is_offload_param:
                     offload_veomni_model_to_cpu(self.module)
 
         return _with_offload_back(), meta

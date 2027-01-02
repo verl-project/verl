@@ -55,7 +55,8 @@ import copy
 import logging
 import math
 import re
-from dataclasses import dataclass, replace
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
 import torch
@@ -498,6 +499,7 @@ def build_export_index(
     slot_cache: dict | None = None,
     *,
     raw_index: list[McoreParamExport] | None = None,
+    publish_all_replicas: bool = False,
 ) -> list[McoreExportRow]:
     """Enumerate every mcore parameter through the bridge's conversion tasks
     and precompute its probe + wire routing.
@@ -579,44 +581,80 @@ def build_export_index(
             # single WORLD merge group for every param: the wire master (global
             # rank 0) sits in every gather regardless of which stage owns the
             # param, so no relay hop is needed. Owner-stage ranks contribute
-            # their shard pieces; dp/cp replicas dedupe via ``contributes``
-            # (identical copies -- exactly one replica set ships).
+            # their shard pieces; when ``publish_all_replicas=False`` (delta_sync)
+            # dp/cp/edp replicas dedupe via ``contributes`` so only one replica
+            # set ships. When ``publish_all_replicas=True`` (sharded_p2p), every
+            # dp/cp/edp replica publishes in parallel so rollout readers spread
+            # uniformly across replicas with O(model_parallel_replica) peer degree
+            # (replicated non-TP weights stay on tp_rank == 0 per DP replica to
+            # preserve replica affinity without adding extra peer connections).
             if is_expert:
-                contributes = mpu.get_expert_data_parallel_rank() == 0
+                contributes = True if publish_all_replicas else (mpu.get_expert_data_parallel_rank() == 0)
             elif is_tp_sharded:
-                contributes = mpu.get_data_parallel_rank(with_context_parallel=True) == 0
+                contributes = (
+                    True if publish_all_replicas else (mpu.get_data_parallel_rank(with_context_parallel=True) == 0)
+                )
             else:
                 contributes = (
                     mpu.get_tensor_model_parallel_rank() == 0
-                    and mpu.get_data_parallel_rank(with_context_parallel=True) == 0
+                    if publish_all_replicas
+                    else (
+                        mpu.get_tensor_model_parallel_rank() == 0
+                        and mpu.get_data_parallel_rank(with_context_parallel=True) == 0
+                    )
                 )
-            spec = ShardSpec(full_shape=local_shape, place=0, gather_group=world, contributes=contributes)
-        elif is_expert:
-            # every rank holding a piece of this expert set contributes; the
-            # engine merges their probe entries over the joint etp x ep group.
-            # Expert-dp replicas (e.g. EP=1 under TP) hold identical copies: only
-            # one replica ships each param, round-robin to spread the send, and
-            # entries merge over WORLD (as under PP>1) so rank 0 sees them all.
             spec = ShardSpec(
                 full_shape=local_shape,
                 place=0,
-                gather_group=mpu.get_expert_tensor_and_model_parallel_group() if edp_world == 1 else world,
-                contributes=n_expert % edp_world == edp_rank,
+                gather_group=world,
+                contributes=contributes,
+                publish_all_replicas=publish_all_replicas,
+            )
+        elif is_expert:
+            # every rank holding a piece of this expert set contributes; the
+            # engine merges their probe entries over the joint etp x ep group.
+            # When ``publish_all_replicas=False``, expert-dp replicas ship
+            # round-robin over WORLD so rank 0 sees every expert once. When
+            # ``publish_all_replicas=True``, all expert-dp replicas publish in
+            # parallel and any gather fallback stays within the local etp x ep group.
+            spec = ShardSpec(
+                full_shape=local_shape,
+                place=0,
+                gather_group=(
+                    mpu.get_expert_tensor_and_model_parallel_group()
+                    if (edp_world == 1 or publish_all_replicas)
+                    else world
+                ),
+                contributes=True if publish_all_replicas else (n_expert % edp_world == edp_rank),
+                publish_all_replicas=publish_all_replicas,
             )
             n_expert += 1
         elif is_tp_sharded:
-            # dp/cp replicas hold identical copies: dp rank 0 ships (global rank
-            # 0's tp group, the one the engine consumes, is on dp rank 0)
+            # dp/cp replicas hold identical copies: single replica ships for
+            # delta_sync, while all dp/cp replicas publish in parallel for sharded_p2p.
             spec = ShardSpec(
                 full_shape=local_shape,
                 place=0,
                 gather_group=tp_group,
-                contributes=mpu.get_data_parallel_rank(with_context_parallel=True) == 0,
+                contributes=(
+                    True if publish_all_replicas else (mpu.get_data_parallel_rank(with_context_parallel=True) == 0)
+                ),
+                publish_all_replicas=publish_all_replicas,
             )
         else:
-            # replicated: engine's pg=None path (rank 0 consumes its own entry
-            # directly, replicas stay in lockstep via zero counts).
-            spec = ShardSpec(full_shape=local_shape)
+            # replicated across TP and DP/CP: for sharded_p2p publish once per
+            # DP/CP replica (tp_rank == 0) to preserve replica affinity; for
+            # delta_sync keep rank 0 direct.
+            if publish_all_replicas:
+                spec = ShardSpec(
+                    full_shape=local_shape,
+                    place=0,
+                    gather_group=None,
+                    contributes=mpu.get_tensor_model_parallel_rank() == 0,
+                    publish_all_replicas=True,
+                )
+            else:
+                spec = ShardSpec(full_shape=local_shape)
 
         grouped_export: Optional[_GroupedExportMeta] = None
         if getattr(mapping, "is_grouped_export", False):
@@ -1145,22 +1183,13 @@ def mcore_hf_delta_export(gen, records_by_name: dict[str, McoreExportRow], slot_
             yield (*mcore_hf_delta_entry(rec, place, lidx, lval, slot_cache), pg)
 
 
-def mcore_hf_shard_export(
+def _iter_mcore_hf_shard_export(
     gen,
     records_by_name: dict[str, McoreExportRow],
     slot_cache: dict,
     with_indices: bool = True,
 ):
-    """Convert complete local mcore shards into final HF-coordinate entries for
-    the sharded checkpoint engines (``sharded_nixl`` / ``sharded_p2p``).
-
-    Identical to :func:`verl.workers.engine.utils.hf_shard_export`, except that
-    under ``ETP > 1`` any column-sharded (RowParallel) expert parameter is
-    coalesced over ``etp_group`` so each expert emits 1 contiguous run instead
-    of O(hidden_size) tiny scattered strips (preventing multi-million-slice
-    planning / staging-padding explosions). ``delta_checkpoint_engine`` uses
-    :func:`mcore_hf_delta_entry` directly and remains 100% collective-free.
-    """
+    """Internal helper yielding ``(name, slots, dtype, counts, indices, values, pg, is_etp_collective)``."""
     for name, local, spec in gen:
         local = local.detach().contiguous().view(-1)
         place, contributes, pg = _shard_placement(spec)
@@ -1176,12 +1205,12 @@ def mcore_hf_shard_export(
             else:
                 slots, dtype, counts, indices, values = _empty_fused_entry(rec, local)
             # Same HF order as the indexed pass; no group-specific replay cache.
-            yield name, slots, dtype, counts, indices if with_indices else None, values, pg
+            yield name, slots, dtype, counts, indices if with_indices else None, values, pg, False
             continue
 
         rec = rec.shard_view or rec
         if contributes and rec.etp_coalesce is not None:
-            yield name, *_mcore_etp_coalesced_entry(rec, local, slot_cache, with_indices), pg
+            yield name, *_mcore_etp_coalesced_entry(rec, local, slot_cache, with_indices), pg, True
             continue
 
         if contributes:
@@ -1190,7 +1219,28 @@ def mcore_hf_shard_export(
         else:
             lidx = torch.empty(0, dtype=torch.int64, device=local.device)
             lval = torch.empty(0, dtype=local.dtype, device=local.device)
-        yield name, *mcore_hf_delta_entry(rec, place, lidx, lval, slot_cache), pg
+        yield name, *mcore_hf_delta_entry(rec, place, lidx, lval, slot_cache), pg, False
+
+
+def mcore_hf_shard_export(
+    gen,
+    records_by_name: dict[str, McoreExportRow],
+    slot_cache: dict,
+    with_indices: bool = True,
+):
+    """Convert complete local mcore shards into final HF-coordinate entries for
+    the ``sharded_p2p`` checkpoint engine.
+
+    Under ``ETP > 1`` any column-sharded (RowParallel) expert parameter is
+    coalesced over ``etp_group`` so each expert emits 1 contiguous run instead
+    of O(hidden_size) tiny scattered strips (preventing multi-million-slice
+    planning / staging-padding explosions). ``delta_checkpoint_engine`` uses
+    :func:`mcore_hf_delta_entry` directly and remains 100% collective-free.
+    """
+    for name, slots, dtype, counts, indices, values, pg, _is_etp in _iter_mcore_hf_shard_export(
+        gen, records_by_name, slot_cache, with_indices=with_indices
+    ):
+        yield name, slots, dtype, counts, indices, values, pg
 
 
 def _expand_grouped_slot_for_expert(
@@ -1337,15 +1387,78 @@ def _place_from_runs(
     return IndexedPlacement(full_shape=full_shape, runs=runs, indices=indices)
 
 
+_McoreExportEntry = tuple[
+    str,
+    tuple[int, ...],
+    int,
+    list[tuple[int, int]],
+    BlockPlacement | IndexedPlacement,
+]
+
+
+@dataclass(slots=True)
+class McoreRowPlan:
+    entries: tuple[_McoreExportEntry, ...]
+    etp_collective: bool
+
+
+@dataclass(slots=True)
+class McoreShardPlan:
+    grouped_expansion: Optional[dict[str, list[tuple[str, tuple[int, ...], str, int]]]] = None
+    rows: dict[str, McoreRowPlan] = field(default_factory=dict)
+
+
+def compile_mcore_sparse_replay(
+    rows: Sequence[McoreExportRow],
+    shard_plan: McoreShardPlan,
+    active_ordinals: Sequence[int],
+) -> tuple[tuple[McoreExportRow, ...], dict[str, tuple[_McoreExportEntry, ...]]]:
+    """Compile a rank-local sparse replay table from cold ``shard_plan`` and active HF ordinals.
+
+    Filters ``rows`` down to Megatron rows with at least one selected HF output so
+    steady-state streaming skips ``_local_shard()`` and ``mcore_hf_delta_entry()`` on
+    unselected rows, while enforcing that every ETP-coalesced collective row keeps its
+    original head entry (which carries ``collective_before=True``).
+    """
+    remaining = set(active_ordinals)
+    active_rows: list[McoreExportRow] = []
+    selected_entries: dict[str, tuple[_McoreExportEntry, ...]] = {}
+    ordinal = 0
+
+    for row in rows:
+        name = row.megatron_name
+        row_plan = shard_plan.rows[name]
+        if row_plan.etp_collective and ordinal not in remaining:
+            raise RuntimeError(f"{name}: ETP collective row head must remain selected in sparse replay")
+        kept: list[_McoreExportEntry] = []
+        for entry in row_plan.entries:
+            if ordinal in remaining:
+                remaining.remove(ordinal)
+                kept.append(entry)
+            ordinal += 1
+        if kept:
+            active_rows.append(row)
+            selected_entries[name] = tuple(kept)
+
+    if remaining:
+        raise RuntimeError(
+            f"compile_mcore_sparse_replay: {len(remaining)} active ordinals exceed cold export directory ({ordinal})"
+        )
+
+    return tuple(active_rows), selected_entries
+
+
 def mcore_unified_hf_shard_export(
     gen,
-    rows: list[McoreExportRow],
+    rows: Sequence[McoreExportRow],
     records_by_name: dict[str, McoreExportRow],
     slot_cache: dict,
-    plan_cache: dict,
+    shard_plan: McoreShardPlan,
     *,
     with_indices: bool = True,
+    meta_only: bool = False,
     model_type: Optional[str] = None,
+    selected_entries: Optional[dict[str, tuple[_McoreExportEntry, ...]]] = None,
 ):
     """Yield unified HF-mapped ``(hf_name, local_flat, ShardSpec)`` entries for Megatron.
 
@@ -1358,12 +1471,15 @@ def mcore_unified_hf_shard_export(
     """
     from verl.workers.engine.spec import index_runs_1d
 
-    grouped_expansion = plan_cache.get("__grouped_expansion__")
-    if grouped_expansion is None:
-        grouped_expansion = _build_grouped_row_expansion(rows, model_type=model_type)
-        plan_cache["__grouped_expansion__"] = grouped_expansion
+    if shard_plan.grouped_expansion is None:
+        if selected_entries is not None:
+            raise RuntimeError("mcore_unified_hf_shard_export: sparse replay requires a populated McoreShardPlan")
+        shard_plan.grouped_expansion = _build_grouped_row_expansion(rows, model_type=model_type)
+    grouped_expansion = shard_plan.grouped_expansion
 
-    for src_name, slots, _dtype_name, counts, indices, values, pg in mcore_hf_shard_export(
+    meta_empty_by_dtype: dict[torch.dtype, torch.Tensor] = {}
+
+    for src_name, slots, _dtype_name, counts, indices, values, pg, is_etp_collective in _iter_mcore_hf_shard_export(
         gen, records_by_name, slot_cache, with_indices=with_indices
     ):
         counts_list = [int(c) for c in counts.tolist()]
@@ -1373,7 +1489,7 @@ def mcore_unified_hf_shard_export(
             val_offsets.append(cursor)
             cursor += c
 
-        cached_row = plan_cache.get(src_name)
+        cached_row = shard_plan.rows.get(src_name)
         if cached_row is None:
             if indices is None:
                 raise RuntimeError(
@@ -1383,18 +1499,20 @@ def mcore_unified_hf_shard_export(
             slot_idx_by_name: dict[str, Optional[torch.Tensor]] = {}
             slot_pos_by_name: dict[str, int] = {}
             for s_i, (sname, _sshape) in enumerate(slots):
-                v0 = val_offsets[s_i]
                 c = counts_list[s_i]
+                slot_pos_by_name[sname] = s_i
+                if c == 0:
+                    slot_runs_by_name[sname] = ()
+                    slot_idx_by_name[sname] = None
+                    continue
+                v0 = val_offsets[s_i]
                 s_idx = indices[v0 : v0 + c]
                 slot_runs_by_name[sname] = index_runs_1d(s_idx)
-                slot_idx_by_name[sname] = s_idx if c > 0 else None
-                slot_pos_by_name[sname] = s_i
+                slot_idx_by_name[sname] = s_idx
 
             expanded_meta = grouped_expansion.get(src_name)
             expanded_parents = {parent for _, _, parent, _ in expanded_meta} if expanded_meta else set()
-            row_plan: list[
-                tuple[str, tuple[int, ...], int, list[tuple[int, int]], BlockPlacement | IndexedPlacement]
-            ] = []
+            row_plan: list[_McoreExportEntry] = []
 
             for s_i, (sname, sshape) in enumerate(slots):
                 if sname in expanded_parents:
@@ -1409,15 +1527,20 @@ def mcore_unified_hf_shard_export(
             if expanded_meta:
                 for sub_name, sub_shape, parent_name, parent_off in expanded_meta:
                     s_i = slot_pos_by_name[parent_name]
-                    sub_numel = 1
-                    for d in sub_shape:
-                        sub_numel *= int(d)
-                    sub_runs, val_slices = _clip_runs_to_subrange(slot_runs_by_name[parent_name], parent_off, sub_numel)
+                    parent_runs = slot_runs_by_name[parent_name]
+                    if not parent_runs:
+                        sub_runs: tuple[tuple[int, int, int], ...] = ()
+                        val_slices = []
+                    else:
+                        sub_runs, val_slices = _clip_runs_to_subrange(parent_runs, parent_off, math.prod(sub_shape))
                     place = _place_from_runs(sub_runs, sub_shape, None)
                     row_plan.append((sub_name, sub_shape, s_i, val_slices, place))
 
+            if is_etp_collective and not row_plan:
+                raise RuntimeError(f"{src_name}: ETP-coalesced export row produced no HF entries")
+
             # Store index-free placements in cache so GPU index tensors are never retained across steps.
-            cached_row = [
+            cached_entries = tuple(
                 (
                     en,
                     es,
@@ -1428,20 +1551,41 @@ def mcore_unified_hf_shard_export(
                     else pl,
                 )
                 for en, es, si, vs, pl in row_plan
-            ]
-            plan_cache[src_name] = cached_row
-            emit_plan = row_plan
+            )
+            shard_plan.rows[src_name] = McoreRowPlan(entries=cached_entries, etp_collective=bool(is_etp_collective))
+            emit_entries: Sequence[_McoreExportEntry] = row_plan
+        elif selected_entries is not None:
+            emit_entries = selected_entries[src_name]
         else:
-            emit_plan = cached_row
+            emit_entries = cached_row.entries
 
-        for hf_name, hf_shape, s_i, val_slices, place in emit_plan:
-            v0 = val_offsets[s_i]
-            c = counts_list[s_i]
-            slot_vals = values[v0 : v0 + c]
-            sub_vals = _slice_values(slot_vals, val_slices)
-            contributes = sub_vals.numel() > 0
+        val_dtype = values.dtype
+        for idx, (hf_name, hf_shape, s_i, val_slices, place) in enumerate(emit_entries):
+            if meta_only:
+                if not val_slices:
+                    sub_vals = meta_empty_by_dtype.get(val_dtype)
+                    if sub_vals is None:
+                        sub_vals = torch.empty((0,), dtype=val_dtype, device="meta")
+                        meta_empty_by_dtype[val_dtype] = sub_vals
+                    contributes = False
+                else:
+                    sub_numel = sum(length for _s, length in val_slices)
+                    sub_vals = torch.empty((sub_numel,), dtype=val_dtype, device="meta")
+                    contributes = sub_numel > 0
+            else:
+                v0 = val_offsets[s_i]
+                c = counts_list[s_i]
+                slot_vals = values[v0 : v0 + c]
+                sub_vals = _slice_values(slot_vals, val_slices)
+                contributes = sub_vals.numel() > 0
             yield (
                 hf_name,
                 sub_vals,
-                ShardSpec(full_shape=hf_shape, place=place, gather_group=pg, contributes=contributes),
+                ShardSpec(
+                    full_shape=hf_shape,
+                    place=place,
+                    gather_group=pg,
+                    contributes=contributes,
+                    collective_before=bool(is_etp_collective and idx == 0),
+                ),
             )

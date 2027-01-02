@@ -20,7 +20,7 @@ Checkpoint Engine is an unified abstract layer to synchronize weights between va
 |nixl|NIXL|all_gather+ring p2p|Various transport backends (D2D, H2H, H2D, etc)<br>- UCX<br>- UCCL<br>- Mooncacke|Medium/High|High: dynamic adjust ring topology|Off-policy training<br>- Actor/rollout disaggregated<br>- Elastic rollout<br>- Rollout fault tolerance<br>- Heterogeneous hardware rollout
 |kimi_ckpt_engine|MOONCAKE+NCCL/HCCL|p2p+broadcast|NVIDIA/Ascend|High|Low: rebuild communication group|Off-policy training<br>- Actor/rollout disaggregated<br>- Save checkpoint each time
 |mooncake|Mooncake Transfer Engine|all_gather+ring p2p|NVIDIA/Ascend|High|High: dynamic adjust ring topology|Off-policy training<br>- Actor/rollout disaggregated<br>- Fixed clusters
-|sharded_p2p|P2PEngine (NIXL / HIXL)|One-sided P2P WRITE from every trainer rank, filtered by rollout TP/EP ownership (direct into vLLM WorkerProc)|NVIDIA/AMD GPU (NIXL/UCX) & Ascend NPU (HIXL)|Very High|High: peers updated per sync, buffers registered once (0 CEWorker on vLLM)|On-policy & off-policy training<br>- Actor/rollout colocated (hybrid) & disaggregated (standalone)<br>- Large MoE with rollout EP & TP
+|sharded_p2p|P2PEngine (NIXL / HIXL)|One-sided P2P READ from trainer canonical slabs, reader-selected TP/EP/PP boxes (direct into vLLM WorkerProc)|NVIDIA/AMD GPU (NIXL/UCX) & Ascend NPU (HIXL)|Very High|High: rollout-agnostic trainers, peers updated per sync (0 CEWorker on vLLM)|On-policy & off-policy training<br>- Actor/rollout colocated (hybrid) & disaggregated (standalone)<br>- Large MoE with rollout EP & TP
 
 ##### kimi_ckpt_engine detail:
 
@@ -80,38 +80,36 @@ pytest tests/checkpoint_engine/test_special_server_adapter.py
 
 ### 1. Overview
 
-`sharded_p2p` (`ShardedP2PCheckpointEngine`) is a hardware-neutral, ownership-aware weight synchronization engine designed for large dense and MoE models across both **colocated/hybrid** and **standalone/separate-async** deployments:
+`sharded_p2p` (`ShardedP2PCheckpointEngine` + `ShardedP2PWeightReceiver`) is a hardware-neutral, one-sided **READ** weight synchronization engine designed for large dense and MoE models across both **colocated/hybrid** and **standalone/separate-async** deployments:
 
-- **No trainer-side all-gather:** `send_weights(engine, global_steps)` exports only each trainer rank's local HF-mapped parameter shards via the unified `get_per_tensor_param_shard()` contract across FSDP, VeOmni, and Megatron/MindSpeed (each backend performs pure `weight -> HF safetensor` mapping, and `ShardedP2PCheckpointEngine` applies sharded block quantization uniformly outside the backends). All trainer ranks transmit in parallel.
-- **One-sided P2P `WRITE` over pluggable `P2PEngine`:** Uses `verl.plugin.platform.p2p` — **NIXL/UCX** on NVIDIA/AMD GPUs, **HIXL** on Ascend NPUs, and **Loopback** for CPU CI — writing directly into each rollout worker's registered staging ring buffers without creating a cross-cluster NCCL/HCCL communicator.
-- **Ownership filtering & rank-local TP slicing:** Each rollout worker advertises its `RolloutLayout` (`get_weight_ownership()`: TP/PP/EP ranks and resident experts) and receives only the parameters it loads. When vLLM reports per-rank TP slice tables (`rank_local_named_tensors`, produced via single-pass `rank_local_bake` dry-run), each TP rank receives only its slice and scatters weights directly into parameter views; `TP=1` or layerwise reload automatically falls back to `named_tensors`.
+- **No trainer-side all-gather:** `send_weights(engine, global_steps)` exports only each trainer rank's local HF parameter shards via the unified `get_per_tensor_param_shard()` interface (FSDP, VeOmni, Megatron, and MindSpeed). All trainer ranks publish in parallel without knowing rollout topology.
+- **One-sided P2P `READ` over pluggable `P2PEngine`:** Uses `verl.plugin.platform.p2p` — **NIXL/UCX** on NVIDIA/AMD GPUs, **HIXL** on Ascend NPUs, and **Loopback** for CPU CI. Each trainer packs canonical slab windows into registered staging buffers, and each rollout worker pulls only its needed byte ranges via `read_ranges`.
+- **Reader-side `BoxSource` ownership & TP/EP/PP slicing:** Each rollout worker resolves its own local boxes and scatter views inside vLLM's `_weight_reload_context()` via `PlanLoadsSource` (vLLM native `reload.plan.plan_loads`), `RankLocalBakeSource` (`rank_local_bake.py` dry-run), or full-tensor `BoxSource` fallback (automatically used for EPLB, speculative decoding, layerwise reload, or non-vLLM backends).
 - **Direct server-driven vLLM receiver (zero `CEWorker` / zero `ServerAdapter`):** On vLLM (`rollout.name=vllm`, `checkpoint_engine.backend=sharded_p2p`, `disaggregation.enabled=False`), `ShardedP2PWeightReceiver` runs directly inside every model-owning vLLM `WorkerProc`, eliminating both the `ServerAdapter` IPC hop in colocated mode and all `CheckpointEngineWorker` actors in standalone mode.
-- **Static cached bucket layout:** Control-plane metadata is computed and cached on Step 1 (shrinking broadcast metadata from ~345–567 MB on cold start to ~1.18 MB in steady state), and multi-replica fan-out deduplicates shared sender slices via `merge_box_plans`.
 
 See [`docs/advance/sharded_p2p_weight_sync.md`](../../docs/advance/sharded_p2p_weight_sync.md) for protocol internals.
 
 ### 2. Architecture (Colocated / Hybrid & Standalone / Separate Async)
 
-Both deployment modes share a single direct control-plane orchestration path in `CheckpointEngineManager._update_weights_direct_sharded_p2p()` via `RolloutPoolHandle` (`LLMServerManager`) and `vLLMHttpServer._dispatch_sharded_p2p()` -> `vLLMColocateWorkerExtension.sharded_p2p_rpc()`:
+Both deployment modes share a single direct control-plane orchestration path in `CheckpointEngineManager._update_weights_direct_sharded_p2p()` via `RolloutPoolHandle` (`LLMServerManager`) and `vLLMHttpServer._dispatch_sharded_p2p()` -> `vLLMColocateWorkerExtension.sharded_p2p_rpc()`.
 
-![Direct Sharded P2P Architecture (Colocated / Hybrid & Standalone / Separate Async)](../../docs/advance/images/sharded_p2p/sharded_p2p_architecture.svg)
-
-#### Per-Sync Wire Protocol (Double-Buffered Ring, `NB = num_buffers >= 2`)
+#### Per-Sync Wire Protocol (Streaming One-Sided READ, `NB = num_buffers >= 2`)
 
 ```text
-  rollout worker g -> all trainers:   hello{sync_id, RolloutLayout or digest, cached digests}   (ZMQ)
-  trainer rank 0   -> all workers:    sync{sync_id, layout_digest, num_buckets [, layout]}      (ZMQ)
-  trainer rank r   -> worker g:       plan{sync_id, plan_key}  (only on cache miss)             (ZMQ)
-  for bucket k in 0 .. num_buckets - 1:
-      trainer r:  wait ACK(sync_id, k - NB) from every g;
-                  pack local slices into send_buf[k % NB];
-                  P2P WRITE -> g.recv_buf[k % NB]; send SNX{sync_id, k, r}                      (P2P + ZMQ)
-      worker g:   wait SNX from all trainers;
-                  receive_buckets(): reassemble >bucket tensors -> on_bucket() -> device sync;
-                  send ACK{sync_id, k} to all trainers                                          (ZMQ)
+  Manager -> trainers & rollouts:  prepare() -> trainer target metas + canonical window layouts
+  rollout worker g -> trainers:    JOIN{session_id}                                             (ZMQ)
+  for window w in 0 .. num_windows - 1:
+      trainer r:  wait CONSUMED(session_id, w - NB) from all joined readers;
+                  pack local shards for window w into send_buf[w % NB];
+                  broadcast READY{session_id, w} to readers                                     (ZMQ)
+      worker g:   wait READY{session_id, w} from all trainers;
+                  for each compiled ReadBatch:
+                      P2P READ read_ranges(recv_buf, trainer[r].region[w % NB], ranges)         (P2P)
+                      WeightInstaller.install_segments(recv_buf, segs)
+                  send CONSUMED{session_id, w} to all trainers                                  (ZMQ)
 ```
 
-> **Note:** Non-vLLM rollouts or PD-disaggregated setups (`disaggregation.enabled=True`) automatically fall back to the `CheckpointEngineWorker` path. On vLLM 0.34+ direct reload, `bind_layout()` runs inside `_weight_reload_context()` and `rank_local_bake.bake()` runs inside `_checkpoint_layout_for_bake()` so dry-run probes see checkpoint-layout parameter views for PWAL-transposed weights (e.g., `vllm-ascend` `FusedMoE`).
+> **Note:** Non-vLLM rollouts (such as SGLang) or PD-disaggregated setups (`disaggregation.enabled=True`) automatically fall back to the `CheckpointEngineWorker` path using deterministic canonical batch order.
 
 ### 3. Configuration & Platform Notes
 
@@ -125,30 +123,31 @@ actor_rollout_ref:
       update_weights_bucket_megabytes: 512
       engine_kwargs:
         sharded_p2p:
+          publish_mode: stream     # "stream" (windowed streaming READ)
           device: auto             # "auto" (accelerator HBM, or "cpu" if backend lacks device RDMA), "cuda", "npu", or "cpu"
           p2p_backend: auto        # "auto" (nixl on GPU, hixl on NPU), "nixl", "hixl", or "loopback"
-          rollout_dtype: bfloat16  # wire dtype for floating-point weights; match rollout model dtype
-          ownership: adapter       # "adapter" (rollout ownership + rank-local TP slicing) or "all"
+          num_buffers: 2           # staging ring slots per trainer rank
+          recv_buffers: 2          # double-buffered receive staging slots per rollout worker
           ephemeral_buffers: true  # default: true in colocated mode, false in standalone mode
 ```
 
 | Option | Default | Notes |
 |---|---|---|
-| `update_weights_bucket_megabytes` | `512` | Staging ring holds `num_buffers=2` buckets per process (`2 × bucket_size` on trainer and rollout). Lower to `256` under tight HBM. |
+| `update_weights_bucket_megabytes` | `512` | Staging ring holds `num_buffers=2` windows per trainer rank (`2 × bucket_size`) and `recv_buffers=2` double-buffered receive slots (`2 × bucket_size`) per rollout worker. Lower to `256` (or `recv_buffers=1`) under tight HBM. |
+| `publish_mode` | `"stream"` | Streaming windowed one-sided READ protocol. |
 | `device` | `"auto"` | Uses `cuda`/`npu` HBM when supported by the P2P backend, falling back to pinned host `"cpu"` staging on Host-RoCE-only setups. |
 | `p2p_backend` | `"auto"` | Selects `"nixl"` (CUDA/ROCm, requires `pip install nixl`) or `"hixl"` (Ascend CANN HIXL); `"loopback"` is available for CPU tests. |
-| `ownership` | `"adapter"` | Enables `RolloutLayout` filtering and `rank_local_named_tensors` TP slicing (`"all"` disables filtering for debugging). |
+| `box_source` | `None` (auto) | Optional override (`"plan_loads"`, `"rank_local_bake"`, `"full"`); defaults to `PlanLoadsSource` -> `RankLocalBakeSource` -> `BoxSource` fallback. |
+| `layout_mode` | `"auto"` | Slab layout mode (`"auto"`, `"canonical"`, or `"raw"`). `"auto"` selects `"raw"` when rollout `TP == 1` (skipping column-major `w2`/scale transposes on trainer & rollout) and `"canonical"` when `TP > 1` or unknown. |
 | `ephemeral_buffers` | `True` (colocated)<br>`False` (standalone) | On CUDA/NIXL, `True` frees registered staging HBM in `finalize()` between syncs. On Ascend/HIXL (`supports_reregister=False`), staging buffers stay registered with a one-time warning if `True` is passed. |
 
-### 4. Performance & Correctness Benchmarks
+### 4. Performance & Correctness Benchmarks (Historical Pre-Cutover WRITE-Mode Reference)
 
-All evaluations below run end-to-end with real training engines (`VeOmni` / `Megatron-Core` / `MindSpeed` / `FSDP2`) and real **`vLLM 0.34.0`** (`VLLM_RELOAD_MODE=direct`, `bucket_mb=512`), reporting **steady-state median latency across Steps 2–4** (Step 1 cold start + Step 2 full weight mutation check + per-parameter bit-exact hash parity against the baseline backend + real `generate()` smoke verification).
-
-![Direct Sharded P2P End-to-End Performance Benchmarks](../../docs/advance/images/sharded_p2p/sharded_p2p_benchmark.svg)
+> **Note:** The tables below are historical reference evaluations collected on the pre-cutover one-sided WRITE implementation prior to the unified one-sided READ cutover. They are retained as baseline scaling references with real training engines (`VeOmni` / `Megatron-Core` / `MindSpeed` / `FSDP2`) and **`vLLM 0.34.0`** (`VLLM_RELOAD_MODE=direct`, `bucket_mb=512`), reporting **steady-state median latency across Steps 2–4** (Step 1 cold start + Step 2 full weight mutation check + per-parameter bit-exact hash parity against the baseline backend + real `generate()` smoke verification).
 
 #### 4.1 Colocated / Hybrid Mode
 
-##### A. Ascend 950DT 64-NPU Cluster (4 × 16 NPUs, Atlas 950 SuperPoD, CANN `9.3.0.P036`, HIXL, 23 runs)
+##### A. Ascend 950 64-NPU SuperPod Cluster (4 × 16 NPUs, CANN `9.3`, HIXL, 23 runs)
 
 | Model (BF16 Size) | Trainer Framework | Rollout Parallelism | `naive` IPC (s) | `sharded_p2p` (s) | Speedup | Steady Peak HBM Δ (`p2p − naive`) | Cross-Backend Bit-Exact |
 |---|---|---|---:|---:|---:|---:|---|
@@ -172,7 +171,7 @@ All evaluations below run end-to-end with real training engines (`VeOmni` / `Meg
 
 #### 4.2 Standalone / Separate Async Mode (Cross-Node Disaggregated)
 
-##### Ascend 950DT 32-NPU Cross-Node (2 × 16 NPUs, `16T → 16R`, `sharded_p2p` [`ce_workers=0`] vs `HCCLCheckpointEngine` [`ce_workers=16`], 10 pairs / 20 runs)
+##### Ascend 950 32-NPU Cross-Node (2 × 16 NPUs, `16T → 16R`, `sharded_p2p` [`ce_workers=0`] vs `HCCLCheckpointEngine` [`ce_workers=16`], 10 pairs / 20 runs)
 
 | Model (BF16 Size) | Trainer Framework & Parallelism | Rollout Parallelism | `HCCL` Sync1 / Steady (s) | `sharded_p2p` Sync1 / Steady (s) | Model Throughput | Steady Speedup | Cross-Backend Bit-Exact |
 |---|---|---|---:|---:|---:|---:|---|
@@ -216,12 +215,12 @@ Verified through `LLMServerManager` (`init_hybrid_pool` / `init_standalone_pool`
 Quantization is decoupled from both training backends and the P2P transport through four clean layers:
 
 1. **Pure Backend HF Shard Export (`get_per_tensor_param_shard`):** Every training backend (`FSDP2`, `VeOmni`, `Megatron / MindSpeed`) exposes only unquantized local shards mapped to canonical HF safetensor names and global placements (`BlockPlacement` or `IndexedPlacement`), without performing weight gathers or quantization. Models with custom HF layouts (e.g., Kimi-K3, DeepSeek-V4 / V4.1) provide a collective-free `ExportNameMapper`.
-2. **Unified Sharded Quantizer (`ShardedWeightQuantizer`):** Sits in `verl/workers/qat/` outside the training backends and transforms `(hf_name, bf16_shard, ShardSpec)` into quantized `(weight, scale)` shard pairs with `preserve_dtype=True`. It supports two execution paths:
+2. **Unified Sharded Quantizer (`ShardedWeightQuantizer`):** Sits in `verl/workers/qat/` outside the training backends (invoked inside `ShardSpecHFShardSource`) and transforms `(hf_name, bf16_shard, ShardSpec)` into quantized `(weight, scale)` shard pairs with `preserve_dtype=True`. It supports two execution paths:
    - **Rank-local block quantization (default, zero collectives):** Validates `(B_r, B_c)` shard boundary alignment and runs local TileLang `fp8_quant` / `fp4_quant` kernels directly on each rank's shard.
    - **Cross-rank 2D row-cut quantization (VeOmni / FSDP2 dense `Shard(0)` only):** When a 2D block-quantized dense linear weight is row-sharded across `dp_shard_sp` with `chunk % B_r != 0`, interior complete blocks stay on the local fast path while at most two partial boundary row bands exchange tiny FP32 `amax` vectors via `all_reduce(MAX)` over `dp_shard_sp`. Each global block row `b` is written by the unique rank owning row `b * B_r` (producing one contiguous scale slice `[ceil(r0 / B_r), ceil((r0 + nr) / B_r))` and `0` bytes on non-owning ranks).
-   - **Zero-compute layout pass (`meta_only=True`):** Step-1 `_build_layout()` invokes the same stream with `device="meta"` tensors, validating alignment and emitting exact output names, wire dtypes, and placements with zero quantization kernels and zero collectives.
-3. **Dtype-Preserving P2P Transport (`ShardedP2PCheckpointEngine`):** Compiles static `BucketLayout` and `WriteSlice` / `BoxWriteSlice` plans once on Step 1, preserves quantized (`fp8`, packed `uint8` `fp4`, `e8m0`/`fp32` scales) and FP32 parameter dtypes without casting to `rollout_dtype`, skips non-contributing HSDP replicas (`contributes=False`), and streams buckets via one-sided P2P `WRITE` (NIXL / HIXL).
-4. **Ownership-Filtered vLLM Receiver (`ShardedP2PWeightReceiver`):** Filters incoming shards by rollout EP/PP ownership (`owned_name_filter()` matches `.weight`, `.weight_packed`, `.weight_scale`, `.weight_scale_inv`, and `.scale`) and loads buckets inside `_weight_reload_context()` so `process_weights_after_loading()` runs once after all buckets arrive.
+   - **Low-overhead cold planning (`meta_only=True`):** Step-1 `ShardSpecHFShardSource.plan()` invokes the same stream with `device="meta"` tensors, validating alignment and emitting exact output names, wire dtypes, and placements (compiling global lockstep `StreamWindow`s and marking `ExportGroup.collective=True` for Megatron `etp_coalesce`, Stage-2 cross-boundary FP8, and agreed non-rectangular fallbacks) without running quantization kernels or runtime tensor collectives.
+3. **Dtype-Preserving P2P Transport (`ShardedP2PCheckpointEngine`):** Compiles static canonical `StreamWindow` / `SlabLayout` plans once on Step 1, preserves native quantized (`fp8`, packed `uint8` `fp4`, `e8m0`/`fp32` scales) and FP32 parameter dtypes without casting, skips non-contributing HSDP replicas (`contributes=False`), and serves windows via one-sided P2P `READ` (NIXL / HIXL).
+4. **Box- & Ownership-Filtered vLLM Receiver (`ShardedP2PWeightReceiver`):** Resolves per-worker load boxes inside `_weight_reload_context()` via `PlanLoadsSource` (native vLLM direct reload), `OwnershipFilterBoxSource` (`box_source="ownership"`, skipping unowned PP layers and EP experts — both weights and scales — for quantized, layerwise, or `vllm-ascend` reloads), or unfiltered `BoxSource()`, so `process_weights_after_loading()` runs once after all windows arrive.
 
 #### 5.2 Supported Precision Formats
 
@@ -231,8 +230,8 @@ All supported schemes share a parameterized 2D block descriptor `(B_r, B_c, pack
 |---|---|---|---|---|
 | **`MXFP8`** (`compressed-tensors`) | `(1, 32)` | `uint8` E8M0, `pack=1` (`weight`, `weight_scale` / `weight_scale_inv`) | Dense Linear + MoE | Supported (rank-local) |
 | **`MXFP4`** (`compressed-tensors`) | `(1, 32)` | `uint8` E8M0, `pack=2` (`weight_packed`, `weight_scale`) | MoE routed experts (Linear: BF16 or `MXFP8`) | Supported (rank-local) |
-| **`FP8_BLOCK` / Native `fp8`** | `(128, 128)` | `float32` (`weight_scale` / `weight_scale_inv`), `pack=1` | Dense Linear + MoE | Supported (local + VeOmni/FSDP2 dense cross-rank) |
-| **DeepSeek-V4 / V4.1 Native** | Linear: `(32, 32)` FP8<br>MoE: `(1, 32)` FP4 | `uint8` UE8M0, `.scale` suffix (`pack=1` dense / `pack=2` MoE) | Native HF release checkpoint | Supported (local + VeOmni/FSDP2 dense cross-rank) |
+| **`FP8_BLOCK` / Native `fp8`** | `(128, 128)` | `float32` (`weight_scale` / `weight_scale_inv`), `pack=1` | Dense Linear + MoE | Supported (Megatron local + VeOmni dense cross-rank; `FSDPEngine` fail-fast) |
+| **DeepSeek-V4 / V4.1 Native** | Linear: `(32, 32)` FP8<br>MoE: `(1, 32)` FP4 | `uint8` / `float8_e8m0fnu` UE8M0, `.scale` suffix (`pack=1` dense / `pack=2` MoE) | Native HF release checkpoint | Supported (Megatron local + VeOmni dense cross-rank; `FSDPEngine` fail-fast) |
 | **`NVFP4` (`1×16` / `16×16`)** | Requires per-tensor `global_scale` | `float8_e4m3fn` + `fp32` `global_scale` | MoE / Linear | Unsupported (fail-fast `NotImplementedError`) |
 
 #### 5.3 Alignment Constraints & Design Tradeoffs
@@ -260,54 +259,67 @@ Only **VeOmni / FSDP2 dense linear 2D block quantization under `Shard(0)` (inclu
 
 #### 5.4 Rollout Receiver Scope & Known Limitations
 
-- **Ownership filtering (`named_tensors` + EP/PP):** Quantized refits currently use `named_tensors` with EP/PP ownership filtering (`layer_range`, `local_experts`), immediately achieving `1/EP` traffic filtering on MoE expert weights and scales while remaining compatible with both direct reload and layerwise reload (e.g., `vllm-ascend` native `fp8` `128×128`, where PWAL replaces `weight_scale_inv` with transposed `weight_scale`).
-- **Quantized `TP > 1` slicing (follow-up):** `rank_local_named_tensors` TP slicing is currently disabled for quantized weights (every TP rank receives the full linear weight + scale and slices inside `load_weights()`). Pairing each weight box `((r0, nr), (c0, nc))` with its scale box `((r0 // B_r, nr // B_r), (c0 // B_c, nc // B_c))` (or adopting vLLM 0.34+ `BoxSource`) is left as a clean follow-up.
+- **Direct quantized slicing (`PlanLoadsSource`):** On vLLM >= 0.34 with active direct reload (`direct_reload_active(model)`), `PlanLoadsSource` (`reload.plan_loads`) derives exact per-rank weight + scale scatter boxes (including quantized `TP > 1` slicing and PP/EP skips) and writes directly into destination parameter views.
+- **Ownership filtering fallback (`OwnershipFilterBoxSource`):** When `PlanLoadsSource` is unavailable (e.g., layerwise reload such as `vllm-ascend` native `fp8` `128×128`, where PWAL replaces `weight_scale_inv` with transposed `weight_scale`), `OwnershipFilterBoxSource` (`box_source="ownership"`) skips unowned PP layers and EP experts (both weights and scales), immediately achieving `1/EP` MoE traffic filtering while loading owned tensors via `model.load_weights()`.
 
-#### 5.5 Ascend 950DT / 950PR VeOmni Verification Plan & Results (`R3=ON`, `QAT=OFF`)
+#### 5.5 Ascend 950 VeOmni Verification Plan & Results (`R3=ON`)
 
-All runs below use `scripts/rollout_logprob_diff.py --backend veomni --engine vllm --r3-router-replay` (QAT disabled) on Ascend 950DT (`96 GiB` HBM per NPU) or Ascend 950PR (`128 GiB` HBM per NPU, noted per row). For `Qwen3.5-35B-A3B-Base` / `Qwen3.5-35B-A3B` (`qwen3_5_moe`, 40 layers, 256 experts, `H=2048, I_moe=512, I_shared=512`), `linear_attn.in_proj_[ab]` (`(32, 2048)`) is ignored via `--quant-ignore 're:.*linear_attn\.in_proj_[ab]$'` (or `ignored_layers` for native `fp8`).
+##### A. `Qwen/Qwen3.5-35B-A3B` — Non-Eager + `QAT=ON` + `R3=ON` (Ascend 950 `2×4` = 8 NPUs & `4×4` = 16 NPUs)
 
-##### A. `Qwen/Qwen3.5-35B-A3B-Base` & `Qwen/Qwen3.5-35B-A3B` (Ascend 950DT 1×8 / Ascend 950PR 1×8 & 1×16)
+All runs below use `scripts/rollout_logprob_diff.py --backend veomni --engine vllm --r3-router-replay` on Ascend 950 (cross-node Host RoCE + adaptive NPU IPC) with **non-eager VeOmni** (`attn=flash_attention_2`, `rms_norm/rotary_pos_emb=torch_npu`, `rms_norm_gated/causal_conv1d/chunk_gated_delta_rule=triton`, `cross_entropy=chunk_loss`, **QAT** on quantized `gated_mlp`/`moe`, `tilelang`/`fused_npu` on BF16) and **non-eager vLLM-Ascend** (`enforce_eager=false`, `VLLM_RELOAD_MODE=direct` for Q1–Q9, `layerwise` for Q10a–Q10d). `linear_attn.in_proj_[ab]` (`(32, 2048)`) is ignored via `--quant-ignore 're:.*linear_attn\.in_proj_[ab]$'` (or `ignored_layers` for native `fp8`). `Sync Time` reports wall-clock `checkpoint_manager.update_weights()` latency (with pure `sharded_p2p` `sync_s` in parentheses; Q1–Q10d ran in concurrent waves sharing the cluster).
 
-| ID | VeOmni Parallelism | vLLM Rollout | Quant (`linear` / `moe`) | Block / Group Format | Sync Backend | Refit Rounds | `k3_kl` (text / mm) | Status |
-|---|---|---|---|---|---|---|---|---|
-| **Q1a** | `EP=8, FSDP=8` | `TP=2` | `BF16` / `BF16` | BF16 + FP32 `A_log`/`norm` | `naive` | 1 | `0.000240` / `0.000504` | ✅ PASS |
-| **Q1b** | `EP=8, FSDP=8` | `TP=2` | `BF16` / `BF16` | BF16 + FP32 `A_log`/`norm` | `sharded_p2p` | 2 | `0.000212` / `0.000538` (`overall=0.000431`; r1=`0.000404`, r2=`0.000431`) | ✅ PASS |
-| **Q2a** | `EP=8, FSDP=8` | `TP=2` | `MXFP8` / `MXFP8` | Linear `1×32` E8M0 + MoE `1×32` E8M0 | `naive` | 1 | `0.002982` / `0.004390` | ✅ PASS |
-| **Q2b** | `EP=8, FSDP=8` | `TP=2` | `MXFP8` / `MXFP8` | Linear `1×32` E8M0 + MoE `1×32` E8M0 | `sharded_p2p` | 2 | `0.002855` / `0.004031` (`overall=0.003602`; r1=`0.003790`, r2=`0.003602`) | ✅ PASS |
-| **Q3** | `EP=8, FSDP=8` | `TP=2` | `MXFP8` / `BF16` | Linear `1×32` E8M0, MoE BF16 | `sharded_p2p` | 1 | `0.002013` / `0.003705` (`overall=0.003108`) | ✅ PASS |
-| **Q4** | `EP=8, FSDP=8` | `TP=2` | `BF16` / `MXFP8` | Linear BF16, MoE `1×32` E8M0 | `sharded_p2p` | 1 | `0.000942` / `0.001405` (`overall=0.001226`) | ✅ PASS |
-| **Q5a** | `EP=8, FSDP=8` | `TP=2` | `BF16` / `MXFP4` | Linear BF16, MoE `1×32` FP4 (`pack=2`, W4A8) | `naive` | 1 | `0.005047` / `0.007216` (`overall=0.006460`) | ✅ PASS |
-| **Q5b** | `EP=8, FSDP=8` | `TP=2` | `BF16` / `MXFP4` | Linear BF16, MoE `1×32` FP4 (`pack=2`, W4A8) | `sharded_p2p` | 2 | `0.005292` / `0.006765` (`overall=0.006197`; r1=`0.005984`, r2=`0.006197`) | ✅ PASS |
-| **Q6a** | `EP=8, FSDP=8` | `TP=2` | `MXFP8` / `MXFP4` | Linear `1×32` FP8 + MoE `1×32` FP4 (`pack=2`) | `naive` | 1 | `0.007013` / `0.009177` (`overall=0.008342`) | ✅ PASS |
-| **Q6b** | `EP=8, FSDP=8` | `TP=2` | `MXFP8` / `MXFP4` | Linear `1×32` FP8 + MoE `1×32` FP4 (`pack=2`) | `sharded_p2p` | 2 | `0.006755` / `0.009886` (`overall=0.008761`; r1=`0.008470`, r2=`0.008761`) | ✅ PASS |
-| **Q7** | `EP=4, FSDP=8` (`ep_fsdp=2`) | `TP=2` | `MXFP8` / `MXFP4` | 2D `EP×FSDP2` MoE sharding (`1×32`) | `sharded_p2p` | 2 | `0.007846` / `0.010173` (`overall=0.009221`; r1=`0.008768`, r2=`0.009221`) | ✅ PASS (sync & 2-round parity OK; `mm` +0.00017 over default 0.010 gate under `QAT=OFF` W4A8) |
-| **Q8** | `EP=4, HSDP 2×4` (`fsdp_size=4`) | `TP=2` | `MXFP8` / `MXFP4` | HSDP replica dedup (`contributes=False`) | `sharded_p2p` | 1 | `0.007331` / `0.009475` (`overall=0.008716`) | ✅ PASS |
-| **Q9** | `EP=8, FSDP=8` | `DP=4, TP=2, EP=8` | `MXFP8` / `MXFP4` | Rollout EP ownership filtering on `.weight_packed`/`.weight_scale` | `sharded_p2p` | 2 | `0.007356` / `0.009927` (`overall=0.009072`) | ✅ PASS |
-| **Q10** | `EP=8, FSDP=8` vs `fsdp_size=4` | `TP=2` | `FP8_BLOCK` / `FP8_BLOCK` | 2D `128×128` block (`compressed-tensors`) | `sharded_p2p` | 1 | *N/A* | ⚠️ Unsupported in `vllm-ascend` (`AscendCompressedTensorsConfig._detect_quant_type()` raises `NotImplementedError` on `128×128` `FP8_BLOCK`) |
-| **Q10a** | `EP=8, FSDP=8` (1×8 950PR) | `TP=2` | Native `fp8` `128×128` | 2D `128×128` FP32 (`quant_method=fp8`, `fp8_mode=native` baseline) | `naive` | 1 | `0.002099` / `0.003435` (`overall=0.002796`) | ✅ PASS |
-| **Q10b** | `EP=8, FSDP=8` (1×8 950PR) | `TP=2` | Native `fp8` `128×128` | Stage-2 2-rank cross-boundary (`nr=64 < 128` on `(512, 2048)` dense weights) | `sharded_p2p` | 2 | `0.002169` / `0.003178` (`overall=0.002703`; r1=`0.002702`, r2=`0.002703`) | ✅ PASS |
-| **Q10c** | `EP=16, FSDP=16` (1×16 950PR) | `TP=2` | Native `fp8` `128×128` | Stage-2 4-rank cross-boundary (`nr=32 < 128`, `own_nb=0` on 3/4 ranks) | `sharded_p2p` | 2 | `0.002275` / `0.003314` (`overall=0.002806`; r1=`0.002748`, r2=`0.002806`) | ✅ PASS |
-| **Q10d** | `EP=8, HSDP 2×8` (`fsdp_size=8`, 1×16 950PR) | `TP=2` | Native `fp8` `128×128` | Stage-2 2-rank cross-boundary (`nr=64`) + HSDP replica dedup (`contributes=False`) | `sharded_p2p` | 2 | `0.002121` / `0.003371` (`overall=0.002740`; r1=`0.002718`, r2=`0.002740`) | ✅ PASS |
+| ID | VeOmni Parallelism | vLLM Rollout | Quant (`linear` / `moe`) | Block / Group Format | Sync Backend | Refit Rounds | Sync Time (`r1` / `r2`) | `k3_kl` (`text` / `mm`) | Status |
+|---|---|---|---|---|---|---|---|---|---|
+| **Q1a** | `EP=8, FSDP=8` (`2×4`) | `TP=2` | `BF16` / `BF16` | BF16 + FP32 `A_log`/`norm` | `naive` | 1 | `12.93s` | `0.000220` / `0.000633` (`overall=0.000421`) | ✅ PASS |
+| **Q1b** | `EP=8, FSDP=8` (`2×4`) | `TP=2` | `BF16` / `BF16` | BF16 + FP32 `A_log`/`norm` | `sharded_p2p` | 2 | `26.66s` (`9.49s`) / **`4.22s`** (`3.25s`) | `0.000213` / `0.000566` (`overall=0.000395`; r1=`0.000377`, r2=`0.000395`) | ✅ PASS |
+| **Q2a** | `EP=8, FSDP=8` (`2×4`) | `TP=2` | `MXFP8` / `MXFP8` | Linear `1×32` E8M0 + MoE `1×32` E8M0 | `naive` | 1 | `30.64s` | `0.003595` / `0.005197` (`overall=0.004429`) | ✅ PASS |
+| **Q2b** | `EP=8, FSDP=8` (`2×4`) | `TP=2` | `MXFP8` / `MXFP8` | Linear `1×32` E8M0 + MoE `1×32` E8M0 | `sharded_p2p` | 2 | `39.74s` (`16.36s`) / `32.42s` (`31.23s`)* | `0.003521` / `0.005174` (`overall=0.004359`; r1=`0.004006`, r2=`0.004359`) | ✅ PASS |
+| **Q3** | `EP=8, FSDP=8` (`2×4`) | `TP=2` | `MXFP8` / `BF16` | Linear `1×32` E8M0, MoE BF16 | `sharded_p2p` | 1 | `27.83s` (`9.74s`) | `0.002965` / `0.004049` (`overall=0.003532`) | ✅ PASS |
+| **Q4** | `EP=8, FSDP=8` (`2×4`) | `TP=2` | `BF16` / `MXFP8` | Linear BF16, MoE `1×32` E8M0 | `sharded_p2p` | 1 | `45.67s` (`24.47s`) | `0.000840` / `0.001342` (`overall=0.001115`) | ✅ PASS |
+| **Q5a** | `EP=8, FSDP=8` (`2×4`) | `TP=2` | `BF16` / `MXFP4` | Linear BF16, MoE `1×32` FP4 (`pack=2`, W4A8) | `naive` | 1 | `31.03s` | `0.000866` / `0.001267` (`overall=0.001068`) | ✅ PASS |
+| **Q5b** | `EP=8, FSDP=8` (`2×4`) | `TP=2` | `BF16` / `MXFP4` | Linear BF16, MoE `1×32` FP4 (`pack=2`, W4A8) | `sharded_p2p` | 2 | `40.46s` (`16.29s`) / **`7.29s`** (`6.18s`) | `0.000851` / `0.001217` (`overall=0.001026`; r1=`0.001085`, r2=`0.001026`) | ✅ PASS |
+| **Q6a** | `EP=8, FSDP=8` (`2×4`) | `TP=2` | `MXFP8` / `MXFP4` | Linear `1×32` FP8 + MoE `1×32` FP4 (`pack=2`) | `naive` | 1 | `44.69s` | `0.003757` / `0.005020` (`overall=0.004451`) | ✅ PASS |
+| **Q6b** | `EP=8, FSDP=8` (`2×4`) | `TP=2` | `MXFP8` / `MXFP4` | Linear `1×32` FP8 + MoE `1×32` FP4 (`pack=2`) | `sharded_p2p` | 2 | `40.69s` (`15.91s`) / **`7.31s`** (`6.14s`) | `0.003688` / `0.004785` (`overall=0.004281`; r1=`0.004107`, r2=`0.004281`) | ✅ PASS |
+| **Q7** | `EP=4, FSDP=8` (`ep_fsdp=2`, `2×4`) | `TP=2` | `MXFP8` / `MXFP4` | 2D `EP×FSDP2` MoE sharding (`1×32`) | `sharded_p2p` | 2 | `43.66s` (`17.25s`) / **`8.66s`** (`7.29s`) | `0.003546` / `0.004832` (`overall=0.004220`; r1=`0.004181`, r2=`0.004220`) | ✅ PASS |
+| **Q8** | `EP=4, HSDP 2×4` (`fsdp_size=4`, `2×4`) | `TP=2` | `MXFP8` / `MXFP4` | HSDP replica dedup (`contributes=False`) | `sharded_p2p` | 1 | `44.71s` (`18.63s`) | `0.003621` / `0.005031` (`overall=0.004326`) | ✅ PASS |
+| **Q9** | `EP=8, FSDP=8` (`2×4`) | `DP=4, TP=2, EP=8` | `MXFP8` / `MXFP4` | Rollout EP ownership filtering on `.weight_packed`/`.weight_scale` | `sharded_p2p` | 2 | `36.50s` (`13.23s`) / **`5.96s`** (`4.70s`) | `0.003706` / `0.004725` (`overall=0.004232`; r1=`0.004281`, r2=`0.004232`) | ✅ PASS |
+| **Q10** | `EP=8, FSDP=8` vs `fsdp_size=4` | `TP=2` | `FP8_BLOCK` / `FP8_BLOCK` | 2D `128×128` block (`compressed-tensors`) | `sharded_p2p` | 1 | *N/A* | *N/A* | ⚠️ Unsupported in `vllm-ascend` (`AscendCompressedTensorsConfig._detect_quant_type()` raises `NotImplementedError` on `128×128` `FP8_BLOCK`) |
+| **Q10a** | `EP=8, FSDP=8` (`2×4`) | `TP=2` | Native `fp8` `128×128` | 2D `128×128` FP32 (`quant_method=fp8`, `fp8_mode=native` baseline) | `naive` | 1 | `31.03s` | `0.001961` / `0.003104` (`overall=0.002596`) | ✅ PASS |
+| **Q10b** | `EP=8, FSDP=8` (`2×4`) | `TP=2` | Native `fp8` `128×128` | Stage-2 2-rank cross-boundary (`nr=64 < 128` on `(512, 2048)` dense weights) | `sharded_p2p` | 2 | `32.83s` (`12.92s`) / **`13.74s`** (`11.82s`) | `0.002041` / `0.003274` (`overall=0.002679`; r1=`0.002594`, r2=`0.002679`) | ✅ PASS |
+| **Q10c** | `EP=16, FSDP=16` (`4×4`) | `TP=2` | Native `fp8` `128×128` | Stage-2 4-rank cross-boundary (`nr=32 < 128`, `own_nb=0` on 3/4 ranks) | `sharded_p2p` | 2 | `41.71s` (`15.38s`) / **`18.71s`** (`13.48s`) | `0.002109` / `0.003079` (`overall=0.002565`; r1=`0.002580`, r2=`0.002565`) | ✅ PASS |
+| **Q10d** | `EP=8, HSDP 2×8` (`fsdp_size=8`, `4×4`) | `TP=2` | Native `fp8` `128×128` | Stage-2 2-rank cross-boundary (`nr=64`) + HSDP replica dedup (`contributes=False`) | `sharded_p2p` | 2 | `45.31s` (`21.52s`) / **`25.33s`** (`20.06s`) | `0.001943` / `0.003213` (`overall=0.002547`; r1=`0.002567`, r2=`0.002547`) | ✅ PASS |
 
-> **Notes on Q10a–Q10d (Stage-2 2D Cross-Rank Verification on Ascend 950PR)**: While `vllm-ascend` rejects `compressed-tensors` `FP8_BLOCK` (**Q10**), it natively supports HF `quant_method="fp8"` with `weight_block_size=[128, 128]`, `activation_scheme="dynamic"`, and `additional_config.fp8_mode="native"` (`AscendNativeFp8BlockLinearMethod` / `AscendNativeFp8BlockFusedMoEMethod`, running with `VLLM_RELOAD_MODE=layerwise` / `VERL_VLLM_USE_LOAD_PLAN=0` because `process_weights_after_loading()` deletes `weight_scale_inv` and registers transposed `weight_scale`). On `Qwen3.5-35B-A3B`, dense `self_attn.{k_proj,v_proj}` and `mlp.shared_expert.{gate_proj,up_proj}` have `full_shape=(512, 2048)`: `FSDP=8` (**Q10b**, **Q10d**) shards them to `nr=64` (every `128×128` block spans 2 ranks, `own_nb=0` on odd ranks) and `FSDP=16` (**Q10c**) shards them to `nr=32` (every `128×128` block spans 4 ranks, `own_nb=0` on 3/4 ranks). Across all three Stage-2 topologies and 2 refit rounds, `sharded_p2p` matches the `naive` baseline (**Q10a**, `overall=0.002796`) with `overall k3_kl = 0.002702–0.002806`.
+> **Notes on Phase 1B (`Q1a–Q10d`, Non-Eager + `QAT=ON` + `R3=ON`)**:
+> - **QAT accuracy impact**: Enabling VeOmni QAT cuts `BF16 / MXFP4` (`Q5a/Q5b`) `overall k3_kl` by ~6× (`~0.0062–0.0065` → `0.001026–0.001068`) and `MXFP8 / MXFP4` (`Q6a–Q9`) by ~2× (`~0.0083–0.0092` → `0.004220–0.004451`), matching `naive` baselines across every scheme.
+> - **Steady-state sync speedup**: Once Round 1 compiles and caches the `sharded_p2p` plan, Round 2 `update_weights()` drops to **`4.22s`** on BF16 (`3.06×` vs `naive 12.93s`), **`7.29s`** on `BF16/MXFP4` (`4.26×` vs `31.03s`), **`7.31s`** on `MXFP8/MXFP4` (`6.11×` vs `44.69s`), and **`5.96s`** under Rollout `EP=8` (`Q9`). (*`Q2b` Round 2 overlapped with concurrent wave traffic on the shared Host RoCE fabric.)
+> - **Stage-2 2D Cross-Rank (`Q10a–Q10d`)**: While `vllm-ascend` rejects `compressed-tensors` `FP8_BLOCK` (**Q10**), it natively supports HF `quant_method="fp8"` with `weight_block_size=[128, 128]`, `activation_scheme="dynamic"`, and `additional_config.fp8_mode="native"` (`VLLM_RELOAD_MODE=layerwise` / `VERL_VLLM_USE_LOAD_PLAN=0` on vLLM-Ascend 0.34 because `process_weights_after_loading()` deletes `weight_scale_inv` and registers transposed `weight_scale`). On `Qwen3.5-35B-A3B`, dense `self_attn.{k_proj,v_proj}` and `mlp.shared_expert.{gate_proj,up_proj}` have `full_shape=(512, 2048)`: `FSDP=8` (**Q10b**, **Q10d**) shards them to `nr=64` (every `128×128` block spans 2 ranks, `own_nb=0` on odd ranks) and `FSDP=16` (**Q10c**) shards them to `nr=32` (every `128×128` block spans 4 ranks, `own_nb=0` on 3/4 ranks). Across all three Stage-2 topologies and 2 refit rounds, `sharded_p2p` matches the `naive` baseline (**Q10a**, `overall=0.002596`) with `overall k3_kl = 0.002547–0.002679`.
 
-##### B. `DeepSeek/DeepSeek-V4.1-Flash` (8 nodes × Ascend 950DT)
+##### B. `DeepSeek/DeepSeek-V4.1-Flash` — Ascend 950 (`R3=ON`, `QAT=OFF` & Non-Eager `QAT=ON`)
 
-Native checkpoint quantization (`quant_method=fp8`, `weight_block_size=[32, 32]`, `scale_fmt=ue8m0`, `expert_dtype=fp4`): dense/shared linears use **2D `32×32` UE8M0 FP8**, routed experts use **`1×32` E8M0 FP4**, vision tower remains BF16, frozen quantized Engram skipped (reloaded on vLLM via shared host memory), FP32 suffixes preserved. Note that in VeOmni dense FSDP2 shards across `dp_shard_sp = fsdp_size * cp_size`, and `gcd` of all `32×32` dense row dimensions (`512, 1280, 2304, 4096, 5120, 8192, 32768`) is `256 = 8 × 32`, so `dp_shard_sp=8` (`fsdp_size=4, CP=2, EP=8, EMB=8`) is 100% Stage-1 `32×32` aligned on every rank, whereas larger `dp_shard_sp=64` (`fsdp_size=-1, CP=2`) shards `wq_a (1280, 5120)` to `nr=20` and uses the Stage-2 cross-rank boundary `amax` reduction (verified on `Qwen3.5` Q10b–Q10d above).
+Native checkpoint quantization (`quant_method=fp8`, `weight_block_size=[32, 32]`, `scale_fmt=ue8m0`, `expert_dtype=fp4`): dense/shared linears use **2D `32×32` UE8M0 FP8**, routed experts use **`1×32` E8M0 FP4**, vision tower remains BF16, frozen quantized Engram skipped (reloaded on vLLM via shared host memory), FP32 suffixes preserved. Note that in VeOmni dense FSDP2 shards across `dp_shard_sp = fsdp_size * cp_size`, and `gcd` of all `32×32` dense row dimensions (`512, 1280, 2304, 4096, 5120, 8192, 32768`) is `256 = 8 × 32`, so `dp_shard_sp=8` (`fsdp_size=4, CP=2, EP=8, EMB=8`) is 100% Stage-1 `32×32` aligned on every rank, whereas `dp_shard_sp=64` (`fsdp_size=-1, CP=2`) shards `wq_a (1280, 5120)` to `nr=20` and exercises Stage-2 cross-rank boundary `amax` reduction across all 64 ranks.
 
-| ID | VeOmni Parallelism | vLLM Rollout | Quant Scheme | Sync Backend | Refit Rounds | `k3_kl` (`text` / `mm`) | Status |
-|---|---|---|---|---|---|---|---|
-| **D1** | `EP=16, CP=2, EMB=64, dp_shard_sp=64` (8×8=64 NPUs) | `DP=8, TP=1, EP=8` | Native `32×32` FP8 + `1×32` FP4 | `naive` | 1 | `0.007448` / `0.008225` (`overall=0.007922`) | ✅ PASS |
-| **D2** | `EP=8, CP=2, EMB=8, fsdp_size=4` (`dp_shard_sp=8`, `HSDP 4×4`, 8×4=32 NPUs) | `DP=4, TP=1, EP=4` (512 MiB P2P bucket) | Native `32×32` FP8 + `1×32` FP4 (Stage-1 aligned) | `sharded_p2p` | 1 | `0.006738` / `0.008212` (`overall=0.007668`) | ✅ PASS |
+| ID | Topology & Mode | VeOmni Parallelism | vLLM Rollout | Quant Scheme | Sync Backend | Refit Rounds | Sync Time (`r1` / `r2`) | `k3_kl` (`text` / `mm`) | Status |
+|---|---|---|---|---|---|---|---|---|---|
+| **D1** | 8×8 (64 NPUs), `QAT=OFF` | `EP=16, CP=2, EMB=64, dp_shard_sp=64` | `DP=8, TP=1, EP=8` | Native `32×32` FP8 + `1×32` FP4 | `naive` | 1 | — | `0.007448` / `0.008225` (`overall=0.007922`) | ✅ PASS |
+| **D2** | 8×4 (32 NPUs), `QAT=OFF` | `EP=8, CP=2, EMB=8, fsdp_size=4` (`dp_shard_sp=8`, `HSDP 4×4`) | `DP=4, TP=1, EP=4` (`512 MiB` bucket) | Native `32×32` FP8 + `1×32` FP4 (Stage-1 aligned) | `sharded_p2p` | 1 | — | `0.006738` / `0.008212` (`overall=0.007668`) | ✅ PASS |
+| **D2-QAT** | 16×4 (64 NPUs), Non-Eager + `QAT=ON` + `R3=ON` | `EP=16, CP=2, EMB=64, dp_shard_sp=64` + FSDP2 CPUOffload | `DP=8, TP=1, EP=8` (`512 MiB`, `VLLM_RELOAD_MODE=direct`, `FULL_DECODE_ONLY`, `layout_mode=raw`) | Native `32×32` FP8 (Stage-2 cross-rank) + `1×32` FP4 | `sharded_p2p` | 2 | `332.17s` (`65.43s`) / **`60.43s`** (`53.00s`) | r1: `0.009133` / `0.009609` (`overall=0.009427`)<br>r2: `0.008197` / `0.011589` (`overall=0.010300`) | ✅ PASS |
+| **D1-QAT** | 16×4 (64 NPUs), Non-Eager + `QAT=ON` + `R3=ON` | `EP=16, CP=2, EMB=64, dp_shard_sp=64` + FSDP2 CPUOffload | `DP=8, TP=1, EP=8` (`VLLM_RELOAD_MODE=direct`, `FULL_DECODE_ONLY`) | Native `32×32` FP8 + `1×32` FP4 | `naive` | 1 | *TBD* | *TBD* | ⏳ PENDING |
 
-> **Notes on D2 topology**: On 8×8=64 NPUs with `EP=8` and FP32 master weights (`mixed_precision=true`), 8 ranks/node × 48 FP32 experts exceeds the `2.2 TiB` host RAM budget, whereas 8×4=32 NPUs (`HSDP 4×4`, single-node `DP=4, EP=4` rollout replicas) fits comfortably (`~1.3 TiB / 2.2 TiB` host RAM, `78.6 GiB / 91.8 GiB` NPU HBM with `update_weights_bucket_megabytes=512`). Note also that `DP=4, EP=4` leaves tight HBM headroom for a second `wake_up(tags=["weights"])` because `HixlEngine` retains persistent staging buffers across rounds (`ephemeral_buffers=True` ignored), so 2-round reuse is verified on Q1b/Q2b/Q5b/Q6b/Q7/Q9 while D2 verifies full 1-round end-to-end 552B cross-node HIXL + same-NPU IPC parity against D1 (`overall k3_kl`: `0.007668` vs `0.007922`, `mm`: `0.008212` vs `0.008225`).
+> **Notes on `D2-QAT` (64-NPU 16×4, `vllm 0.34.0` + `VLLM_RELOAD_MODE=direct`)**:
+> - **2-round zero-leak verification**: Across all 64 NPUs with non-eager VeOmni (`flash_attention_2`, `cann` DSA/RoPE, `tilelang` MHC/Engram/Router, `torch_npu` RMSNorm, QAT ON, R3 ON, FSDP2 `CPUOffloadPolicy`) and non-eager vLLM-Ascend (`enforce_eager=false`, `FULL_DECODE_ONLY` ACLGraph, `732` tensors viewed back in-place per worker), both refit rounds complete with **0 OOM / 0 errors** and **`0.00 GiB` vLLM memory leak** (`Sleep mode (level=2)` frees `73.12 GiB` at init → `73.20 GiB` post-Round 1 → `73.20 GiB` post-Round 2).
+> - **Direct scatter & steady-state speedup**: Enabling `PlanLoadsSource` direct scatter (`99.92%` hit rate per worker: `12,701` direct tensors / `44,704.8 MiB`, `339` fallback / `36.4 MiB`, `80,640` unowned experts skipped, `0s` re-trace on Round 2 via `PlanLoadsSource.is_valid()`) plus automatic `layout_mode="raw"` for rollout `TP=1` cuts steady-state Round 2 wall-clock `update_weights()` by **25.9%** (`81.52s` → **`60.43s`**), pure `sharded_p2p` `sync_s` by **26.5%** (`72.10s` → **`53.00s`**), and receiver `wait_s` by **32.0%** (`58.70s` → **`39.89s`**) across 9 windows over Host RoCE, with `ppl_ratio = 1.0101` (r1) / `1.0154` (r2) and `pearson_corr = 0.9880` (r1) / `0.9881` (r2).
+> - **Notes on earlier `D2` (`QAT=OFF`, 8×4=32 NPUs)**: With `EP=8` and FP32 master weights (`mixed_precision=true`), packing 8 ranks/node × 48 FP32 experts exceeds the per-node host RAM budget, whereas 8×4=32 NPUs (`HSDP 4×4`, single-node `DP=4, EP=4` rollout replicas) fits comfortably within host RAM and NPU HBM and verifies 1-round end-to-end 552B cross-node HIXL + same-NPU IPC parity against D1 (`overall k3_kl`: `0.007668` vs `0.007922`, `mm`: `0.008212` vs `0.008225`).
 
-##### C. Hardware Bugs Found & Fixed During Ascend 950DT Verification
+##### C. Hardware Bugs Found & Fixed During Ascend 950 Verification
 
 1. **IPv6 node IP propagation to non-Ray spawned vLLM workers** (`verl/workers/rollout/vllm/vllm_async_server.py`, `verl/plugin/platform/p2p/backends/hixl.py`, `verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py`): propagate `ray.util.get_node_ip_address()` via `VERL_ZMQ_IP` / `VERL_P2P_HOST` and reuse `net_utils.is_valid_ipv6_address` / `get_free_port` instead of socket probing.
 2. **vLLM-Ascend `W4A8_MXFP` unpacked `w13_weight`/`w2_weight` naming for `compressed-tensors` MXFP4** (`verl/workers/rollout/vllm/patch/npu_patch.py`, `verl/workers/rollout/vllm/utils/vllm_utils.py`): rewrite `*.weight_packed` → `*.weight` when the target NPU model exposes unpacked fused MoE parameter names.
 3. **DeepSeek-V4.1 vision tower falsely matched by FP8 dense suffixes** (`verl/workers/qat/compressed_tensors.py`): `vision.blocks.{0..31}.attn.wo.weight` matched `.attn.wo.weight` and emitted spurious `.scale` tensors; skip `vision.`/`visual.` prefixes in `Fp8ConfigWeightQuantizer.recipe_for_shard()` for `deepseek_v4`.
+4. **Adaptive Host RoCE NIC affinity, native backend, and intra-node UB IPC routing** (`verl/plugin/platform/p2p/utils.py`, `verl/plugin/platform/p2p/backends/hixl.py`): detect non-SuperPod nodes via `ACL_DEV_ATTR_SUPER_POD_ID` (with `VERL_P2P_HIXL_ROCE_IP=auto` override for multi-SuperPod clusters), parse `npu-smi info -t topo` with PCIe BDF tie-breaking for NIC affinity (supporting RDMA device names, multi-netdev listings, and IPv4/IPv6-only RoCE fabrics), auto-enable CANN >= 9.3 native `HostRoceChannel`, enable same-NPU IPC regardless of Host RoCE mode, and route intra-node UB-domain peers (`UB` / `UB_SW*`) over `torch_npu` IPC.
+5. **Zero-copy DLPack `FRACTAL_NZ` → ND aliasing & in-place buffer preservation for `VLLM_RELOAD_MODE=direct`** (`verl/workers/rollout/vllm/patch/npu_patch.py`): alias `FRACTAL_NZ` `CaMemAllocator` MoE / `DeepseekV41Indexer` buffers as ND in-place via DLPack (`0 GiB` extra HBM instead of `~32 GiB` across 40 MoE layers), skip reallocating already-ND scales (`~2 GiB` saved), copy freshly allocated `AscendW8A8MXFP8DSDynamicLinearMethod` (`weight_scale`/`wo_a`/`wo_b`, eliminating `~3.95 GiB` non-`CaMemAllocator` leak) and `DeepseekV41Indexer` (`wq_b`/`weights_proj`) tensors back into the original ACLGraph buffers in-place, handle `uint8 ↔ float8_e8m0fnu` direct loaders, and call `torch.npu.empty_cache()` after reload.
+6. **FSDP2 `CPUOffloadPolicy` recursive submodule `reshard()` + cache flush** (`verl/workers/engine/veomni/transformer_impl.py`): `FSDPModule.reshard()` is non-recursive, so `VeOmniEngine.to("cpu")` explicitly reshards all FSDP2 submodules and runs `aggressive_empty_cache(force_sync=True)` when `_uses_fsdp2_cpu_offload_policy` is enabled, reclaiming `~18–25 GiB` HBM before colocated vLLM wakes up.
+7. **Zero-copy same-width `Tensor.view(dtype)` under `mindspeed.megatron_adaptor`** (`verl/workers/engine/__init__.py`, `verl/workers/rollout/vllm/patch/npu_patch.py`): bypass `ensure_contiguous_wrapper`'s `.contiguous()` copy for same-element-size dtype views (e.g. vLLM-Ascend `write_attention_cache` calling `cache.view(torch.float8_e4m3fn)` on a `4+ GiB` non-contiguous KV slice) and for `torch.Tensor` subclasses (`TraceTensor`), preventing both `4+ GiB` temporary HBM OOM and dropped in-place KV writes.
+8. **`PlanLoadsSource` direct scatter on NPU (`vLLM >= 0.34.0 + VLLM_RELOAD_MODE=direct`) & `TP=1` raw slab layout** (`verl/workers/rollout/vllm/patch/npu_patch.py`, `verl/workers/rollout/vllm/vllm_async_server.py`, `verl/checkpoint_engine/sharded_p2p/transport.py`, `verl/checkpoint_engine/base.py`, `verl/workers/rollout/replica.py`): sync wrapped and unwrapped `torch.Tensor.view` into `vllm.model_executor.model_loader.reload.trace.VIEW_OPS`, preserve `_ckpt` metadata on zero-copy DLPack MXFP4 aliases, skip E8M0→FP32 decoding for unowned meta experts during tracing, handle `uint8 ↔ float8_e8m0fnu` byte copies via `_as_uint8_view`, default NPU rollouts to `VLLM_RELOAD_MODE=direct` while removing legacy layerwise-only NPU patches, and auto-select `layout_mode="raw"` when rollout `TP == 1`.
 
 #### 5.6 NVIDIA GPU Megatron Verification Plan & Results (`R3=ON`, `QAT=OFF`)
 

@@ -666,7 +666,10 @@ def _load_hixl_backend(monkeypatch, *, support_cs: bool = True):
     sys.modules.pop("verl.plugin.platform.p2p.backends.hixl", None)
     P2PBackendRegistry._by_name.pop("hixl", None)
     P2PBackendRegistry._import_errors.pop("hixl", None)
-    return fake, importlib.import_module("verl.plugin.platform.p2p.backends.hixl").HixlEngine
+    mod = importlib.import_module("verl.plugin.platform.p2p.backends.hixl")
+    # Isolate CPU unit tests from live Ascend 950 hardware probing when run on an NPU host.
+    monkeypatch.setattr(mod, "_npu_super_pod_id", lambda: None)
+    return fake, mod.HixlEngine
 
 
 @pytest.fixture
@@ -1193,27 +1196,27 @@ def test_rdma_device_ipv4_and_npu_roce_affinity(tmp_path, monkeypatch):
 
     zero = "0000:0000:0000:0000:0000:0000:0000:0000"
     fe80 = "fe80:0000:0000:0000:0a00:27ff:fe4e:66a1"
-    # 28.42.1.1..4 and 9.53.39.1 as IPv4-mapped IPv6 GIDs.
+    # 198.51.100.1..4 and 192.0.2.1 as IPv4-mapped IPv6 GIDs (RFC 5737 documentation ranges).
     ib_root = _fake_sysfs(
         tmp_path / "ib",
         {
-            "mlx5_0": [zero, fe80, "0000:0000:0000:0000:0000:ffff:0935:2701"],
-            "xscale_1": [zero, fe80, "0000:0000:0000:0000:0000:ffff:1c2a:0101"],
-            "xscale_2": [zero, fe80, "0000:0000:0000:0000:0000:ffff:1c2a:0102"],
-            "xscale_3": [zero, fe80, "0000:0000:0000:0000:0000:ffff:1c2a:0103"],
-            "xscale_4": [zero, fe80, "0000:0000:0000:0000:0000:ffff:1c2a:0104"],
+            "mlx5_0": [zero, fe80, "0000:0000:0000:0000:0000:ffff:c000:0201"],
+            "roce_1": [zero, fe80, "0000:0000:0000:0000:0000:ffff:c633:6401"],
+            "roce_2": [zero, fe80, "0000:0000:0000:0000:0000:ffff:c633:6402"],
+            "roce_3": [zero, fe80, "0000:0000:0000:0000:0000:ffff:c633:6403"],
+            "roce_4": [zero, fe80, "0000:0000:0000:0000:0000:ffff:c633:6404"],
             "unconfigured_0": [zero, fe80],
         },
     )
     (Path(ib_root) / "mlx5_0" / "ports" / "1" / "rate").write_text("200 Gb/sec (2X HDR)\n")
     for i in range(1, 5):
-        (Path(ib_root) / f"xscale_{i}" / "ports" / "1" / "rate").write_text("400 Gb/sec (4X NDR)\n")
+        (Path(ib_root) / f"roce_{i}" / "ports" / "1" / "rate").write_text("400 Gb/sec (4X NDR)\n")
 
-    assert rdma_device_ipv4("mlx5_0:1", root=ib_root) == "9.53.39.1"
-    assert rdma_device_ipv4("xscale_2", root=ib_root) == "28.42.1.2"
+    assert rdma_device_ipv4("mlx5_0:1", root=ib_root) == "192.0.2.1"
+    assert rdma_device_ipv4("roce_2", root=ib_root) == "198.51.100.2"
     assert rdma_device_ipv4("unconfigured_0:1", root=ib_root) is None
 
-    # Build a 4-switch PCIe topology mirroring 950PR Atlas 350 (NPU 0-3 -> xscale_1, ..., 12-15 -> xscale_4).
+    # Build a 4-switch PCIe topology (4 NPUs + 1 high-rate NIC per switch: NPU 0-3 -> roce_1, ..., 12-15 -> roce_4).
     pci_root = tmp_path / "pci"
     pci_root.mkdir()
     sys_dev = tmp_path / "devices"
@@ -1230,7 +1233,7 @@ def test_rdma_device_ipv4_and_npu_roce_affinity(tmp_path, monkeypatch):
         nic_dir = sw_dir / f"0000:{bus_base + 1:02x}:00.0"
         nic_dir.mkdir(parents=True)
         (nic_dir / "numa_node").write_text(f"{numa}\n")
-        (Path(ib_root) / f"xscale_{sw_idx + 1}" / "device").symlink_to(nic_dir)
+        (Path(ib_root) / f"roce_{sw_idx + 1}" / "device").symlink_to(nic_dir)
         for slot in range(4):
             bdf = f"0000:{bus_base + 2 + slot:02x}:00.0"
             ndir = sw_dir / bdf
@@ -1247,9 +1250,9 @@ def test_rdma_device_ipv4_and_npu_roce_affinity(tmp_path, monkeypatch):
     for env_key in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES", "LOCAL_RANK"):
         monkeypatch.delenv(env_key, raising=False)
 
-    # PCIe topology maps every NPU in group g to xscale_{g+1} (400GbE), ignoring mlx5_0 (200GbE).
+    # PCIe topology maps every NPU in group g to roce_{g+1} (400GbE), ignoring mlx5_0 (200GbE).
     for npu_idx, bdf in enumerate(npu_bdfs):
-        expected_ip = f"28.42.1.{npu_idx // 4 + 1}"
+        expected_ip = f"198.51.100.{npu_idx // 4 + 1}"
         assert (
             resolve_npu_roce_ip(device_id=npu_idx, root=ib_root, pci_root=str(pci_root), npu_pci_bdf=bdf) == expected_ip
         )
@@ -1259,14 +1262,14 @@ def test_rdma_device_ipv4_and_npu_roce_affinity(tmp_path, monkeypatch):
         resolve_npu_roce_ip(device_id=i, root=ib_root, pci_root=str(tmp_path / "no_pci"), npu_pci_bdf="")
         for i in range(4)
     ]
-    assert ips_no_bdf == ["28.42.1.1", "28.42.1.2", "28.42.1.3", "28.42.1.4"]
+    assert ips_no_bdf == ["198.51.100.1", "198.51.100.2", "198.51.100.3", "198.51.100.4"]
 
     # Explicit nic_topo.json follows HIXL's contract (keyed by user_device_id).
     topo_file = tmp_path / "nic_topo.json"
-    topo_file.write_text(
-        json.dumps({"npu:0": [["xscale_4"], []], "npu:3": [["xscale_1"], []], "npu:7": [["xscale_2"], []]})
+    topo_file.write_text(json.dumps({"npu:0": [["roce_4"], []], "npu:3": [["roce_1"], []], "npu:7": [["roce_2"], []]}))
+    assert (
+        resolve_npu_roce_ip(device_id=0, root=ib_root, nic_topo_path=str(topo_file), npu_pci_bdf="") == "198.51.100.4"
     )
-    assert resolve_npu_roce_ip(device_id=0, root=ib_root, nic_topo_path=str(topo_file), npu_pci_bdf="") == "28.42.1.4"
 
     # NPU physical/logic resolution uses CANN ACL APIs (not ASCEND_RT_VISIBLE_DEVICES).
     fake_npu = SimpleNamespace(is_available=lambda: True, current_device=lambda: 0)
@@ -1276,32 +1279,33 @@ def test_rdma_device_ipv4_and_npu_roce_affinity(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCAL_RANK", "2")
 
     # CANN >= 9.2: aclrtGetPhyDevIdByUserDevId resolves user_id=0 -> phy_id=7 directly.
-    # Rate-only fallback indexes by ACL phy_id=7 (7 % 4 == 3 -> xscale_4).
+    # Rate-only fallback indexes by ACL phy_id=7 (7 % 4 == 3 -> roce_4).
     monkeypatch.setattr(
         p2p_utils,
         "_load_libascendcl",
         lambda: _fake_acl_lib(phy_by_user={0: 7}, logic_by_user={0: 3}, phy_by_logic={3: 7}),
     )
-    assert resolve_npu_roce_ip(root=ib_root, pci_root=str(tmp_path / "no_pci"), npu_pci_bdf="") == "28.42.1.4"
+    assert resolve_npu_roce_ip(root=ib_root, pci_root=str(tmp_path / "no_pci"), npu_pci_bdf="") == "198.51.100.4"
     # Even when ACL maps user_id=0 -> phy_id=7, nic_topo.json still honors HIXL's npu:<user_id> key.
-    assert resolve_npu_roce_ip(root=ib_root, nic_topo_path=str(topo_file), npu_pci_bdf="") == "28.42.1.4"
+    assert resolve_npu_roce_ip(root=ib_root, nic_topo_path=str(topo_file), npu_pci_bdf="") == "198.51.100.4"
 
     # CANN < 9.2 (no aclrtGetPhyDevIdByUserDevId): falls back to LogicDevId + PhyDevIdByLogicDevId.
     monkeypatch.setattr(
         p2p_utils, "_load_libascendcl", lambda: _fake_acl_lib(logic_by_user={0: 3}, phy_by_logic={3: 7})
     )
-    assert resolve_npu_roce_ip(root=ib_root, pci_root=str(tmp_path / "no_pci"), npu_pci_bdf="") == "28.42.1.4"
+    assert resolve_npu_roce_ip(root=ib_root, pci_root=str(tmp_path / "no_pci"), npu_pci_bdf="") == "198.51.100.4"
 
     # When both direct physical lookup and user->logic lookup fail, do NOT pass user_id=0 as logic_id=0.
     monkeypatch.setattr(p2p_utils, "_load_libascendcl", lambda: _fake_acl_lib(phy_by_logic={0: 7}))
     assert p2p_utils._acl_resolve_npu_ids(0) == (None, None)
-    assert resolve_npu_roce_ip(root=ib_root, pci_root=str(tmp_path / "no_pci"), npu_pci_bdf="") == "28.42.1.1"
+    assert resolve_npu_roce_ip(root=ib_root, pci_root=str(tmp_path / "no_pci"), npu_pci_bdf="") == "198.51.100.1"
 
     # Without libascendcl.so, ASCEND_RT_VISIBLE_DEVICES is NOT consulted.
     monkeypatch.setattr(p2p_utils, "_load_libascendcl", lambda: None)
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "7")
     assert (
-        resolve_npu_roce_ip(device_id=0, root=ib_root, pci_root=str(tmp_path / "no_pci"), npu_pci_bdf="") == "28.42.1.1"
+        resolve_npu_roce_ip(device_id=0, root=ib_root, pci_root=str(tmp_path / "no_pci"), npu_pci_bdf="")
+        == "198.51.100.1"
     )
 
 
@@ -1316,7 +1320,7 @@ def test_npu_unresolved_physical_id_never_queries_another_chips_bdf(tmp_path, mo
     monkeypatch.setattr(p2p_utils.subprocess, "run", board_query)
     root = _fake_sysfs(
         tmp_path / "ib",
-        {f"nic{i}": [f"0000:0000:0000:0000:0000:ffff:1c2a:010{i + 1}"] for i in range(2)},
+        {f"nic{i}": [f"0000:0000:0000:0000:0000:ffff:c633:640{i + 1}"] for i in range(2)},
     )
     topo = tmp_path / "nic_topo.json"
     topo.write_text(json.dumps({"npu:0": [["nic1"], []]}))
@@ -1325,8 +1329,8 @@ def test_npu_unresolved_physical_id_never_queries_another_chips_bdf(tmp_path, mo
         for logic_id in (None, 3):
             monkeypatch.setattr(p2p_utils, "_acl_resolve_npu_ids", lambda _, lid=logic_id: (None, lid))
             assert p2p_utils._resolve_npu_device_ids(0) == (None, 0, logic_id)
-            assert resolve_npu_roce_ip(device_id=0, root=root) == "28.42.1.1"
-        assert resolve_npu_roce_ip(device_id=0, root=root, nic_topo_path=str(topo)) == "28.42.1.2"
+            assert resolve_npu_roce_ip(device_id=0, root=root) == "198.51.100.1"
+        assert resolve_npu_roce_ip(device_id=0, root=root, nic_topo_path=str(topo)) == "198.51.100.2"
         board_query.assert_not_called()
     finally:
         p2p_utils._npu_pci_bdf_for_id.cache_clear()
@@ -1372,15 +1376,15 @@ def test_hixl_env_options_and_precedence(hixl_env, monkeypatch, tmp_path):
     monkeypatch.delenv("ASCEND_LOCAL_COMM_RES")
     monkeypatch.delenv("ASCEND_GLOBAL_RESOURCE_CONFIG")
     monkeypatch.delenv("VERL_P2P_HIXL_NIC_TOPO_PATH")
-    monkeypatch.setenv("VERL_P2P_HIXL_ROCE_IP", "28.42.1.9")
+    monkeypatch.setenv("VERL_P2P_HIXL_ROCE_IP", "198.51.100.9")
     monkeypatch.setenv("VERL_P2P_HIXL_NET_INSTANCE_ID", "pod_a")
-    eng_roce = HixlEngine(role="initiator", host="9.53.39.1")
+    eng_roce = HixlEngine(role="initiator", host="192.0.2.1")
     try:
         lcr = json.loads(eng_roce.engine.options["LocalCommRes"])
         assert lcr == {
             "version": "1.3",
             "net_instance_id": "pod_a",
-            "endpoint_list": [{"protocol": "roce", "comm_id": "28.42.1.9", "placement": "host"}],
+            "endpoint_list": [{"protocol": "roce", "comm_id": "198.51.100.9", "placement": "host"}],
         }
         assert eng_roce._host_roce_only is True
     finally:
@@ -1395,7 +1399,7 @@ def test_hixl_auto_fallback_to_host_roce_on_param_invalid(hixl_env, monkeypatch)
     for key in _HIXL_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
 
-    # Simulate Ascend 950PR mainboard_id=0x6c: bare {"version":"1.3"} fails with PARAM_INVALID (103900),
+    # Simulate a non-SuperPod Ascend 950 server where bare {"version":"1.3"} fails with PARAM_INVALID (103900),
     # while explicit Host RoCE endpoint_list succeeds.
     orig_init = fake.Hixl.initialize
     seen_opts: list[dict[str, str]] = []
@@ -1413,20 +1417,20 @@ def test_hixl_auto_fallback_to_host_roce_on_param_invalid(hixl_env, monkeypatch)
     picked_ports = iter([41001, 41002])
     monkeypatch.setattr(fake.Hixl, "initialize", _reject_bare_v13)
     monkeypatch.setattr(hixl_mod, "_pick_free_port", lambda host: next(picked_ports))
-    monkeypatch.setattr(hixl_mod, "_select_npu_roce_nic_and_ip", lambda: ("xscale_2:1", "28.42.1.2"))
+    monkeypatch.setattr(hixl_mod, "_select_npu_roce_nic_and_ip", lambda: ("roce_2:1", "198.51.100.2"))
 
-    eng = HixlEngine(role="target", device="npu", host="9.53.39.1")
+    eng = HixlEngine(role="target", device="npu", host="192.0.2.1")
     try:
         assert len(seen_opts) == 2
-        assert seen_endpoints == ["9.53.39.1:41001", "9.53.39.1:41002"]
+        assert seen_endpoints == ["192.0.2.1:41001", "192.0.2.1:41002"]
         assert eng.port == 41002
-        assert eng.endpoint == "9.53.39.1:41002"
+        assert eng.endpoint == "192.0.2.1:41002"
         assert seen_opts[0]["LocalCommRes"] == '{"version":"1.3"}'
         lcr = json.loads(seen_opts[1]["LocalCommRes"])
         assert lcr == {
             "version": "1.3",
             "net_instance_id": "cluster_0",
-            "endpoint_list": [{"protocol": "roce", "comm_id": "28.42.1.2", "placement": "host"}],
+            "endpoint_list": [{"protocol": "roce", "comm_id": "198.51.100.2", "placement": "host"}],
         }
         assert eng._host_roce_only is True
 
@@ -1447,7 +1451,7 @@ def test_hixl_auto_fallback_to_host_roce_on_param_invalid(hixl_env, monkeypatch)
     # Explicit user LocalCommRes must NOT silently fall back when initialize fails.
     seen_opts.clear()
     with pytest.raises(RuntimeError, match="HIXL initialize"):
-        HixlEngine(role="initiator", host="9.53.39.1", hixl_options={"LocalCommRes": {"version": "1.3"}})
+        HixlEngine(role="initiator", host="192.0.2.1", hixl_options={"LocalCommRes": {"version": "1.3"}})
     assert len(seen_opts) == 1
 
 
@@ -1514,7 +1518,7 @@ def test_hixl_isolated_visible_devices_keeps_acl_logical_and_selects_physical_ni
 
     ib_root = _fake_sysfs(
         tmp_path / "ib",
-        {f"xscale_{i}": [f"0000:0000:0000:0000:0000:ffff:1c2a:010{i + 1}"] for i in range(5)},
+        {f"roce_{i}": [f"0000:0000:0000:0000:0000:ffff:c633:640{i + 1}"] for i in range(5)},
     )
     monkeypatch.setattr(p2p_utils, "_load_libascendcl", lambda: _fake_acl_lib(phy_by_user={0: 4}))
 
@@ -1551,12 +1555,12 @@ def test_hixl_isolated_visible_devices_keeps_acl_logical_and_selects_physical_ni
         else orig_init(self, eid, opts),
     )
 
-    eng = HixlEngine(role="initiator", device="npu", host="9.53.39.1")
+    eng = HixlEngine(role="initiator", device="npu", host="192.0.2.1")
     try:
         assert eng._acl_device == 0
         assert created_devices == ["npu:0"]
         assert json.loads(eng.engine.options["LocalCommRes"])["endpoint_list"] == [
-            {"protocol": "roce", "comm_id": "28.42.1.5", "placement": "host"}
+            {"protocol": "roce", "comm_id": "198.51.100.5", "placement": "host"}
         ]
     finally:
         eng.close()
@@ -1567,7 +1571,7 @@ def test_hixl_auto_port_retries_on_503900_port_conflict(hixl_env, monkeypatch):
     fake, HixlEngine = hixl_env
     hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
     monkeypatch.setattr(hixl_mod.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(hixl_mod, "_select_npu_roce_nic_and_ip", lambda: ("xscale_0", "28.42.1.5"))
+    monkeypatch.setattr(hixl_mod, "_select_npu_roce_nic_and_ip", lambda: ("roce_0", "198.51.100.5"))
     orig_init = fake.Hixl.initialize
 
     def _init_with(ports, fail_pred, **kw):
@@ -1611,7 +1615,7 @@ def test_hixl_auto_port_retries_on_503900_port_conflict(hixl_env, monkeypatch):
     finally:
         eng.close()
 
-    # 4. CANN 9.2.1 Ascend 950DT returns 503900 on auto LocalCommRes -> exhaust retries then Host-RoCE fallback.
+    # 4. Missing UB fullmesh topology returns 503900 on auto LocalCommRes -> exhaust retries then Host-RoCE fallback.
     seen, eng = _init_with(
         range(44001, 44007),
         lambda _s, o: 503900 if "endpoint_list" not in o.get("LocalCommRes", "") else None,
@@ -2010,14 +2014,262 @@ def test_hixl_default_host_uses_ray_and_env_ip(hixl_env, monkeypatch):
     monkeypatch.setattr(ray, "is_initialized", lambda: False)
     assert hixl_mod._default_host() == "127.0.0.1"
 
-    monkeypatch.setenv("VERL_ZMQ_IP", "[fdbd:dc61:23:1::42]")
-    assert hixl_mod._default_host() == "fdbd:dc61:23:1::42"
+    monkeypatch.setenv("VERL_ZMQ_IP", "[fd00:db8:1::42]")
+    assert hixl_mod._default_host() == "fd00:db8:1::42"
 
     monkeypatch.setattr(ray, "is_initialized", lambda: True)
-    monkeypatch.setattr(ray.util, "get_node_ip_address", lambda: "[fdbd:dc61:23:1::77]")
-    assert hixl_mod._default_host() == "fdbd:dc61:23:1::77"
-    assert hixl_mod._format_endpoint("fdbd:dc61:23:1::77", 12345) == "[fdbd:dc61:23:1::77]:12345"
-    assert hixl_mod._format_endpoint("10.10.0.2", 12345) == "10.10.0.2:12345"
+    monkeypatch.setattr(ray.util, "get_node_ip_address", lambda: "[fd00:db8:1::77]")
+    assert hixl_mod._default_host() == "fd00:db8:1::77"
+    assert hixl_mod._format_endpoint("fd00:db8:1::77", 12345) == "[fd00:db8:1::77]:12345"
+    assert hixl_mod._format_endpoint("192.0.2.2", 12345) == "192.0.2.2:12345"
 
-    monkeypatch.setenv("VERL_P2P_HOST", "[fdbd:dc61:23:1::99]")
-    assert hixl_mod._default_host() == "fdbd:dc61:23:1::99"
+    monkeypatch.setenv("VERL_P2P_HOST", "[fd00:db8:1::99]")
+    assert hixl_mod._default_host() == "fd00:db8:1::99"
+
+
+def test_hixl_warmup_peers_skips_same_npu_ipc(hixl_env, monkeypatch):
+    """warmup_peers() must skip same-physical-NPU IPC peers (0 connect calls) while warming cross-NPU peers."""
+    _fake, HixlEngine = hixl_env
+    hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
+    _install_fake_npu_ipc(monkeypatch, hixl_mod)
+
+    same_npu_target = _make_ipc_engine(HixlEngine, "target", node="node-a", pid=2001, phy={0: 3})
+    other_npu_target = _make_ipc_engine(HixlEngine, "target", node="node-a", pid=2002, phy={0: 5})
+    initiator = _make_ipc_engine(HixlEngine, "initiator", node="node-a", pid=2000, phy={0: 3})
+    try:
+        m_same = _register_device(same_npu_target, torch.zeros((64,), dtype=torch.uint8), dev_id=0)
+        m_other = _register_device(other_npu_target, torch.zeros((64,), dtype=torch.uint8), dev_id=0)
+        _register_device(initiator, torch.zeros((64,), dtype=torch.uint8), dev_id=0)
+
+        initiator.add_peer(same_npu_target.connect_info())
+        initiator.add_peer(other_npu_target.connect_info())
+
+        connected_peers: list[str] = []
+        orig_connect = initiator.engine.connect
+
+        def _spy_connect(peer, *args, **kwargs):
+            connected_peers.append(peer)
+            return orig_connect(peer, *args, **kwargs)
+
+        initiator.engine.connect = _spy_connect
+        initiator.warmup_peers([m_same.remote_region, m_other.remote_region])
+
+        assert m_same.remote_region.peer not in connected_peers
+        assert connected_peers == [m_other.remote_region.peer]
+    finally:
+        initiator.close()
+        same_npu_target.close()
+        other_npu_target.close()
+
+
+def test_configure_ucx_respects_explicit_ucx_tls(monkeypatch):
+    """Explicit UCX_TLS must prevent configure_ucx() from binding UCX_NET_DEVICES to an RDMA NIC."""
+    import os
+
+    from verl.plugin.platform.p2p import utils as p2p_utils
+
+    monkeypatch.delenv("UCX_NET_DEVICES", raising=False)
+    monkeypatch.setenv("UCX_TLS", "tcp,sm,cuda_copy")
+    monkeypatch.setattr(p2p_utils, "select_rdma_device", lambda: "mlx5_0:1")
+
+    p2p_utils.configure_ucx()
+    assert "UCX_NET_DEVICES" not in os.environ
+    assert os.environ["UCX_TLS"] == "tcp,sm,cuda_copy"
+
+
+def test_hixl_native_host_roce_config_and_fallback(hixl_env, monkeypatch):
+    """Host-RoCE-only engines auto-inject native HostRoceChannel config and fall back cleanly on PARAM_INVALID."""
+    import json
+
+    fake, HixlEngine = hixl_env
+    hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
+    for key in _HIXL_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("HCCL_RDMA_TIMEOUT", raising=False)
+
+    host_roce_lcr = json.dumps(
+        {
+            "version": "1.3",
+            "net_instance_id": "cluster_0",
+            "endpoint_list": [{"protocol": "roce", "comm_id": "fd00:db8:1::1", "placement": "host"}],
+        },
+        separators=(",", ":"),
+    )
+
+    # 1) Auto-injection adds flat dotted keys while preserving existing GlobalResourceConfig fields.
+    eff, injected = hixl_mod._inject_native_host_roce_config(
+        {"LocalCommRes": host_roce_lcr, "GlobalResourceConfig": '{"nic_topo_path":"/tmp/topo.json"}'}
+    )
+    assert injected is True
+    grc = json.loads(eff["GlobalResourceConfig"])
+    assert grc == {
+        "nic_topo_path": "/tmp/topo.json",
+        "roce_config.hixl_backend": True,
+        "roce_config.timeout": hixl_mod._DEFAULT_HOST_ROCE_TIMEOUT,
+    }
+
+    # 1b) When HCCL_RDMA_TIMEOUT is set, do not inject roce_config.timeout so env takes effect.
+    monkeypatch.setenv("HCCL_RDMA_TIMEOUT", "17")
+    eff_env_to, injected_env_to = hixl_mod._inject_native_host_roce_config({"LocalCommRes": host_roce_lcr})
+    assert injected_env_to is True
+    assert json.loads(eff_env_to["GlobalResourceConfig"]) == {"roce_config.hixl_backend": True}
+    monkeypatch.delenv("HCCL_RDMA_TIMEOUT", raising=False)
+
+    # 2) Respects explicit user setting (flat or nested) in GlobalResourceConfig.
+    _, inj_flat = hixl_mod._inject_native_host_roce_config(
+        {"LocalCommRes": host_roce_lcr, "GlobalResourceConfig": '{"roce_config.hixl_backend":false}'}
+    )
+    assert inj_flat is False
+    _, inj_nested = hixl_mod._inject_native_host_roce_config(
+        {"LocalCommRes": host_roce_lcr, "GlobalResourceConfig": '{"roce_config":{"hixl_backend":false}}'}
+    )
+    assert inj_nested is False
+
+    # 3) Does not inject for non-Host-RoCE configs.
+    _, inj_bare = hixl_mod._inject_native_host_roce_config({"LocalCommRes": '{"version":"1.3"}'})
+    assert inj_bare is False
+
+    # 4) Older CANN returning PARAM_INVALID for roce_config.hixl_backend falls back to legacy GlobalResourceConfig.
+    orig_init = fake.Hixl.initialize
+    seen_grcs: list[str] = []
+
+    def _reject_native_grc(self, local_engine: str, options: dict[str, str] | None = None) -> int:
+        opts = dict(options or {})
+        grc_str = opts.get("GlobalResourceConfig", "")
+        seen_grcs.append(grc_str)
+        if "roce_config.hixl_backend" in grc_str:
+            return fake.PARAM_INVALID
+        return orig_init(self, local_engine, options)
+
+    monkeypatch.setattr(fake.Hixl, "initialize", _reject_native_grc)
+    eng = HixlEngine(
+        role="target",
+        host="127.0.0.1",
+        hixl_options={"LocalCommRes": host_roce_lcr},
+    )
+    try:
+        assert eng._host_roce_only is True
+        assert len(seen_grcs) == 2
+        assert "roce_config.hixl_backend" in seen_grcs[0]
+        assert seen_grcs[1] == ""
+    finally:
+        eng.close()
+
+
+def test_hixl_auto_selects_host_roce_on_non_superpod_only(hixl_env, monkeypatch):
+    """Non-SuperPod (super_pod_id=0xFFFFFFFF) auto-selects Host RoCE; SuperPod & A2/A3 stay on default HixlCS."""
+    import json
+
+    _fake, HixlEngine = hixl_env
+    hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
+    for key in _HIXL_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(hixl_mod, "_select_npu_roce_nic_and_ip", lambda **_kw: ("roce_0:1", "fd00:db8:1::1"))
+
+    # 1) Non-SuperPod server: super_pod_id == 0xFFFFFFFF -> Host RoCE auto-selected.
+    monkeypatch.setattr(hixl_mod, "_npu_super_pod_id", lambda: 0xFFFFFFFF)
+    opts, auto_lcr = hixl_mod._prepare_hixl_options(None, comm_mode="auto")
+    assert auto_lcr is False
+    lcr = json.loads(opts["LocalCommRes"])
+    assert lcr["endpoint_list"] == [{"protocol": "roce", "comm_id": "fd00:db8:1::1", "placement": "host"}]
+
+    # 2) Multi-node SuperPod: valid super_pod_id -> keeps bare {"version":"1.3"}.
+    monkeypatch.setattr(hixl_mod, "_npu_super_pod_id", lambda: 1)
+    opts_sp, auto_lcr_sp = hixl_mod._prepare_hixl_options(None, comm_mode="auto")
+    assert auto_lcr_sp is True
+    assert opts_sp == {"LocalCommRes": '{"version":"1.3"}'}
+
+    # 3) Atlas A2/A3 or CPU: _npu_super_pod_id() -> None -> keeps bare {"version":"1.3"}.
+    monkeypatch.setattr(hixl_mod, "_npu_super_pod_id", lambda: None)
+    opts_none, auto_lcr_none = hixl_mod._prepare_hixl_options(None, comm_mode="auto")
+    assert auto_lcr_none is True
+    assert opts_none == {"LocalCommRes": '{"version":"1.3"}'}
+
+    # 4) Explicit comm_mode="hixl_cs" bypasses non-SuperPod Host RoCE auto-selection.
+    monkeypatch.setattr(hixl_mod, "_npu_super_pod_id", lambda: 0xFFFFFFFF)
+    opts_cs, auto_lcr_cs = hixl_mod._prepare_hixl_options(None, comm_mode="hixl_cs")
+    assert auto_lcr_cs is True
+    assert opts_cs == {"LocalCommRes": '{"version":"1.3"}'}
+
+    # 5) P2PEngine.split() with max_read_bytes <= 0 passes ranges through without looping.
+    eng = HixlEngine(role="initiator", host="127.0.0.1")
+    try:
+        eng.max_read_bytes = 0
+        assert eng.split([(0, 0, 128), (128, 128, 0)]) == [(0, 0, 128)]
+    finally:
+        eng.close()
+
+
+def test_npu_topo_ub_sw_peers_and_pcie_tiebreak(tmp_path, monkeypatch):
+    """UB_SW* links form intra-node UB IPC domains and PCIe BDF breaks multi-NIC ties in npu-smi topo."""
+    from verl.plugin.platform.p2p import utils as p2p_utils
+
+    topo_stdout = (
+        "\tNPU0\tNPU1\tNPU2\tNPU3\tNIC0\tNIC1\n"
+        "NPU0\tX\tUB\tUB_SW1\tPHB\tPIX\tPIX\n"
+        "NPU1\tUB\tX\tUB_SW1\tPHB\tPIX\tPIX\n"
+        "NPU2\tUB_SW1\tUB_SW1\tX\tSYS\tPIX\tPIX\n"
+        "NPU3\tPHB\tPHB\tSYS\tX\tPIX\tPIX\n"
+        "\n"
+        "Legend:\n"
+        "  NIC0 : roce_0\n"
+        "  NIC1 : roce_1\n"
+    )
+    monkeypatch.setattr(p2p_utils, "_npu_smi_topo_cache", None)
+    monkeypatch.setattr(p2p_utils, "_read_npu_smi_topo_stdout", lambda: topo_stdout)
+
+    npu_to_nics, npu_ub_peers = p2p_utils._npu_smi_topo_tables()
+    assert npu_to_nics[0] == ["roce_0", "roce_1"]
+    assert npu_ub_peers[0] == frozenset({1, 2})
+    assert npu_ub_peers[2] == frozenset({0, 1})
+    assert 3 not in npu_ub_peers  # PHB/SYS are excluded from UB IPC domain
+
+    # Build PCIe sysfs where NPU0/NPU1 share switch 0 with roce_0 and NPU2/NPU3 share switch 1 with roce_1.
+    zero = "0000:0000:0000:0000:0000:0000:0000:0000"
+    fe80 = "fe80:0000:0000:0000:0a00:27ff:fe4e:66a1"
+    ib_root = _fake_sysfs(
+        tmp_path / "ib",
+        {
+            "roce_0": [zero, fe80, "fd00:0db8:0001:0000:0000:0000:0000:0001"],
+            "roce_1": [zero, fe80, "fd00:0db8:0001:0000:0000:0000:0000:0002"],
+        },
+    )
+    pci_root = tmp_path / "pci"
+    pci_root.mkdir()
+    sys_dev = tmp_path / "devices"
+    npu_bdfs: dict[int, str] = {}
+    for sw_idx, nic_name in enumerate(("roce_0", "roce_1")):
+        bus = 0x20 + sw_idx * 0x20
+        sw_dir = sys_dev / f"pci0000:{bus:02x}" / f"0000:{bus:02x}:00.0"
+        nic_dir = sw_dir / f"0000:{bus + 1:02x}:00.0"
+        nic_dir.mkdir(parents=True)
+        (nic_dir / "numa_node").write_text("0\n")
+        (Path(ib_root) / nic_name / "device").symlink_to(nic_dir)
+        for slot in range(2):
+            npu_id = sw_idx * 2 + slot
+            bdf = f"0000:{bus + 2 + slot:02x}:00.0"
+            ndir = sw_dir / bdf
+            ndir.mkdir(parents=True)
+            (ndir / "numa_node").write_text("0\n")
+            (pci_root / bdf).symlink_to(ndir)
+            npu_bdfs[npu_id] = bdf
+
+    monkeypatch.setattr(p2p_utils, "IB_ROOT", ib_root)
+    monkeypatch.setattr(p2p_utils, "DEV_ROOT", str(tmp_path / "no_dev"))
+    monkeypatch.setattr(p2p_utils, "_load_libascendcl", lambda: None)
+    monkeypatch.setattr(
+        p2p_utils, "_resolve_npu_device_ids", lambda device_id=None: (device_id, device_id or 0, device_id)
+    )
+    monkeypatch.setattr(p2p_utils, "_npu_pci_bdf_for_id", lambda phys, _logic: npu_bdfs.get(phys))
+    for env_key in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES", "LOCAL_RANK"):
+        monkeypatch.delenv(env_key, raising=False)
+
+    # Even though npu-smi topo gives both [roce_0, roce_1] equal PIX tier for every NPU,
+    # PCIe BDF tie-breaking maps NPU0,1 -> roce_0 and NPU2,3 -> roce_1.
+    selected = [
+        p2p_utils._select_npu_roce_nic_and_ip(
+            device_id=i, root=ib_root, dev_root=str(tmp_path / "no_dev"), pci_root=str(pci_root)
+        )[0]
+        for i in range(4)
+    ]
+    assert selected == ["roce_0:1", "roce_0:1", "roce_1:1", "roce_1:1"]

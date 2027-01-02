@@ -18,9 +18,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from verl.checkpoint_engine.sharded_p2p_layout import expand_fused_moe_entry
 from verl.workers.engine.megatron.utils import delta_export as de
 from verl.workers.engine.spec import ShardSpec
+from verl.workers.utils.hf_moe import expand_fused_moe_entry
 
 BF16 = torch.bfloat16
 PREFIX = "model.layers.0.mlp.experts."
@@ -232,3 +232,111 @@ def test_mcore_hf_shard_export_etp_coalesce_single_contiguous_run(monkeypatch, g
             assert got == slots and counts == [expected.numel()]
             assert torch.equal(values, expected)
             assert idx.tolist() == list(range(start, start + expected.numel())) if indexed else idx is None
+
+
+@pytest.mark.parametrize("pp_world", [1, 2])
+def test_build_export_index_publish_all_replicas_pp1_and_pp2(monkeypatch, pp_world):
+    """Megatron publish_all_replicas=True enables all DP/CP/EDP replicas while preserving replica affinity."""
+    import sys
+    import types
+
+    tp_group = object()
+    etmp_group = object()
+
+    state = {"dp_rank": 0, "edp_rank": 0, "tp_rank": 0, "pp_rank": 0}
+    fake_mpu = types.ModuleType("megatron.core.parallel_state")
+    fake_mpu.get_pipeline_model_parallel_world_size = lambda: pp_world
+    fake_mpu.get_pipeline_model_parallel_rank = lambda: state["pp_rank"]
+    fake_mpu.get_tensor_model_parallel_group = lambda: tp_group
+    fake_mpu.get_tensor_model_parallel_rank = lambda: state["tp_rank"]
+    fake_mpu.get_data_parallel_rank = lambda with_context_parallel=False: state["dp_rank"]
+    fake_mpu.get_expert_model_parallel_world_size = lambda: 2
+    fake_mpu.get_expert_tensor_parallel_world_size = lambda: 1
+    fake_mpu.get_expert_data_parallel_world_size = lambda: 2
+    fake_mpu.get_expert_data_parallel_rank = lambda: state["edp_rank"]
+    fake_mpu.get_expert_tensor_and_model_parallel_group = lambda: etmp_group
+
+    fake_megatron = types.ModuleType("megatron")
+    fake_mcore = types.ModuleType("megatron.core")
+    fake_mcore.parallel_state = fake_mpu
+    fake_megatron.core = fake_mcore
+    monkeypatch.setitem(sys.modules, "megatron", fake_megatron)
+    monkeypatch.setitem(sys.modules, "megatron.core", fake_mcore)
+    monkeypatch.setitem(sys.modules, "megatron.core.parallel_state", fake_mpu)
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2 if group is tp_group else 1)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", lambda out, obj: out.__setitem__(0, obj))
+    monkeypatch.setattr(
+        de,
+        "make_probe",
+        lambda mapping, module: SimpleNamespace(megatron_to_hf=lambda buf, mod: {mapping.hf_key: buf}),
+    )
+
+    tp_param = torch.zeros(4, 4, dtype=BF16)
+    tp_param.tensor_model_parallel = True
+    exp_param = torch.zeros(4, 4, dtype=BF16)
+    norm_param = torch.zeros(4, dtype=BF16)
+
+    def make_tasks(owned: bool):
+        return [
+            SimpleNamespace(
+                global_param_name="tp.weight",
+                param_weight=tp_param if owned else None,
+                megatron_module=None,
+                mapping=SimpleNamespace(is_expert=False, is_grouped_export=False, hf_key="tp.weight"),
+            ),
+            SimpleNamespace(
+                global_param_name="exp.weight",
+                param_weight=exp_param if owned else None,
+                megatron_module=None,
+                mapping=SimpleNamespace(is_expert=True, is_grouped_export=False, hf_key="exp.weight"),
+            ),
+            SimpleNamespace(
+                global_param_name="norm.weight",
+                param_weight=norm_param if owned else None,
+                megatron_module=None,
+                mapping=SimpleNamespace(is_expert=False, is_grouped_export=False, hf_key="norm.weight"),
+            ),
+        ]
+
+    # Replica dp=1, edp=1, tp=1 on owner PP stage
+    state.update(dp_rank=1, edp_rank=1, tp_rank=1, pp_rank=0)
+    bridge = SimpleNamespace(get_conversion_tasks=lambda model: make_tasks(owned=True))
+
+    rows_single = {r.megatron_name: r for r in de.build_export_index(bridge, None, {}, publish_all_replicas=False)}
+    assert rows_single["tp.weight"].spec.contributes is False
+    assert rows_single["exp.weight"].spec.contributes is False
+    if pp_world > 1:
+        assert rows_single["norm.weight"].spec.contributes is False
+    else:
+        assert rows_single["norm.weight"].spec.place is None
+
+    rows_all_tp1 = {r.megatron_name: r for r in de.build_export_index(bridge, None, {}, publish_all_replicas=True)}
+    assert rows_all_tp1["tp.weight"].spec.contributes is True
+    assert rows_all_tp1["exp.weight"].spec.contributes is True
+    assert rows_all_tp1["norm.weight"].spec.contributes is False  # tp_rank == 1 stays silent for replica affinity
+    if pp_world == 1:
+        assert rows_all_tp1["exp.weight"].spec.gather_group is etmp_group
+        assert rows_all_tp1["norm.weight"].spec.gather_group is None
+
+    # Replica dp=1, edp=1, tp=0 on owner PP stage: all 3 publish
+    state.update(dp_rank=1, edp_rank=1, tp_rank=0, pp_rank=0)
+    rows_all_tp0 = {r.megatron_name: r for r in de.build_export_index(bridge, None, {}, publish_all_replicas=True)}
+    assert rows_all_tp0["tp.weight"].spec.contributes is True
+    assert rows_all_tp0["exp.weight"].spec.contributes is True
+    assert rows_all_tp0["norm.weight"].spec.contributes is True
+
+    # Non-owner PP stage (param_weight=None) still never contributes
+    if pp_world > 1:
+        state.update(dp_rank=0, edp_rank=0, tp_rank=0, pp_rank=1)
+        bridge_other = SimpleNamespace(get_conversion_tasks=lambda model: make_tasks(owned=False))
+        # Exchange stub needs non-empty slots from owner stage so rows are not dropped as unowned
+        monkeypatch.setattr(
+            de,
+            "_exchange_slot_tables",
+            lambda rows, cache: [setattr(r, "slots", [(r.megatron_name, (4, 4))]) for r in rows],
+        )
+        rows_non_owner = {
+            r.megatron_name: r for r in de.build_export_index(bridge_other, None, {}, publish_all_replicas=True)
+        }
+        assert all(r.spec.contributes is False for r in rows_non_owner.values())

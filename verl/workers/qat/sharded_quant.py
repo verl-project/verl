@@ -38,7 +38,7 @@ on both P2P WRITE (``_build_layout``) and RDMA READ paths.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Optional
 
@@ -59,6 +59,7 @@ __all__ = [
     "FP4_SHIFTED_SCALE_DIVISOR",
     "FP8_SHIFTED_SCALE_DIVISOR",
     "index_runs_1d",
+    "needs_cross_rank_quant",
     "quantize_2d_tensor",
     "quantize_param_shard",
     "quantize_shard_stream",
@@ -264,6 +265,41 @@ def _dtensor_row_shard_size(spec: ShardSpec) -> Optional[int]:
     return int(spec.mesh.size(shard_dims[0]))
 
 
+def _is_row_cross_boundary(
+    spec: ShardSpec,
+    place: int | BlockPlacement | IndexedPlacement,
+    pg,
+    recipe: BlockQuantRecipe,
+) -> bool:
+    if len(spec.full_shape) != 2:
+        return False
+    full_rows, full_cols = int(spec.full_shape[0]), int(spec.full_shape[1])
+    row_shard_size = _dtensor_row_shard_size(spec)
+    if (
+        row_shard_size is None
+        or row_shard_size <= 1
+        or recipe.block_rows <= 1
+        or recipe.is_fp4
+        or recipe.pack_factor != 1
+        or pg is None
+        or not isinstance(place, BlockPlacement)
+        or int(place.global_offset[1]) != 0
+        or int(place.local_shape[1]) != full_cols
+    ):
+        return False
+    chunk = (full_rows + row_shard_size - 1) // row_shard_size
+    return (chunk % recipe.block_rows) != 0
+
+
+def needs_cross_rank_quant(spec: ShardSpec, recipe: BlockQuantRecipe) -> bool:
+    """True when :func:`quantize_param_shard` executes a Stage-2 cross-rank ``all_reduce(MAX)``."""
+    if spec.place is not None:
+        place, contributes, pg = spec.place, spec.contributes, spec.gather_group
+    else:
+        place, contributes, pg = derive_dtensor_placement(spec)
+    return bool(contributes) and _is_row_cross_boundary(spec, place, pg, recipe)
+
+
 def _all_reduce_max_inplace(buf: torch.Tensor, pg) -> torch.Tensor:
     """``all_reduce(MAX)`` over ``pg``, staging CPU-offloaded tensors onto the accelerator for NCCL/HCCL."""
     import torch.distributed as dist
@@ -309,6 +345,93 @@ def _empty_shard_pair(
     ]
 
 
+def _partial_row_segments(r0: int, nr: int, br: int) -> tuple[int, int, list[tuple[int, int, int]]]:
+    """Partition local rows ``[r0, r0 + nr)`` into interior complete blocks and <=2 partial boundary segments."""
+    partial_segments: list[tuple[int, int, int]] = []
+    if nr <= 0:
+        return 0, 0, partial_segments
+    r_end = r0 + nr
+    mid_start = ((r0 + br - 1) // br) * br
+    mid_end = (r_end // br) * br
+    if mid_start <= mid_end:
+        if r0 < mid_start:
+            partial_segments.append((0, mid_start - r0, r0 // br))
+        if mid_end < r_end:
+            partial_segments.append((mid_end - r0, nr, mid_end // br))
+    else:
+        b_head = r0 // br
+        b_last = (r_end - 1) // br
+        if b_head == b_last:
+            partial_segments.append((0, nr, b_head))
+        else:
+            split_local = (b_head + 1) * br - r0
+            partial_segments.append((0, split_local, b_head))
+            partial_segments.append((split_local, nr, b_last))
+    return mid_start, mid_end, partial_segments
+
+
+@torch.no_grad()
+def precompute_batched_cross_boundary_amax(
+    items: Sequence[tuple[str, torch.Tensor, ShardSpec, BlockQuantRecipe]],
+) -> dict[str, torch.Tensor]:
+    """Coalesce Stage-2 cross-boundary FP8 ``amax`` reductions into ONE ``all_reduce(MAX)`` per ``pg``.
+
+    Bitwise identical to calling :func:`_quantize_row_cross_boundary` individually per weight,
+    eliminating hundreds of serial HCCL collective launches on large clusters (e.g. ~360 dense
+    weights at ``block_size=128`` on 128+ NPUs -> 1 single ~1–2 MB ``all_reduce(MAX)``).
+    """
+    grouped: dict[
+        tuple[int, torch.device], tuple[object, list[tuple[str, torch.Tensor, int, int, int, int, int, int]]]
+    ] = {}
+    group_order: list[tuple[int, torch.device]] = []
+
+    for name, local, spec, recipe in items:
+        if len(spec.full_shape) != 2:
+            continue
+        if spec.place is not None:
+            place, contributes, pg = spec.place, spec.contributes, spec.gather_group
+        else:
+            place, contributes, pg = derive_dtensor_placement(spec)
+        if not contributes or not _is_row_cross_boundary(spec, place, pg, recipe):
+            continue
+        assert isinstance(place, BlockPlacement)
+        full_rows, full_cols = int(spec.full_shape[0]), int(spec.full_shape[1])
+        br, bc = recipe.block_rows, recipe.block_cols
+        scale_rows, scale_cols = full_rows // br, full_cols // bc
+        r0, nr = int(place.global_offset[0]), int(place.local_shape[0])
+        key = (pg, local.device)
+        if key not in grouped:
+            grouped[key] = (pg, [])
+            group_order.append(key)
+        grouped[key][1].append((name, local, full_cols, br, bc, scale_rows, scale_cols, r0, nr))
+
+    result: dict[str, torch.Tensor] = {}
+    for key in group_order:
+        pg, entries = grouped[key]
+        device = key[1]
+        total_elems = sum(e[5] * e[6] for e in entries)
+        flat_buf = torch.zeros((total_elems,), dtype=torch.float32, device=device)
+        spans: list[tuple[str, int, int, int, int]] = []
+        cursor = 0
+        for name, local, full_cols, br, bc, scale_rows, scale_cols, r0, nr in entries:
+            size = scale_rows * scale_cols
+            amax_view = flat_buf[cursor : cursor + size].view(scale_rows, scale_cols)
+            if nr > 0:
+                _, _, partial_segments = _partial_row_segments(r0, nr, br)
+                x_2d = local.detach().reshape(nr, full_cols)
+                for loc_lo, loc_hi, b_row in partial_segments:
+                    seg_amax = x_2d[loc_lo:loc_hi].float().abs().view(loc_hi - loc_lo, scale_cols, bc).amax(dim=(0, 2))
+                    amax_view[b_row] = seg_amax
+            spans.append((name, cursor, size, scale_rows, scale_cols))
+            cursor += size
+
+        flat_buf = _all_reduce_max_inplace(flat_buf, pg)
+        for name, off, size, scale_rows, scale_cols in spans:
+            result[name] = flat_buf[off : off + size].view(scale_rows, scale_cols)
+
+    return result
+
+
 def _quantize_row_cross_boundary(
     w_name: str,
     s_name: str,
@@ -322,6 +445,7 @@ def _quantize_row_cross_boundary(
     recipe: BlockQuantRecipe,
     *,
     meta_only: bool = False,
+    precomputed_amax: Optional[torch.Tensor] = None,
 ) -> list[tuple[str, torch.Tensor, ShardSpec]]:
     """Quantize a DTensor ``Shard(0)`` 2D FP8 dense shard whose row cuts cross ``B_r`` boundaries.
 
@@ -369,35 +493,18 @@ def _quantize_row_cross_boundary(
     # Partition local rows [r0, r0 + nr) into:
     # - interior complete blocks [mid_start, mid_end) -> existing TileLang fp8_quant fast path
     # - at most 2 partial boundary segments (head and/or tail) -> cross-rank amax all_reduce(MAX)
-    partial_segments: list[tuple[int, int, int]] = []
-    mid_start = mid_end = 0
-    x_2d: Optional[torch.Tensor] = None
-    if nr > 0:
-        x_2d = local.detach().reshape(nr, full_cols)
-        r_end = r0 + nr
-        mid_start = ((r0 + br - 1) // br) * br
-        mid_end = (r_end // br) * br
-        if mid_start <= mid_end:
-            if r0 < mid_start:
-                partial_segments.append((0, mid_start - r0, r0 // br))
-            if mid_end < r_end:
-                partial_segments.append((mid_end - r0, nr, mid_end // br))
-        else:
-            b_head = r0 // br
-            b_last = (r_end - 1) // br
-            if b_head == b_last:
-                partial_segments.append((0, nr, b_head))
-            else:
-                split_local = (b_head + 1) * br - r0
-                partial_segments.append((0, split_local, b_head))
-                partial_segments.append((split_local, nr, b_last))
+    mid_start, mid_end, partial_segments = _partial_row_segments(r0, nr, br)
+    x_2d: Optional[torch.Tensor] = local.detach().reshape(nr, full_cols) if nr > 0 else None
 
-    amax_buf = torch.zeros((scale_rows, scale_cols), dtype=torch.float32, device=local.device)
-    if x_2d is not None:
-        for loc_lo, loc_hi, b_row in partial_segments:
-            seg_amax = x_2d[loc_lo:loc_hi].float().abs().view(loc_hi - loc_lo, scale_cols, bc).amax(dim=(0, 2))
-            amax_buf[b_row] = seg_amax
-    amax_buf = _all_reduce_max_inplace(amax_buf, pg)
+    if precomputed_amax is not None:
+        amax_buf = precomputed_amax
+    else:
+        amax_buf = torch.zeros((scale_rows, scale_cols), dtype=torch.float32, device=local.device)
+        if x_2d is not None:
+            for loc_lo, loc_hi, b_row in partial_segments:
+                seg_amax = x_2d[loc_lo:loc_hi].float().abs().view(loc_hi - loc_lo, scale_cols, bc).amax(dim=(0, 2))
+                amax_buf[b_row] = seg_amax
+        amax_buf = _all_reduce_max_inplace(amax_buf, pg)
 
     if nr == 0:
         return [
@@ -457,6 +564,7 @@ def quantize_param_shard(
     recipe: BlockQuantRecipe,
     *,
     meta_only: bool = False,
+    precomputed_amax: Optional[torch.Tensor] = None,
 ) -> list[tuple[str, torch.Tensor, ShardSpec]]:
     """Quantize one HF-mapped 2D parameter shard into ``[(weight_shard), (scale_shard)]``.
 
@@ -493,33 +601,22 @@ def quantize_param_shard(
     # Stage 2: VeOmni / FSDP2 dense DTensor Shard(0) (including HSDP) with 2D FP8 block_rows > 1.
     # Evaluated BEFORE checking local.numel() == 0 so nr == 0 tail ranks (when full_rows < shard_size)
     # still participate in the shard-group all_reduce(MAX) without deadlocking.
-    row_shard_size = _dtensor_row_shard_size(spec)
-    if (
-        row_shard_size is not None
-        and row_shard_size > 1
-        and br > 1
-        and not recipe.is_fp4
-        and pack == 1
-        and pg is not None
-        and isinstance(place, BlockPlacement)
-        and int(place.global_offset[1]) == 0
-        and int(place.local_shape[1]) == full_cols
-    ):
-        chunk = (full_rows + row_shard_size - 1) // row_shard_size
-        if chunk % br != 0:
-            return _quantize_row_cross_boundary(
-                w_name,
-                s_name,
-                local,
-                (full_rows, full_cols),
-                w_full,
-                s_full,
-                int(place.global_offset[0]),
-                int(place.local_shape[0]),
-                pg,
-                recipe,
-                meta_only=meta_only,
-            )
+    if _is_row_cross_boundary(spec, place, pg, recipe):
+        assert isinstance(place, BlockPlacement)
+        return _quantize_row_cross_boundary(
+            w_name,
+            s_name,
+            local,
+            (full_rows, full_cols),
+            w_full,
+            s_full,
+            int(place.global_offset[0]),
+            int(place.local_shape[0]),
+            pg,
+            recipe,
+            meta_only=meta_only,
+            precomputed_amax=precomputed_amax,
+        )
 
     if local.numel() == 0:
         return _empty_shard_pair(w_name, s_name, w_full, s_full, place, pg, recipe, empty_dev)

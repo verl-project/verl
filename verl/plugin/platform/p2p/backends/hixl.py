@@ -65,7 +65,13 @@ import torch
 from verl.utils.distributed.net_utils import get_free_port, is_valid_ipv6_address
 
 from ..base import MemHandle, P2PBackendRegistry, P2PEngine, ReadRange, RemoteRegion, Role, WriteRange
-from ..utils import _resolve_npu_device_ids, _select_npu_roce_nic_and_ip
+from ..utils import (
+    _NPU_SUPER_POD_ID_NONE,
+    _npu_smi_topo_ub_peers,
+    _npu_super_pod_id,
+    _resolve_npu_device_ids,
+    _select_npu_roce_nic_and_ip,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,11 +80,15 @@ __all__ = ["HixlEngine"]
 _TERMINAL_FAIL = frozenset({"FAILED", "TIMEOUT"})
 _CANN_HIXL_PARAM_INVALID = 103900
 # CANN HIXL returns 503900 (FAILED) both for transient ephemeral-port bind races and for
-# missing UB fullmesh topology (ResolveMeshDieIdFromTopo on CANN 9.2.1 Ascend 950DT).
+# missing UB fullmesh topology (ResolveMeshDieIdFromTopo on CANN 9.2.1 Ascend 950).
 _CANN_HIXL_FAILED = 503900
 _HIXL_AUTO_PORT_MAX_RETRIES = 5
 _DEFAULT_HOST_ROCE_NET_INSTANCE_ID = "cluster_0"
 _SAME_NPU_IPC_ENV = "VERL_P2P_HIXL_SAME_NPU_IPC"
+# Native HostRoceChannel (CANN >= 9.3, roce_config.hixl_backend=true) talks directly to
+# libibverbs instead of legacy HcommHostChannel/HCCP. timeout=14 (~67ms per IB retry vs
+# legacy 20 = 8.59s) recovers quickly from transient congestion when HCCL_RDMA_TIMEOUT is unset.
+_DEFAULT_HOST_ROCE_TIMEOUT = 14
 # Fast-poll window for short transfers before backing off to 0.5ms sleeps (avoids Linux epoll 1ms quantization).
 _FAST_POLL_WINDOW_S = 0.002
 _IPC_HANDSHAKE_MAX_TIMEOUT_S = 10.0
@@ -480,21 +490,84 @@ def _inject_nic_topo_path(grc_json: str, nic_topo_path: str) -> str:
     return json.dumps(root, separators=(",", ":"))
 
 
-def _is_host_roce_only_options(opts: dict[str, str]) -> bool:
+def _inject_native_host_roce_config(opts: dict[str, str]) -> tuple[dict[str, str], bool]:
+    """Enable CANN's native ``HostRoceChannel`` (libibverbs) when running Host-RoCE-only mode.
+
+    HIXL's ``GlobalResourceConfig`` parser accepts flat dotted JSON keys
+    ``"roce_config.hixl_backend": true`` and ``"roce_config.timeout": <exp>`` (CANN >= 9.3).
+    Leaves user-specified ``roce_config.hixl_backend`` untouched (pass ``false`` in
+    ``ASCEND_GLOBAL_RESOURCE_CONFIG`` or ``VERL_P2P_HIXL_OPTIONS`` to opt out).
+    Returns ``(effective_opts, injected)``.
+    """
+    if not _is_host_roce_only_options(opts):
+        return opts, False
+    grc_key = getattr(hixl, "OPTION_GLOBAL_RESOURCE_CONFIG", "GlobalResourceConfig")
+    raw_grc = opts.get(grc_key, "").strip()
+    if raw_grc:
+        try:
+            root = json.loads(raw_grc)
+        except ValueError:
+            return opts, False
+        if not isinstance(root, dict):
+            return opts, False
+    else:
+        root = {}
+    if "roce_config.hixl_backend" in root:
+        return opts, False
+    # Respect nested user config if present as well.
+    roce_cfg = root.get("roce_config")
+    if isinstance(roce_cfg, dict) and "hixl_backend" in roce_cfg:
+        return opts, False
+    updated = dict(root)
+    updated["roce_config.hixl_backend"] = True
+    # HIXL gives GlobalResourceConfig's roce_config.timeout precedence over HCCL_RDMA_TIMEOUT,
+    # so only inject the fast default when neither user config nor HCCL_RDMA_TIMEOUT specifies it.
+    has_timeout = (
+        "roce_config.timeout" in updated
+        or (isinstance(roce_cfg, dict) and "timeout" in roce_cfg)
+        or bool(os.environ.get("HCCL_RDMA_TIMEOUT", "").strip())
+    )
+    if not has_timeout:
+        updated["roce_config.timeout"] = _DEFAULT_HOST_ROCE_TIMEOUT
+    new_opts = dict(opts)
+    new_opts[grc_key] = json.dumps(updated, separators=(",", ":"))
+    return new_opts, True
+
+
+def _parse_host_roce_only_endpoints(opts: dict[str, str]) -> Optional[list[dict[str, Any]]]:
     lcr_key = getattr(hixl, "OPTION_LOCAL_COMM_RES", "LocalCommRes")
     raw_lcr = opts.get(lcr_key)
     if not raw_lcr:
-        return False
+        return None
     try:
         parsed = json.loads(raw_lcr)
     except ValueError:
-        return False
+        return None
     endpoints = parsed.get("endpoint_list") if isinstance(parsed, dict) else None
     if not isinstance(endpoints, list) or not endpoints:
-        return False
-    return all(
+        return None
+    if not all(
         isinstance(ep, dict) and ep.get("protocol") == "roce" and ep.get("placement") == "host" for ep in endpoints
-    )
+    ):
+        return None
+    return endpoints
+
+
+def _is_host_roce_only_options(opts: dict[str, str]) -> bool:
+    return _parse_host_roce_only_endpoints(opts) is not None
+
+
+def _host_roce_ips_from_options(opts: dict[str, str]) -> frozenset[str]:
+    """Return Host RoCE ``comm_id`` IPs when ``opts`` configures Host-RoCE-only mode, else empty."""
+    endpoints = _parse_host_roce_only_endpoints(opts)
+    if not endpoints:
+        return frozenset()
+    ips: set[str] = set()
+    for ep in endpoints:
+        cid = ep.get("comm_id")
+        if isinstance(cid, str) and cid.strip():
+            ips.add(cid.strip().strip("[]"))
+    return frozenset(ips)
 
 
 def _load_env_hixl_options() -> dict[str, Any]:
@@ -551,8 +624,22 @@ def _prepare_hixl_options(
     if lcr_key not in opts and grc_key not in opts:
         roce_ip = os.environ.get("VERL_P2P_HIXL_ROCE_IP", "").strip()
         if roce_ip:
-            opts[lcr_key] = _host_roce_local_comm_res(roce_ip)
-            return opts, False
+            if roce_ip.lower() == "auto":
+                nic_name, auto_ip = _select_npu_roce_nic_and_ip(nic_topo_path=nic_topo_path or None)
+                if auto_ip:
+                    logger.info(
+                        "HIXL: auto-selected Host RoCE NIC %s (%s) via VERL_P2P_HIXL_ROCE_IP=auto",
+                        nic_name,
+                        auto_ip,
+                    )
+                    opts[lcr_key] = _host_roce_local_comm_res(auto_ip)
+                    return opts, False
+                logger.warning(
+                    "HIXL: VERL_P2P_HIXL_ROCE_IP=auto could not resolve a local RoCE IP; falling back to auto mode"
+                )
+            else:
+                opts[lcr_key] = _host_roce_local_comm_res(roce_ip)
+                return opts, False
         if nic_topo_path:
             nic_name, topo_ip = _select_npu_roce_nic_and_ip(nic_topo_path=nic_topo_path)
             if topo_ip:
@@ -580,6 +667,18 @@ def _prepare_hixl_options(
         try:
             ret, supported = get_cap(feat_type)
             if ret == hixl.SUCCESS and supported == feat_ok:
+                if _npu_super_pod_id() == _NPU_SUPER_POD_ID_NONE:
+                    nic_name, auto_ip = _select_npu_roce_nic_and_ip()
+                    if auto_ip:
+                        logger.info(
+                            "HIXL: non-SuperPod Ascend node detected (super_pod_id=0x%x); "
+                            "auto-selected Host RoCE NIC %s (%s)",
+                            _NPU_SUPER_POD_ID_NONE,
+                            nic_name,
+                            auto_ip,
+                        )
+                        opts[lcr_key] = _host_roce_local_comm_res(auto_ip)
+                        return opts, False
                 opts[lcr_key] = '{"version":"1.3"}'
                 return opts, True
         except Exception as e:
@@ -601,6 +700,7 @@ class _PeerRegistration:
     pid: Optional[int] = None
     ipc_sock: Optional[str] = None
     ipc_phy_devs: dict[int, int] = field(default_factory=dict)
+    host_roce_ips: frozenset[str] = field(default_factory=frozenset)
     ipc_views: dict[int, torch.Tensor] = field(default_factory=dict)
 
 
@@ -695,10 +795,11 @@ class HixlEngine(P2PEngine):
             torch.zeros(1, device=f"npu:{self._acl_device}")
 
         init_opts, auto_lcr_injected = _prepare_hixl_options(hixl_options, comm_mode=comm_mode)
-        self.engine, self.port, self.endpoint, ret = self._init_with_auto_port_retry(
+        self.engine, self.port, self.endpoint, ret, effective_opts = self._init_with_native_host_roce(
             init_opts, auto_port=auto_port, explicit_port=explicit_port
         )
-        self._host_roce_only = _is_host_roce_only_options(init_opts)
+        self._host_roce_ips = _host_roce_ips_from_options(effective_opts)
+        self._host_roce_only = _is_host_roce_only_options(effective_opts)
         if ret != hixl.SUCCESS and auto_lcr_injected and _is_auto_lcr_fallback_ret(ret):
             lcr_key = getattr(hixl, "OPTION_LOCAL_COMM_RES", "LocalCommRes")
             nic_name, roce_ip = _select_npu_roce_nic_and_ip()
@@ -714,18 +815,19 @@ class HixlEngine(P2PEngine):
                 nic_name or "fallback-host",
                 chosen_ip,
             )
-            fallback_engine, fb_port, fb_endpoint, retry_ret = self._init_with_auto_port_retry(
+            fallback_engine, fb_port, fb_endpoint, retry_ret, fb_effective_opts = self._init_with_native_host_roce(
                 fallback_opts, auto_port=auto_port, explicit_port=explicit_port
             )
             if retry_ret != hixl.SUCCESS:
                 raise RuntimeError(
                     f"HIXL initialize({failed_endpoint}, {init_opts}) failed: code={ret}; "
-                    f"Host RoCE fallback ({fb_endpoint}, {fallback_opts}) also failed: code={retry_ret}"
+                    f"Host RoCE fallback ({fb_endpoint}, {fb_effective_opts}) also failed: code={retry_ret}"
                 )
             self.engine, self.port, self.endpoint = fallback_engine, fb_port, fb_endpoint
+            self._host_roce_ips = _host_roce_ips_from_options(fb_effective_opts)
             self._host_roce_only = True
         elif ret != hixl.SUCCESS:
-            raise RuntimeError(f"HIXL initialize({self.endpoint}, {init_opts}) failed: code={ret}")
+            raise RuntimeError(f"HIXL initialize({self.endpoint}, {effective_opts}) failed: code={ret}")
 
         self.mems: list[_HixlMem] = []
         # Lock order: ``_peer_lock(peer)`` / ``_ipc_export_lock`` before ``_state_lock``.
@@ -742,6 +844,31 @@ class HixlEngine(P2PEngine):
         self._ipc_server: Optional[_NpuIpcServer] = None
         self._executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._closed = False
+
+    def _init_with_native_host_roce(
+        self,
+        init_opts: dict[str, str],
+        *,
+        auto_port: bool,
+        explicit_port: int,
+    ) -> tuple[Any, int, str, int, dict[str, str]]:
+        """Initialize HIXL with native HostRoceChannel when eligible, falling back on older CANN."""
+        native_opts, native_injected = _inject_native_host_roce_config(init_opts)
+        engine, port, endpoint, ret = self._init_with_auto_port_retry(
+            native_opts, auto_port=auto_port, explicit_port=explicit_port
+        )
+        if ret != hixl.SUCCESS and native_injected and _is_param_invalid(ret):
+            logger.warning(
+                "HIXL initialize(%s) rejected native HostRoce GlobalResourceConfig (code=%s); "
+                "retrying without auto-injected roce_config",
+                endpoint,
+                ret,
+            )
+            engine, port, endpoint, ret = self._init_with_auto_port_retry(
+                init_opts, auto_port=auto_port, explicit_port=explicit_port
+            )
+            return engine, port, endpoint, ret, init_opts
+        return engine, port, endpoint, ret, native_opts
 
     def _init_with_auto_port_retry(
         self,
@@ -835,8 +962,9 @@ class HixlEngine(P2PEngine):
                     if acl_dev is not None and hasattr(torch, "npu"):
                         torch.npu.set_device(acl_dev)
 
+                max_workers = max(int(os.environ.get("VERL_P2P_HIXL_CONNECT_WORKERS", "16")), 1)
                 self._executor = concurrent.futures.ThreadPoolExecutor(
-                    max_workers=4, thread_name_prefix="verl-p2p-hixl", initializer=_init_worker
+                    max_workers=max_workers, thread_name_prefix="verl-p2p-hixl", initializer=_init_worker
                 )
             return self._executor
 
@@ -925,7 +1053,9 @@ class HixlEngine(P2PEngine):
         # Include a per-instance nonce so a restarted target reusing the same ip:port still
         # produces distinct connect_info bytes.
         payload: dict[str, Any] = {"endpoint": self.endpoint, "instance_id": self._instance_id}
-        if self.role == "target" and self._same_npu_ipc and not self._host_roce_only and self._node_id is not None:
+        if self._host_roce_ips:
+            payload["host_roce_ips"] = sorted(self._host_roce_ips)
+        if self.role == "target" and self._same_npu_ipc and self._node_id is not None:
             with self._state_lock:
                 dev_ids = {m.dev_id for m in self.mems if not m._unregistered and m.kind == "device"}
             if self._acl_device is not None:
@@ -971,6 +1101,12 @@ class HixlEngine(P2PEngine):
         if raw_ipc_sock is not None and (not isinstance(raw_ipc_sock, str) or not raw_ipc_sock):
             raise ValueError("HIXL connect_info field 'ipc_sock' must be a non-empty str when present")
         ipc_phy_devs = _parse_ipc_phy_devs(unpacked.get("ipc_phy_devs"))
+        raw_roce_ips = unpacked.get("host_roce_ips")
+        host_roce_ips: frozenset[str] = frozenset()
+        if raw_roce_ips is not None:
+            if not isinstance(raw_roce_ips, list) or not all(isinstance(x, str) and x.strip() for x in raw_roce_ips):
+                raise ValueError("HIXL connect_info field 'host_roce_ips' must be a list of non-empty str")
+            host_roce_ips = frozenset(x.strip().strip("[]") for x in raw_roce_ips)
         with self._peer_lock(peer):
             with self._state_lock:
                 previous = self._known_peers.get(peer)
@@ -979,6 +1115,7 @@ class HixlEngine(P2PEngine):
                     and previous.instance_id == instance_id
                     and previous.ipc_sock == raw_ipc_sock
                     and previous.ipc_phy_devs == ipc_phy_devs
+                    and previous.host_roce_ips == host_roce_ips
                 ):
                     return peer
                 self._known_peers[peer] = _PeerRegistration(
@@ -987,6 +1124,7 @@ class HixlEngine(P2PEngine):
                     pid=raw_pid,
                     ipc_sock=raw_ipc_sock,
                     ipc_phy_devs=ipc_phy_devs,
+                    host_roce_ips=host_roce_ips,
                 )
                 had_stale_link = previous is not None and self._connected.pop(peer, None) is not None
             self._release_peer_ipc(previous)
@@ -1079,6 +1217,13 @@ class HixlEngine(P2PEngine):
             with self._state_lock:
                 if self._known_peers.get(peer) is registration and not self._closed:
                     self._connected[peer] = registration
+                    logger.info(
+                        "HIXL: connected to peer %s (mode=%s, local_roce=%s, peer_roce=%s)",
+                        peer,
+                        "host_roce" if self._host_roce_only else "ub",
+                        sorted(self._host_roce_ips),
+                        sorted(registration.host_roce_ips),
+                    )
                     return
             if not self._closed:
                 self._disconnect_raw(peer)
@@ -1091,6 +1236,29 @@ class HixlEngine(P2PEngine):
                 return
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(self._get_executor(), self._ensure_connected, region, registration)
+
+    def warmup_peers(self, regions: Sequence[RemoteRegion]) -> None:
+        """Pre-establish HIXL links to non-IPC remote ``regions`` in parallel on the worker pool."""
+        candidates: list[tuple[RemoteRegion, _PeerRegistration]] = []
+        seen: set[str] = set()
+        with self._state_lock:
+            for region in regions:
+                peer = region.peer
+                if peer in seen:
+                    continue
+                seen.add(peer)
+                reg = self._known_peers.get(peer)
+                if reg is None or self._connected.get(peer) is reg:
+                    continue
+                candidates.append((region, reg))
+        # Skip peers eligible for same-physical-NPU IPC so we never open same-EID UB loopback links.
+        to_connect = [(region, reg) for region, reg in candidates if self._same_npu_ipc_phy(region, reg) is None]
+        if not to_connect:
+            return
+        executor = self._get_executor()
+        futs = [executor.submit(self._ensure_connected, region, reg) for region, reg in to_connect]
+        for fut in futs:
+            fut.result()
 
     # -- orphan drain & transfer -------------------------------------------------------------
 
@@ -1202,7 +1370,8 @@ class HixlEngine(P2PEngine):
     def _open_ipc_view_locked(
         self,
         local_dev_id: int,
-        local_phy: int,
+        local_phy: Optional[int],
+        remote_phy: int,
         region: RemoteRegion,
         registration: _PeerRegistration,
     ) -> Optional[torch.Tensor]:
@@ -1225,22 +1394,42 @@ class HixlEngine(P2PEngine):
             )
             if meta is None:
                 return None
+            prev_dev: Optional[int] = None
+            switched_dev = False
             if hasattr(torch, "npu") and torch.npu.is_available():
-                torch.npu.set_device(int(local_dev_id))
-            view = _open_npu_ipc_view(meta, local_dev_id)
-            if meta.event_sync_required and view.device.type == "npu":
-                # Satisfy importer readiness once before publishing so any stream can reuse ``view``.
-                torch.npu.current_stream(view.device).synchronize()
+                prev_dev = int(torch.npu.current_device())
+                if prev_dev != int(local_dev_id):
+                    torch.npu.set_device(int(local_dev_id))
+                    switched_dev = True
+            try:
+                view = _open_npu_ipc_view(meta, local_dev_id)
+                if meta.event_sync_required and view.device.type == "npu":
+                    # Satisfy importer readiness once before publishing so any stream can reuse ``view``.
+                    torch.npu.current_stream(view.device).synchronize()
+            finally:
+                if switched_dev and prev_dev is not None:
+                    torch.npu.set_device(prev_dev)
             with self._state_lock:
                 if self._known_peers.get(peer) is registration and not self._closed:
                     registration.ipc_views[region.addr] = view
-                    logger.info(
-                        "HIXL: cached same-physical-NPU (phy=%d) IPC view for peer %s addr=%#x (%d bytes)",
-                        local_phy,
-                        peer,
-                        region.addr,
-                        meta.nbytes,
-                    )
+                    if local_phy == remote_phy:
+                        logger.info(
+                            "HIXL: cached same-physical-NPU (phy=%d) IPC view for peer %s addr=%#x (%d bytes)",
+                            remote_phy,
+                            peer,
+                            region.addr,
+                            meta.nbytes,
+                        )
+                    else:
+                        logger.info(
+                            "HIXL: cached intra-UB-domain (local_phy=%s -> remote_phy=%d) IPC view for peer %s "
+                            "addr=%#x (%d bytes)",
+                            local_phy,
+                            remote_phy,
+                            peer,
+                            region.addr,
+                            meta.nbytes,
+                        )
                     return view
         # Registration changed concurrently; drop local reference so ref-counter decrements cleanly.
         del view
@@ -1249,35 +1438,40 @@ class HixlEngine(P2PEngine):
     def _open_ipc_view_sync(
         self,
         local_dev_id: int,
-        local_phy: int,
+        local_phy: Optional[int],
+        remote_phy: int,
         region: RemoteRegion,
         registration: _PeerRegistration,
     ) -> Optional[torch.Tensor]:
         try:
-            return self._open_ipc_view_locked(local_dev_id, local_phy, region, registration)
+            return self._open_ipc_view_locked(local_dev_id, local_phy, remote_phy, region, registration)
         except Exception as exc:
             self._invalidate_registration(region.peer, registration)
             raise RuntimeError(
-                f"HIXL same-NPU IPC open for {region.peer} (phy_dev={local_phy}, addr={region.addr:#x}) failed: {exc}"
+                f"HIXL same-NPU IPC open for {region.peer} (local_phy={local_phy}, remote_phy={remote_phy}, "
+                f"addr={region.addr:#x}) failed: {exc}"
             ) from exc
 
-    async def _maybe_get_same_npu_ipc_view(
+    def _same_npu_ipc_phy(
         self,
-        mem: _HixlMem,
         region: RemoteRegion,
         registration: _PeerRegistration,
-    ) -> Optional[torch.Tensor]:
-        """Return a cached NPU IPC view when ``region`` lives on the same physical NPU in another process.
+        *,
+        local_dev_id: Optional[int] = None,
+        mem_kind: Optional[str] = None,
+    ) -> Optional[int]:
+        """Return the remote physical NPU id when ``region`` is eligible for local NPU IPC.
 
-        CANN HIXL ``UB_D2D`` (``ub_ctp``) does not special-case same-physical-NPU cross-process
-        transfers (colocated trainer rank ``i`` <-> rollout worker ``i``), routing them through
-        same-EID UB loopback which can fail/hang depending on CANN/driver/topology and caps
-        bandwidth at the external UB port. Requesting a fresh ``torch_npu`` IPC descriptor on
-        demand once per consumer and caching the imported view avoids UB loopback, repeated IPC
-        setup overhead, and zero/multi-consumer ref-counter leaks while keeping cross-NPU and
-        cross-node transfers on HIXL RDMA.
+        Covers:
+          1. Same physical NPU across processes on the same node (all topologies, including Host RoCE).
+          2. Host-RoCE-only intra-node UB-domain peers: two different NPUs on the same node that
+             are connected within the same UB domain per ``npu-smi info -t topo`` (``UB`` or
+             ``UB_SW#``), avoiding same-NIC loopback and using UB bandwidth while keeping
+             non-UB intra-node pairs (``PHB``/``SYS``) and cross-node pairs on Host RoCE.
         """
-        if not self._same_npu_ipc or mem.kind != "device" or region.kind != "device":
+        if not self._same_npu_ipc or region.kind != "device":
+            return None
+        if mem_kind is not None and mem_kind != "device":
             return None
         if (
             self._node_id is None
@@ -1290,8 +1484,52 @@ class HixlEngine(P2PEngine):
         remote_phy = registration.ipc_phy_devs.get(region.dev_id)
         if remote_phy is None:
             return None
-        local_phy = self._resolve_phy_dev_id(mem.dev_id)
-        if local_phy is None or local_phy != remote_phy:
+
+        local_phys: list[int] = []
+        if local_dev_id is not None:
+            lp = self._resolve_phy_dev_id(local_dev_id)
+            if lp is not None:
+                local_phys.append(lp)
+        else:
+            with self._state_lock:
+                local_devs = {m.dev_id for m in self.mems if m.kind == "device" and not m._unregistered}
+            if not local_devs and self._acl_device is not None and self.device == "npu":
+                local_devs = {self._acl_device}
+            for dev_id in local_devs:
+                lp = self._resolve_phy_dev_id(dev_id)
+                if lp is not None:
+                    local_phys.append(lp)
+
+        if remote_phy in local_phys:
+            return remote_phy
+
+        # Cross-NPU same-node IPC: in Host-RoCE-only mode, route intra-node UB-domain peers
+        # (UB / UB_SW# per `npu-smi info -t topo`) over local NPU IPC, keeping non-UB intra-node
+        # pairs (PHB/SYS) and cross-node pairs on HIXL Host RoCE.
+        if self._host_roce_only and local_phys:
+            ub_peers = _npu_smi_topo_ub_peers()
+            if any(remote_phy in ub_peers.get(lp, ()) for lp in local_phys):
+                return remote_phy
+        return None
+
+    async def _maybe_get_same_npu_ipc_view(
+        self,
+        mem: _HixlMem,
+        region: RemoteRegion,
+        registration: _PeerRegistration,
+    ) -> Optional[torch.Tensor]:
+        """Return a cached NPU IPC view when ``region`` is eligible for local NPU IPC.
+
+        CANN HIXL ``UB_D2D`` (``ub_ctp``) does not special-case same-physical-NPU cross-process
+        transfers (colocated trainer rank ``i`` <-> rollout worker ``i``), routing them through
+        same-EID UB loopback which can fail/hang depending on CANN/driver/topology and caps
+        bandwidth at the external UB port. Under Host-RoCE-only mode, same-NIC loopback across
+        two UB-connected NPUs sharing one RoCE IP similarly stalls; those pairs also route over
+        ``torch_npu`` UB P2P IPC (opened on the importer's own ``mem.dev_id`` without initializing
+        remote ACL device contexts) while cross-NIC and PCIe-separated pairs stay on HIXL Host RoCE.
+        """
+        remote_phy = self._same_npu_ipc_phy(region, registration, local_dev_id=mem.dev_id, mem_kind=mem.kind)
+        if remote_phy is None:
             return None
 
         with self._state_lock:
@@ -1299,9 +1537,10 @@ class HixlEngine(P2PEngine):
             if cached is not None:
                 return cached
 
+        local_phy = self._resolve_phy_dev_id(mem.dev_id)
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
-            self._get_executor(), self._open_ipc_view_sync, mem.dev_id, local_phy, region, registration
+            self._get_executor(), self._open_ipc_view_sync, mem.dev_id, local_phy, remote_phy, region, registration
         )
 
     async def _ipc_xfer_ranges(
@@ -1384,8 +1623,21 @@ class HixlEngine(P2PEngine):
         region: RemoteRegion,
         ranges: Sequence[tuple[int, int, int]],
     ) -> None:
-        ranges = self.validate_and_split(mem, region, ranges)
-        if not ranges:
+        if mem._unregistered:
+            raise RuntimeError("local MemHandle has been unregistered")
+        valid_ranges: list[tuple[int, int, int]] = []
+        for local, remote, nbytes in ranges:
+            if local < 0 or remote < 0 or nbytes < 0:
+                raise ValueError(f"P2P range must be non-negative, got {(local, remote, nbytes)}")
+            if local + nbytes > mem.nbytes:
+                raise ValueError(f"local range [{local}, {local + nbytes}) exceeds MemHandle size {mem.nbytes}")
+            if remote + nbytes > region.nbytes:
+                raise ValueError(
+                    f"remote range [{remote}, {remote + nbytes}) exceeds RemoteRegion size {region.nbytes}"
+                )
+            if nbytes > 0:
+                valid_ranges.append((local, remote, nbytes))
+        if not valid_ranges:
             return
         peer = region.peer
         with self._state_lock:
@@ -1395,16 +1647,20 @@ class HixlEngine(P2PEngine):
 
         ipc_view = await self._maybe_get_same_npu_ipc_view(mem, region, registration)
         if ipc_view is not None:
-            await self._ipc_xfer_ranges(op, mem, region, registration, ipc_view, ranges)
+            await self._ipc_xfer_ranges(op, mem, region, registration, ipc_view, valid_ranges)
             return
 
+        split_ranges = self.split(valid_ranges)
         self._reap_orphans()
         hixl_op = hixl.TransferOp.READ if op == "READ" else hixl.TransferOp.WRITE
         descs = [
-            hixl.TransferOpDesc(local_addr=mem.addr + lo, remote_addr=region.addr + ro, len=n) for lo, ro, n in ranges
+            hixl.TransferOpDesc(local_addr=mem.addr + lo, remote_addr=region.addr + ro, len=n)
+            for lo, ro, n in split_ranges
         ]
 
         await self._ensure_connected_async(region, registration)
+        start = time.monotonic()
+        deadline = start + self.xfer_timeout if self.xfer_timeout > 0 else None
         ret, req = self.engine.transfer_async(peer, hixl_op, descs)
         if ret != hixl.SUCCESS:
             await self._invalidate_registration_async(peer, registration)
@@ -1415,8 +1671,6 @@ class HixlEngine(P2PEngine):
         self._active_handles.add(req)
         self._handle_peers[req] = (peer, registration)
         terminal = False
-        start = time.monotonic()
-        deadline = start + self.xfer_timeout if self.xfer_timeout > 0 else None
         param_invalid = getattr(hixl, "PARAM_INVALID", None)
         try:
             while True:

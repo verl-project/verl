@@ -615,6 +615,9 @@ class RolloutPoolTargets:
     supports_direct_sharded_p2p: bool = False
     """Whether every replica in the pool supports direct server-driven sharded_p2p weight sync."""
 
+    max_tensor_model_parallel_size: int = 0
+    """Largest rollout ``tensor_model_parallel_size`` across replicas (0 when unknown)."""
+
     async def wake_up(self, *, tags: list[str] | None = None) -> None:
         """Wake engines that release memory between updates (e.g. vLLM native IPC tags)."""
         if self.wake_server_handles:
@@ -660,6 +663,7 @@ def collect_rollout_pool_targets(replicas: list[RolloutReplica]) -> RolloutPoolT
     wake_server_handles: list[ActorHandle] = []
     requires_global_steps = False
     supports_direct_sharded_p2p = bool(replicas)
+    max_tp = 0
     for replica in replicas:
         worker_handles.extend(replica.workers)
         # Ordinary replicas expose one transfer target (their first server); backends with
@@ -669,7 +673,11 @@ def collect_rollout_pool_targets(replicas: list[RolloutReplica]) -> RolloutPoolT
             if hasattr(replica, "get_weight_transfer_targets")
             else ([(replica.servers[0], replica.world_size)] if replica.servers else [])
         )
-        free_cache_engine = bool(getattr(getattr(replica, "config", None), "free_cache_engine", False))
+        cfg = getattr(replica, "config", None)
+        free_cache_engine = bool(getattr(cfg, "free_cache_engine", False))
+        tp = int(getattr(cfg, "tensor_model_parallel_size", 0) or 0)
+        if tp > max_tp:
+            max_tp = tp
         for handle, world_size in targets:
             server_handles.append(handle)
             replica_world_sizes.append(world_size)
@@ -686,6 +694,7 @@ def collect_rollout_pool_targets(replicas: list[RolloutReplica]) -> RolloutPoolT
         wake_server_handles=wake_server_handles,
         requires_global_steps=requires_global_steps,
         supports_direct_sharded_p2p=supports_direct_sharded_p2p,
+        max_tensor_model_parallel_size=max_tp,
     )
 
 

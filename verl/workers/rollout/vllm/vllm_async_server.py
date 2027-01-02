@@ -83,6 +83,7 @@ from verl.workers.rollout.vllm.kv_cache_pool import (
     materialize_mooncake_config,
     mooncake_json_path_for_pool,
 )
+from verl.workers.rollout.vllm.patch.common_patch import apply_common_vllm_patches
 from verl.workers.rollout.vllm.utils.logprob_utils import (
     extract_response_topk_logprobs_with_coverage,
     extract_sampled_logprobs,
@@ -258,8 +259,7 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         # used for http server
         self._server_address = ray.util.get_node_ip_address().strip("[]")
         if self._server_address:
-            # Propagate the Ray node IP to non-Ray MP WorkerProcs so direct sharded_p2p binds ZMQ/P2P on it.
-            os.environ.setdefault("VERL_ZMQ_IP", self._server_address)
+            # Propagate the Ray node IP to non-Ray MP WorkerProcs so P2P endpoints bind on a reachable IP.
             os.environ.setdefault("VERL_P2P_HOST", self._server_address)
         self._server_port = None
 
@@ -343,7 +343,7 @@ class vLLMHttpServer(BaseRolloutHttpServer):
             # DPLBAsyncMPClient.call_utility_async broadcasts to every DP EngineCore via
             # call_utility_all_async but discards [1:] and returns only DP rank 0's workers.
             # Flatten every managed DP EngineCore's per-worker results in DP rank order so
-            # callers (e.g. ServerAdapter.get_weight_ownership) see all DP * TP * PP workers.
+            # callers see all DP * TP * PP workers.
             per_engine = await engine_core.call_utility_all_async("collective_rpc", method, timeout, args, kwargs)
             return [item for engine_results in per_engine for item in engine_results]
         return await self.engine.collective_rpc(
@@ -634,6 +634,7 @@ class vLLMHttpServer(BaseRolloutHttpServer):
             cmds[server_args.subparser].validate(server_args)
 
         # 3. launch server
+        apply_common_vllm_patches()
         if self.node_rank == 0:
             await self.run_server(server_args)
         else:
@@ -1722,18 +1723,12 @@ class vLLMHttpServer(BaseRolloutHttpServer):
                 raise NotImplementedError("sharded_p2p with vLLM does not support EPLB")
 
         lora_enabled = getattr(self, "lora_as_adapter", False) or bool(engine_kwargs.get("enable_lora"))
-        if (
-            not is_torch_npu_available(check_device=False)
-            and wt_backend != "sharded_rdt"
-            and not engine_kwargs.get("quantization")
-            and not lora_enabled
-        ):
-            # GPU/ROCm (vLLM >= 0.35): refits update weights in place (direct reload);
-            # sharded_rdt, LoRA, and online quant use layerwise.
-            # Ascend NPU (vLLM 0.34 / vllm-ascend 0.34) stays on layerwise by default
-            # until vllm-ascend >= 0.35 ships replace_parameter across quantized PWAL
-            # and vLLM's auto-fallback direct reload (users may still opt in via env).
-            os.environ.setdefault("VLLM_RELOAD_MODE", "direct")
+        if wt_backend != "sharded_rdt" and not lora_enabled:
+            if is_torch_npu_available(check_device=False) or not engine_kwargs.get("quantization"):
+                # GPU/ROCm (vLLM >= 0.35): refits update weights in place (direct reload);
+                # sharded_rdt, LoRA, and online quant use layerwise.
+                # Ascend NPU (vLLM >= 0.34): refits always use direct reload.
+                os.environ.setdefault("VLLM_RELOAD_MODE", "direct")
 
     def _get_override_generation_config(self) -> dict:
         """Return the override_generation_config dict."""

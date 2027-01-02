@@ -324,11 +324,10 @@ def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive
         assert events == ["start_reload", "bucket", "bucket", "finish_reload"]
 
 
-@pytest.mark.parametrize("direct", [False, True])
 @pytest.mark.parametrize("scheme", ["compressed-tensors", "ascend"])
-def test_ascend_resets_mxfp8_guard_before_each_reload(monkeypatch, direct, scheme):
+def test_ascend_resets_mxfp8_guard_before_each_reload(monkeypatch, scheme):
     events = []
-    _install_fake_reload(monkeypatch, events, is_npu=True, direct=direct)
+    _install_fake_reload(monkeypatch, events, is_npu=True, direct=True)
     target, draft = _ToyModel(), _ToyModel()
     worker = object.__new__(vLLMColocateWorkerExtension)
     worker.device = torch.device("cpu")
@@ -357,9 +356,20 @@ def test_ascend_resets_mxfp8_guard_before_each_reload(monkeypatch, direct, schem
         for model in (target, draft):
             model.model.layers[0].linear._mxfp8_transformed = True
         with worker._weight_reload_context() as copy_bucket_views:
-            assert copy_bucket_views is not direct
+            assert copy_bucket_views is False
             events.append("load")
         assert events == ["enter", target, draft, "load", "finish_reload", "finish_reload", "exit"]
+
+
+def test_ascend_weight_reload_rejects_layerwise(monkeypatch):
+    _install_fake_reload(monkeypatch, [], is_npu=True, direct=False)
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.device = torch.device("cpu")
+    worker.model_runner = _FakeModelRunner(_ToyModel())
+    worker.model_runner.vllm_config.model_config = object()
+    with pytest.raises(RuntimeError, match="VLLM_RELOAD_MODE=direct"):
+        with worker._weight_reload_context():
+            pass
 
 
 def test_modelslim_restores_only_unloaded_rmsnorm_bias(monkeypatch):
@@ -387,11 +397,10 @@ def test_modelslim_restores_only_unloaded_rmsnorm_bias(monkeypatch):
         torch.testing.assert_close(norms[2].bias, torch.ones(4))
 
 
-@pytest.mark.parametrize("direct", [False, True])
 @pytest.mark.parametrize("split", [False, True])
-def test_ascend_mxfp4_reuses_packed_buffers(monkeypatch, direct, split):
-    """Exercise both vLLM copy policies and Ascend's deregistered expert lists."""
-    _install_fake_reload(monkeypatch, [], is_npu=True, direct=direct)
+def test_ascend_mxfp4_reuses_packed_buffers(monkeypatch, split):
+    """Exercise direct reload copy policy and Ascend's deregistered expert lists."""
+    _install_fake_reload(monkeypatch, [], is_npu=True, direct=True)
     worker = object.__new__(vLLMColocateWorkerExtension)
     worker.device = torch.device("cpu")
     layer = torch.nn.Module()
@@ -432,18 +441,10 @@ def test_ascend_mxfp4_reuses_packed_buffers(monkeypatch, direct, split):
     monkeypatch.setitem(sys.modules, prefix + ".sanitize", types.SimpleNamespace(restore_layer_refs=lambda t, _: t))
 
     def start(module):
-        if not direct:
-            for name, shape in shapes.items():
-                setattr(module, name, materialize(shape))
+        pass
 
     def finish(module, *_):
         module.quant_method.process_weights_after_loading(module)
-        if not direct and not split:
-            for name, param in original.items():
-                src = getattr(module, name)
-                assert param.is_contiguous() and src.is_contiguous()
-                param.data.copy_(src)
-                setattr(module, name, param)
 
     monkeypatch.setattr(sys.modules[prefix], "start_reload", start)
     monkeypatch.setattr(sys.modules[prefix], "finish_reload", finish)
@@ -468,10 +469,9 @@ def test_ascend_mxfp4_reuses_packed_buffers(monkeypatch, direct, split):
             assert getattr(layer, name) is value
 
 
-@pytest.mark.parametrize("direct", [False, True])
-def test_ascend_mxfp8_list_experts_restore_only_for_direct(monkeypatch, direct):
+def test_ascend_mxfp8_list_experts_restore_for_direct(monkeypatch):
     events = []
-    _install_fake_reload(monkeypatch, events, is_npu=True, direct=direct)
+    _install_fake_reload(monkeypatch, events, is_npu=True, direct=True)
     worker = object.__new__(vLLMColocateWorkerExtension)
     worker.device = torch.device("cpu")
     model = _ToyModel()
@@ -495,22 +495,18 @@ def test_ascend_mxfp8_list_experts_restore_only_for_direct(monkeypatch, direct):
         experts._mxfp8_transformed = True
         with worker._weight_reload_context():
             assert not experts._mxfp8_transformed
-            if direct:
-                assert experts.w2_weight is experts._mxfp8_moe_parameters["w2_weight"]
-                del experts.w2_weight
-            else:
-                assert not hasattr(experts, "w2_weight")
-        assert events == (["restore"] if direct else []) + ["start_reload", "finish_reload"]
+            assert experts.w2_weight is experts._mxfp8_moe_parameters["w2_weight"]
+            del experts.w2_weight
+        assert events == ["restore", "start_reload", "finish_reload"]
 
 
-@pytest.mark.parametrize("direct", [False, True])
-def test_ascend_weight_reload_adapts_e8m0_scale_loaders(monkeypatch, direct):
+def test_ascend_weight_reload_adapts_e8m0_scale_loaders(monkeypatch):
     e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
     if e8m0_dtype is None:
         pytest.skip("PyTorch build does not support float8_e8m0fnu")
 
     events = []
-    _install_fake_reload(monkeypatch, events, is_npu=True, direct=direct)
+    _install_fake_reload(monkeypatch, events, is_npu=True, direct=True)
     seen: list[tuple[torch.dtype, torch.dtype]] = []
 
     def strict_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
@@ -533,22 +529,13 @@ def test_ascend_weight_reload_adapts_e8m0_scale_loaders(monkeypatch, direct):
     worker.model_runner.vllm_config.model_config = object()
     worker.model_runner.vllm_config.quant_config = object()
 
-    prefix = "vllm.model_executor.model_loader.reload"
-    orig_get_original = lambda tensor: getattr(tensor, "weight_loader", strict_loader)  # noqa: E731
-    layerwise_mod = types.SimpleNamespace(_get_original_loader=orig_get_original)
-    monkeypatch.setitem(sys.modules, prefix + ".layerwise", layerwise_mod)
-
     e8m0_bytes = torch.tensor([[127, 128], [126, 0]], dtype=torch.uint8)
     e8m0_src = e8m0_bytes.view(e8m0_dtype)
     expert_u8_src = torch.tensor([[120, 127], [130, 131]], dtype=torch.uint8)
 
     with worker._weight_reload_context():
-        dense_loader = (
-            layer.dense_scale.weight_loader if direct else layerwise_mod._get_original_loader(layer.dense_scale)
-        )
-        expert_loader = (
-            layer.expert_scale.weight_loader if direct else layerwise_mod._get_original_loader(layer.expert_scale)
-        )
+        dense_loader = layer.dense_scale.weight_loader
+        expert_loader = layer.expert_scale.weight_loader
 
         # Meta dry-run (CopyCounter) must not allocate/convert before materialization.
         meta_dense = torch.empty((2, 2), dtype=torch.float32, device="meta")
@@ -569,7 +556,60 @@ def test_ascend_weight_reload_adapts_e8m0_scale_loaders(monkeypatch, direct):
     # All patched hooks are cleanly restored upon exiting reload context.
     assert layer.dense_scale.weight_loader is strict_loader
     assert layer.expert_scale.weight_loader is strict_loader
-    assert layerwise_mod._get_original_loader is orig_get_original
+
+
+def test_patch_npu_tensor_view_preserves_vllm_trace_view_ops(monkeypatch):
+    from functools import wraps
+
+    from vllm.model_executor.model_loader.reload import trace as reload_trace
+
+    from verl.workers.rollout.vllm.patch import npu_patch
+
+    e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
+    if e8m0_dtype is None:
+        pytest.skip("PyTorch build does not support float8_e8m0fnu")
+
+    orig_view = torch.Tensor.view
+    raw_view = npu_patch._unwrap_tensor_method(orig_view)
+    orig_view_ops = reload_trace.VIEW_OPS
+
+    @wraps(raw_view)
+    def fake_megatron_view(tensor, *args, **kwargs):
+        return raw_view(tensor.contiguous(), *args, **kwargs)
+
+    try:
+        # Case 1: MindSpeed wraps torch.Tensor.view BEFORE reload.trace captures VIEW_OPS,
+        # then patch_npu_tensor_view() replaces torch.Tensor.view with _fixed_view.
+        monkeypatch.setattr(torch.Tensor, "view", fake_megatron_view)
+        monkeypatch.setattr(reload_trace, "VIEW_OPS", (orig_view_ops - {orig_view, raw_view}) | {fake_megatron_view})
+        npu_patch.patch_npu_tensor_view()
+
+        unsupported = []
+
+        class _FakeSink:
+            def unsupported(self, func, args, kwargs, traces):
+                unsupported.append(func)
+                return traces[0]
+
+        tr = reload_trace.TraceTensor.checkpoint("layers.0.ffn.experts.48.w1.scale", (4, 4), torch.uint8, _FakeSink())
+        viewed = tr.view(e8m0_dtype)
+        assert not unsupported
+        assert isinstance(viewed, reload_trace.TraceTensor)
+        assert viewed.dtype == e8m0_dtype
+        assert viewed._lost is None
+
+        # Case 2: torch.Tensor.view is already _fixed_view while VIEW_OPS holds stale fake_megatron_view.
+        monkeypatch.setattr(reload_trace, "VIEW_OPS", (orig_view_ops - {orig_view, raw_view}) | {fake_megatron_view})
+        npu_patch._patch_vllm_reload_trace_view_ops()
+        tr2 = reload_trace.TraceTensor.checkpoint("layers.0.ffn.experts.49.w1.scale", (4, 4), torch.uint8, _FakeSink())
+        viewed2 = tr2.view(e8m0_dtype)
+        assert not unsupported
+        assert isinstance(viewed2, reload_trace.TraceTensor)
+        assert viewed2.dtype == e8m0_dtype
+        assert viewed2._lost is None
+    finally:
+        torch.Tensor.view = orig_view
+        reload_trace.VIEW_OPS = orig_view_ops
 
 
 @pytest.mark.parametrize("is_npu", [False, True])
@@ -649,12 +689,11 @@ def _install_fake_reload(monkeypatch, events, *, is_npu=False, direct=True):
 
 
 @pytest.mark.parametrize("scheme", ["compressed-tensors", "fp8"])
-@pytest.mark.parametrize("direct", [False, True])
-def test_ascend_quantized_reload_preserves_weight_and_scale_across_buckets(monkeypatch, scheme, direct):
+def test_ascend_quantized_reload_preserves_weight_and_scale_across_buckets(monkeypatch, scheme):
     from verl.workers.rollout.vllm.utils import bucketed_weight_transfer as transfer
 
     events = []
-    _install_fake_reload(monkeypatch, events, is_npu=True, direct=direct)
+    _install_fake_reload(monkeypatch, events, is_npu=True, direct=True)
     model = _ToyModel()
     worker = object.__new__(vLLMColocateWorkerExtension)
     worker.device = torch.device("cpu")
@@ -665,16 +704,14 @@ def test_ascend_quantized_reload_preserves_weight_and_scale_across_buckets(monke
     monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
     monkeypatch.setattr(_vllm_rollout_utils, "is_quantized_model", lambda _: scheme == "fp8")
 
-    # A layerwise loader retains the weight until its scale arrives in a later bucket.
     storage = torch.empty(4, dtype=torch.uint8)
     loaded = {}
 
     def load_weights(weights):
         for name, tensor in weights:
             events.append(name)
-            if direct:
-                assert tensor.data_ptr() == storage.data_ptr()
-            loaded[name] = tensor.clone() if direct else tensor
+            assert tensor.data_ptr() == storage.data_ptr()
+            loaded[name] = tensor.clone()
 
     def recv():
         name, dtype, value = next(shards)
@@ -1181,138 +1218,6 @@ def test_engram_safetensors_requires_local_index_json(tmp_path):
         list(iter_engram_safetensors_batches(str(tmp_path)))
 
 
-@pytest.mark.parametrize("is_npu", [False, True])
-@pytest.mark.parametrize("rank_local", [False, True])
-def test_rank_local_weights_use_vllm_reload_lifecycle(monkeypatch, rank_local, is_npu):
-    """A refit loads baked TP slices and full tensors inside vLLM's reload lifecycle."""
-    from verl.workers.rollout import rank_local_bake as bake
-
-    events = []
-    _install_fake_reload(monkeypatch, events, is_npu=is_npu)
-    model = _ToyModel()
-    param = model.model.layers[0].linear.weight
-    original_layout = (param.data_ptr(), param.shape, param.stride(), param.dtype)
-    param.data.zero_()
-    name = "model.layers.0.linear.weight"
-    shape = (2, 4) if rank_local else (4, 4)
-    weights = [
-        (name, torch.ones(shape)),
-        ("model.layers.0.e_score_correction_bias", torch.arange(4, dtype=torch.float32)),
-    ]
-
-    def load_weights(updates):
-        events.append("load_full")
-        for key, tensor in updates:
-            assert key == name and tensor.shape == (4, 4)
-            param.data.copy_(tensor)
-
-    model.load_weights = load_weights
-
-    class Receiver:
-        def __init__(self, **kwargs):
-            pass
-
-        def receive_weights(self, on_bucket_received):
-            on_bucket_received(weights, True)
-
-    monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", Receiver)
-    worker = object.__new__(vLLMColocateWorkerExtension)
-    worker.device = torch.device("cpu")
-    worker.model_runner = _FakeModelRunner(model)
-    worker.model_runner.vllm_config.model_config = None
-    worker._rank_local_plan = bake.RankLocalPlan(scatters={name: bake.Scatter(name, 0, (2, 4), (4, 1))})
-    monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
-    worker.update_weights_from_ipc()
-
-    expected = torch.ones(4, 4)
-    if rank_local:
-        expected[2:] = 0
-    param = model.model.layers[0].linear.weight
-    assert (param.data_ptr(), param.shape, param.stride(), param.dtype) == original_layout
-    torch.testing.assert_close(param, expected)
-    torch.testing.assert_close(model.model.layers[0].e_score_correction_bias, torch.arange(4, dtype=torch.float32))
-    assert events == (
-        ["start_reload", "finish_reload"] if rank_local else ["start_reload", "load_full", "finish_reload"]
-    )
-
-
-def test_get_weight_ownership_rejects_eplb():
-    """EPLB maps ``expert_map`` to physical slots and rebalances them at runtime; reject it rather
-    than treating physical slot indices as logical checkpoint expert IDs."""
-    import pytest
-
-    class _FakeMoe(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            # 4 logical + 2 redundant physical slots; EP rank 1 holds physical slots [3, 4, 5]
-            self.expert_map = torch.tensor([-1, -1, -1, 0, 1, 2], dtype=torch.int32)
-            self.ep_size = 2
-            self.ep_rank = 1
-
-    model = torch.nn.Module()
-    model.model = torch.nn.Module()
-    layer0 = torch.nn.Module()
-    layer0.mlp = _FakeMoe()
-    model.model.layers = torch.nn.ModuleList([layer0])
-
-    fake_dist = types.ModuleType("vllm.distributed")
-    fake_ps = types.ModuleType("vllm.distributed.parallel_state")
-    fake_ps.get_tensor_model_parallel_rank = lambda: 0
-    fake_ps.get_pp_group = lambda: types.SimpleNamespace(rank_in_group=0)
-    fake_dist.parallel_state = fake_ps
-    fake_vllm = types.ModuleType("vllm")
-    fake_vllm.distributed = fake_dist
-
-    def _make_worker(*, enable_eplb: bool):
-        pc = types.SimpleNamespace(
-            tensor_parallel_size=1,
-            pipeline_parallel_size=1,
-            enable_expert_parallel=True,
-            enable_eplb=enable_eplb,
-        )
-        worker = object.__new__(vLLMColocateWorkerExtension)
-        worker._rank_local_plan = None
-        worker.model_runner = types.SimpleNamespace(
-            model=model,
-            vllm_config=types.SimpleNamespace(parallel_config=pc),
-        )
-        return worker
-
-    saved = {k: sys.modules.get(k) for k in ("vllm", "vllm.distributed", "vllm.distributed.parallel_state")}
-    try:
-        sys.modules["vllm"] = fake_vllm
-        sys.modules["vllm.distributed"] = fake_dist
-        sys.modules["vllm.distributed.parallel_state"] = fake_ps
-
-        with pytest.raises(NotImplementedError, match="EPLB"):
-            _make_worker(enable_eplb=True).get_weight_ownership()
-
-        ownership = _make_worker(enable_eplb=False).get_weight_ownership()
-        assert ownership["local_experts"] == {0: [3, 4, 5]}
-        assert (ownership["ep_size"], ownership["ep_rank"]) == (2, 1)
-
-        # Newer vLLM with an AITER kernel: the module's expert_map is the 0/1 expert_mask (with a
-        # trailing sentinel), and only the manager holds the canonical -1/local-slot map.
-        canonical = layer0.mlp.expert_map
-        layer0.mlp.expert_map = torch.tensor([0, 0, 0, 1, 1, 1, 0], dtype=torch.int32)
-        layer0.mlp.expert_map_manager = types.SimpleNamespace(expert_map=canonical, ep_size=2, ep_rank=1)
-        ownership = _make_worker(enable_eplb=False).get_weight_ownership()
-        assert ownership["local_experts"] == {0: [3, 4, 5]}
-
-        # include_rank_local=False preserves EP ownership without invoking _get_rank_local_plan().
-        w_no_rl = _make_worker(enable_eplb=False)
-        w_no_rl._get_rank_local_plan = lambda: (_ for _ in ()).throw(AssertionError("should not bake"))
-        ownership_no_rl = w_no_rl.get_weight_ownership(include_rank_local=False)
-        assert ownership_no_rl["local_experts"] == {0: [3, 4, 5]}
-        assert "slices" not in ownership_no_rl
-    finally:
-        for k, prev in saved.items():
-            if prev is None:
-                sys.modules.pop(k, None)
-            else:
-                sys.modules[k] = prev
-
-
 def test_bucketed_base_weight_sync_loads_fused_shards_across_buckets(monkeypatch):
     events = []
     _install_fake_reload(monkeypatch, events)
@@ -1348,7 +1253,6 @@ def test_bucketed_base_weight_sync_loads_fused_shards_across_buckets(monkeypatch
 
     worker = object.__new__(vLLMColocateWorkerExtension)
     worker.device = torch.device("cpu")
-    worker._rank_local_plan = None
     worker.model_runner = _FakeModelRunner(model)
     worker.model_runner.vllm_config.model_config = None
     worker.model_runner.vllm_config.speculative_config = None
@@ -1495,7 +1399,7 @@ def test_vllm_http_server_collective_rpc_flattens_all_dp_engines():
     server = object.__new__(vLLMHttpServer)
     dp_core = _FakeMultiDPEngineCore()
     server.engine = _FakeEngine(dp_core)
-    res = asyncio.run(server.collective_rpc("get_weight_ownership"))
+    res = asyncio.run(server.collective_rpc("sharded_p2p_rpc"))
     assert res == [
         {"dp_rank": 0, "tp_rank": 0},
         {"dp_rank": 0, "tp_rank": 1},
@@ -1503,7 +1407,7 @@ def test_vllm_http_server_collective_rpc_flattens_all_dp_engines():
         {"dp_rank": 1, "tp_rank": 1},
     ]
     assert len(dp_core.calls) == 1
-    assert dp_core.calls[0] == ("collective_rpc", "get_weight_ownership", None, (), None)
+    assert dp_core.calls[0] == ("collective_rpc", "sharded_p2p_rpc", None, (), None)
     assert server.engine.direct_calls == []
 
     # Single-DP case: falls back to engine.collective_rpc directly
@@ -1512,9 +1416,9 @@ def test_vllm_http_server_collective_rpc_flattens_all_dp_engines():
 
     server_single = object.__new__(vLLMHttpServer)
     server_single.engine = _FakeEngine(_FakeSingleDPEngineCore())
-    res_single = asyncio.run(server_single.collective_rpc("get_weight_ownership", timeout=5.0))
+    res_single = asyncio.run(server_single.collective_rpc("sharded_p2p_rpc", timeout=5.0))
     assert res_single == [{"dp_rank": 0, "tp_rank": 0}]
-    assert server_single.engine.direct_calls == [("get_weight_ownership", 5.0, (), None)]
+    assert server_single.engine.direct_calls == [("sharded_p2p_rpc", 5.0, (), None)]
 
 
 def test_rank_local_bake_scatters_full_moe_experts_and_fused_3d(tmp_path):
@@ -1580,8 +1484,8 @@ def test_rank_local_bake_scatters_full_moe_experts_and_fused_3d(tmp_path):
     model = _MoeToyModel()
     plan = bake.bake(model, str(tmp_path))
 
-    # Only the strict TP sub-box is advertised in plan.slices
-    assert list(plan.slices.keys()) == ["q_proj.weight"]
+    # Strict TP sub-box is recorded in plan.boxes with exact (offset, shape)
+    assert plan.boxes["q_proj.weight"] == ((2, 0), (2, 4))
 
     # Local scatters include TP slice, unsliced norm, and ONLY this rank's local expanded experts
     expected_scatters = {
@@ -1597,36 +1501,28 @@ def test_rank_local_bake_scatters_full_moe_experts_and_fused_3d(tmp_path):
     assert set(plan.scatters.keys()) == expected_scatters
     assert "gemma_norm.weight" not in plan.scatters
 
-    # Verify apply() copies bit-exactly and returns only non-scattered weights
+    # Verify bake.targets() views copy bit-exactly into destination parameters
+    views = bake.targets(model, plan)
     q_slice = torch.arange(8, dtype=torch.bfloat16).view(2, 4)
     norm_val = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.bfloat16)
     e1_gate = torch.full((2, 4), 11.0, dtype=torch.bfloat16)
     e1_up = torch.full((2, 4), 12.0, dtype=torch.bfloat16)
     e1_down = torch.full((4, 2), 13.0, dtype=torch.bfloat16)
     e3_gate = torch.full((2, 4), 31.0, dtype=torch.bfloat16)
-    gemma_val = torch.full((4,), 2.0, dtype=torch.bfloat16)
 
-    rest = bake.apply(
-        model,
-        plan,
-        [
-            ("q_proj.weight", q_slice),
-            ("norm.weight", norm_val),
-            ("model.layers.0.mlp.experts.1.gate_proj.weight", e1_gate),
-            ("model.layers.0.mlp.experts.1.up_proj.weight", e1_up),
-            ("model.layers.0.mlp.experts.1.down_proj.weight", e1_down),
-            ("model.layers.0.mlp.experts.3.gate_proj.weight", e3_gate),
-            ("gemma_norm.weight", gemma_val),
-        ],
-    )
-    assert [n for n, _ in rest] == ["gemma_norm.weight"]
+    views["q_proj.weight"].copy_(q_slice)
+    views["norm.weight"].copy_(norm_val)
+    views["model.layers.0.mlp.experts.1.gate_proj.weight"].copy_(e1_gate)
+    views["model.layers.0.mlp.experts.1.up_proj.weight"].copy_(e1_up)
+    views["model.layers.0.mlp.experts.1.down_proj.weight"].copy_(e1_down)
+    views["model.layers.0.mlp.experts.3.gate_proj.weight"].copy_(e3_gate)
+
     assert torch.equal(model.q_proj.data, q_slice)
     assert torch.equal(model.norm.data, norm_val)
     assert torch.equal(model.w13.data[0, :2, :], e1_gate)
     assert torch.equal(model.w13.data[0, 2:, :], e1_up)
     assert torch.equal(model.w2.data[0], e1_down)
     assert torch.equal(model.w13.data[1, :2, :], e3_gate)
-    assert plan._params_cache is not None and plan._params_cache[0] == id(model)
 
 
 def test_rank_local_bake_single_pass_tainted_and_recovery():
@@ -1670,7 +1566,7 @@ def test_rank_local_bake_single_pass_tainted_and_recovery():
     m1 = _StreamingModel()
     p1 = bake.bake(m1, manifest)
     assert m1.load_calls == 1
-    assert set(p1.slices) == {"a.weight"}
+    assert p1.boxes["a.weight"] == ((0, 0), (2, 4))
     assert set(p1.scatters) == {"a.weight", "c.weight"}
     assert "skip.weight" in p1.skip
     assert "b.weight" in p1.errors
@@ -1687,49 +1583,6 @@ def test_rank_local_bake_single_pass_tainted_and_recovery():
     p3 = bake.bake(m3, manifest)
     assert set(p3.scatters) == {"a.weight", "c.weight"}
     assert "b.weight" in p3.errors
-
-
-def test_checkpoint_layout_for_bake_restores_transposed_views():
-    pytest.importorskip("vllm.model_executor.model_loader.reload.direct")
-    from vllm.model_executor.model_loader.reload.direct import record_checkpoint_layout
-
-    from verl.workers.rollout import rank_local_bake as bake
-    from verl.workers.rollout.vllm.utils.vllm_utils import _checkpoint_layout_for_bake
-
-    class _TransposedMoE(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            # Checkpoint layout: [2, 6, 4]; PWAL will transpose to [2, 4, 6].
-            self.w2 = torch.nn.Parameter(torch.arange(48, dtype=torch.bfloat16).reshape(2, 6, 4))
-
-        def load_weights(self, weights):
-            for name, w in weights:
-                if name == "e0.down":
-                    self.w2.data[0].copy_(w)
-
-    model = _TransposedMoE()
-    record_checkpoint_layout(model)
-    # Simulate vllm-ascend PWAL transposing the parameter storage in place.
-    transposed = model.w2.data.transpose(-2, -1).contiguous()
-    model.w2.data = transposed
-    assert tuple(model.w2.shape) == (2, 4, 6)
-
-    # Without _checkpoint_layout_for_bake, dry-run against transposed shape misses scatter.
-    p_transposed = bake.bake(model, {"e0.down": [6, 4]})
-    assert "e0.down" not in p_transposed.scatters
-
-    # With _checkpoint_layout_for_bake, standalone bake sees checkpoint layout [2, 6, 4]
-    # and restores runtime layout [2, 4, 6] upon exit.
-    with _checkpoint_layout_for_bake(model):
-        assert tuple(model.w2.shape) == (2, 6, 4)
-        p_ckpt = bake.bake(model, {"e0.down": [6, 4]})
-    assert "e0.down" in p_ckpt.scatters
-    assert tuple(model.w2.shape) == (2, 4, 6)
-
-    # When direct_reload_active is True, _checkpoint_layout_for_bake is a no-op.
-    model._direct_reload_begun = True
-    with _checkpoint_layout_for_bake(model):
-        assert tuple(model.w2.shape) == (2, 4, 6)
 
 
 def test_rank_local_bake_keeps_gpt_oss_fused_3d_unexpanded(tmp_path):
@@ -1773,14 +1626,14 @@ def test_rank_local_bake_keeps_gpt_oss_fused_3d_unexpanded(tmp_path):
     m1 = _GptOssToyModel()
     p1 = bake.bake(m1, manifest, model_type="gpt_oss")
     assert p1.errors == {}
-    assert set(p1.slices) == {"model.layers.0.self_attn.q_proj.weight"}
+    assert p1.boxes["model.layers.0.self_attn.q_proj.weight"] == ((0, 0), (2, 4))
     assert not any(".0.gate_proj" in n for n in m1.seen_names)
 
     # 2) Auto-detected from model.config.model_type when model_type is omitted.
     m2 = _GptOssToyModel(with_config=True)
     p2 = bake.bake(m2, manifest)
     assert p2.errors == {}
-    assert set(p2.slices) == {"model.layers.0.self_attn.q_proj.weight"}
+    assert p2.boxes["model.layers.0.self_attn.q_proj.weight"] == ((0, 0), (2, 4))
 
     # 3) Auto-detected from config.json inside checkpoint directory.
     save_file(
@@ -1795,4 +1648,4 @@ def test_rank_local_bake_keeps_gpt_oss_fused_3d_unexpanded(tmp_path):
     m3 = _GptOssToyModel()
     p3 = bake.bake(m3, str(tmp_path))
     assert p3.errors == {}
-    assert set(p3.slices) == {"model.layers.0.self_attn.q_proj.weight"}
+    assert p3.boxes["model.layers.0.self_attn.q_proj.weight"] == ((0, 0), (2, 4))

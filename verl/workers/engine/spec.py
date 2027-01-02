@@ -103,12 +103,25 @@ class ShardSpec:
     # entries keyed by slot index -- rank 0 does no conversion at all.
     # Without ``to_hf_chunk`` the split is the identity: slot ``e`` is ``full[e]``, handled by index math.
     hf_slots: Optional[list[tuple[str, tuple]]] = None
+    # When True, advancing the shard iterator to yield this entry executes a
+    # distributed collective across participating trainer ranks (e.g. Megatron ETP
+    # RowParallel coalescing).
+    collective_before: bool = False
+    # When True (sharded_p2p multi-replica publishing), every HSDP/DP replica contributes
+    # its local shard so rollout workers can read with replica affinity (O(dp_shard) peers
+    # and linear egress bandwidth scaling with dp_replicate).
+    publish_all_replicas: bool = False
 
     @classmethod
-    def from_param(cls, param: torch.Tensor) -> ShardSpec:
+    def from_param(cls, param: torch.Tensor, *, publish_all_replicas: bool = False) -> ShardSpec:
         if isinstance(param, DTensor):
-            return cls(full_shape=tuple(param.shape), mesh=param.device_mesh, placements=tuple(param.placements))
-        return cls(full_shape=tuple(param.shape))
+            return cls(
+                full_shape=tuple(param.shape),
+                mesh=param.device_mesh,
+                placements=tuple(param.placements),
+                publish_all_replicas=publish_all_replicas,
+            )
+        return cls(full_shape=tuple(param.shape), publish_all_replicas=publish_all_replicas)
 
 
 def _prod(xs: tuple | list) -> int:
@@ -330,7 +343,11 @@ def derive_dtensor_placement(spec: ShardSpec) -> tuple[int | BlockPlacement, boo
     assert spec.place is None, "explicit-place specs are dispatched by the caller, not derived"
 
     if spec.mesh is None:
-        return 0, (dist.get_rank() == 0 if dist.is_initialized() else True), None
+        return (
+            0,
+            (True if spec.publish_all_replicas else (dist.get_rank() == 0 if dist.is_initialized() else True)),
+            None,
+        )
 
     placements = spec.placements
     shard_dims = [d for d, p in enumerate(placements) if _shard_dim(p) is not None]
@@ -338,7 +355,7 @@ def derive_dtensor_placement(spec: ShardSpec) -> tuple[int | BlockPlacement, boo
 
     coord = spec.mesh.get_coordinate()
     contributes = True
-    if coord is not None:
+    if coord is not None and not spec.publish_all_replicas:
         for d, p in enumerate(placements):
             if p.is_replicate() and coord[d] != 0:
                 contributes = False

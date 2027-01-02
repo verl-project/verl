@@ -167,6 +167,9 @@ class P2PEngine(ABC):
         handing out a virtual address that is still mapped but now holds different data.
         """
 
+    def warmup_peers(self, regions: Sequence[RemoteRegion]) -> None:  # noqa: B027
+        """Optionally pre-establish fabric links to ``regions`` after local buffers are registered."""
+
     # -- transfer ----------------------------------------------------------------------------
 
     @abstractmethod
@@ -215,6 +218,10 @@ class P2PEngine(ABC):
                 raise ValueError(
                     f"remote range [{remote}, {remote + nbytes}) exceeds RemoteRegion size {region.nbytes}"
                 )
+            if self.max_read_bytes <= 0:
+                if nbytes > 0:
+                    out.append((local, remote, nbytes))
+                continue
             offset = 0
             while offset < nbytes:
                 chunk = min(self.max_read_bytes, nbytes - offset)
@@ -223,9 +230,13 @@ class P2PEngine(ABC):
         return out
 
     def split(self, ranges: Sequence[tuple[int, int, int]]) -> list[tuple[int, int, int]]:
-        """``ranges`` with every descriptor cut down to :attr:`max_read_bytes``."""
+        """``ranges`` with every descriptor cut down to :attr:`max_read_bytes` (``<= 0`` disables splitting)."""
         out: list[tuple[int, int, int]] = []
         for local, remote, nbytes in ranges:
+            if self.max_read_bytes <= 0:
+                if nbytes > 0:
+                    out.append((local, remote, nbytes))
+                continue
             offset = 0
             while offset < nbytes:
                 chunk = min(self.max_read_bytes, nbytes - offset)
