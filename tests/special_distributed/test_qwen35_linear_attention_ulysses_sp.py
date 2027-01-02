@@ -25,7 +25,11 @@ import torch
 import torch.distributed as dist
 
 from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device, is_device_available
-from verl.workers.engine.fsdp.models.qwen3_5 import qwen3_5_decoder_layer_forward, qwen3_5_gated_delta_net_forward
+from verl.workers.engine.fsdp.models.qwen3_5 import (
+    _prepend_cp_conv_prefix,
+    qwen3_5_decoder_layer_forward,
+    qwen3_5_gated_delta_net_forward,
+)
 from verl.workers.engine.fsdp.utils.ulysses import set_ulysses_sequence_parallel_group
 
 pytest.importorskip("fla")
@@ -193,3 +197,26 @@ def test_qwen35_linear_attention_matches_full_forward_under_ulysses_sp(use_causa
         _run_case(case_name, lengths, layer, device)
 
     set_ulysses_sequence_parallel_group(None)
+
+
+def test_cp_conv_prefix_channel_last():
+    from fla.ops.cp.context import FLACPContext
+
+    device = torch.device(get_device_name(), int(os.environ["LOCAL_RANK"]))
+    get_torch_device().set_device(device)
+    if not dist.is_initialized():
+        dist.init_process_group(get_nccl_backend())
+
+    rank = dist.get_rank()
+    context = FLACPContext(group=dist.group.WORLD, conv1d_kernel_size=4, pre_num_conv_tokens=2 if rank else 0)
+    x = torch.arange(128, device=device, dtype=torch.float32).view(1, 8, 16) + 128 * rank
+    x = x.transpose(1, 2).requires_grad_()
+    ref, length = _prepend_cp_conv_prefix(x, context)
+    actual, actual_length = _prepend_cp_conv_prefix(x, context, channel_last=True)
+    assert length == actual_length == 3
+    assert actual.stride(1) == 1
+    torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+    grad = torch.arange(actual.numel(), device=device, dtype=x.dtype).reshape_as(actual)
+    expected_dx = torch.autograd.grad(ref, x, grad)[0]
+    actual_dx = torch.autograd.grad(actual, x, grad)[0]
+    torch.testing.assert_close(actual_dx, expected_dx, rtol=0, atol=0)
