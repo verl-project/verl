@@ -585,18 +585,20 @@ def extract_multi_modal_inputs(
 
 def get_lora_rank_from_adapter(adapter_path: str | os.PathLike) -> int:
     """
-    Extract LoRA rank from adapter configuration file.
+    Read the maximum LoRA rank required by an adapter.
 
     Args:
         adapter_path: Path to LoRA adapter directory
 
     Returns:
-        LoRA rank value from adapter_config.json
+        The maximum of the default rank and all per-module rank overrides.
 
     Raises:
         FileNotFoundError: If adapter path or config file doesn't exist
         ValueError: If config file is invalid or missing rank
     """
+    if not adapter_path:
+        raise ValueError("LoRA adapter path must not be empty")
     adapter_path = os.path.abspath(os.path.expanduser(str(adapter_path)))
 
     if not os.path.exists(adapter_path):
@@ -609,13 +611,24 @@ def get_lora_rank_from_adapter(adapter_path: str | os.PathLike) -> int:
     try:
         with open(config_path, encoding="utf-8") as f:
             config = json.load(f)
-            if "r" not in config:
-                raise ValueError(f"LoRA rank 'r' not found in {config_path}")
-            return int(config["r"])
     except json.JSONDecodeError as e:
         raise ValueError(f"Invalid JSON in {config_path}: {e}") from e
-    except (KeyError, ValueError) as e:
-        raise ValueError(f"Cannot parse LoRA rank from {config_path}: {e}") from e
+
+    if not isinstance(config, dict):
+        raise ValueError(f"{config_path} must contain a JSON object")
+    rank_pattern = config.get("rank_pattern", {})
+    if not isinstance(rank_pattern, dict):
+        raise ValueError(f"rank_pattern in {config_path} must be a JSON object")
+
+    def positive_rank(key, value):
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"{config_path} must specify a positive integer LoRA rank, got {key}={value!r}")
+        return value
+
+    max_rank = positive_rank("r", config.get("r"))
+    for module, rank in rank_pattern.items():
+        max_rank = max(max_rank, positive_rank(f"rank_pattern[{module!r}]", rank))
+    return max_rank
 
 
 @dataclass
