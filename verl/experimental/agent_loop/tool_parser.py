@@ -102,7 +102,6 @@ class HermesToolParser(ToolParser):
 
         self.tool_call_start_token: str = "<tool_call>"
         self.tool_call_end_token: str = "</tool_call>"
-        self.tool_call_regex = regex.compile(r"<tool_call>(.*?)</tool_call>", regex.DOTALL)
 
     @rollout_trace_op
     async def extract_tool_calls(
@@ -113,20 +112,45 @@ class HermesToolParser(ToolParser):
         if self.tool_call_start_token not in text or self.tool_call_end_token not in text:
             return text, []
 
-        matches = self.tool_call_regex.findall(text)
+        decoder = json.JSONDecoder()
+        content = []
         function_calls = []
-        for match in matches:
+        cursor = 0
+        while (start := text.find(self.tool_call_start_token, cursor)) != -1:
+            payload = start + len(self.tool_call_start_token)
+            end = text.find(self.tool_call_end_token, payload)
+            if end == -1:
+                break
+
             try:
-                function_call = json.loads(match)
+                # Decode a bounded block first. JSONDecodeError otherwise scans the
+                # entire response prefix for line numbers on every malformed call.
+                boundary = end
+                try:
+                    function_call = decoder.decode(text[payload:end])
+                except json.JSONDecodeError as exc:
+                    # A literal closing tag can only interrupt valid JSON inside a string.
+                    if not exc.msg.startswith("Unterminated string"):
+                        raise
+                    while text[payload] in " \t\r\n":
+                        payload += 1
+                    function_call, boundary = decoder.raw_decode(text, payload)
+                    while boundary < len(text) and text[boundary] in " \t\r\n":
+                        boundary += 1
+                    if not text.startswith(self.tool_call_end_token, boundary):
+                        raise ValueError("Expected </tool_call> after JSON payload") from exc
                 name, arguments = function_call["name"], function_call["arguments"]
                 function_calls.append(FunctionCall(name=name, arguments=json.dumps(arguments, ensure_ascii=False)))
+                end = boundary
             except Exception as e:
                 logger.error(f"Failed to decode tool call: {e}")
 
-        # remaing text exclude tool call tokens
-        content = self.tool_call_regex.sub("", text)
+            # For malformed payloads, skip the same span as the original tag matcher.
+            content.append(text[cursor:start])
+            cursor = end + len(self.tool_call_end_token)
 
-        return content, function_calls
+        content.append(text[cursor:])
+        return "".join(content), function_calls
 
 
 @ToolParser.register("gpt-oss")
