@@ -358,6 +358,59 @@ def _rollout_sample(old_log_probs: list[float], rm_scores: list[float]) -> dict:
     }
 
 
+def _metric_sample(trajectory_metrics: dict) -> dict:
+    """One finished trajectory with the fields the V1 metrics step reads, including the agent loop metrics."""
+    return {
+        "prompts": torch.ones(4, dtype=torch.int64),
+        "responses": torch.ones(2, dtype=torch.int64),
+        "response_mask": torch.ones(2, dtype=torch.int64),
+        "advantages": torch.zeros(2),
+        "returns": torch.zeros(2),
+        "rm_scores": torch.zeros(2),
+        "num_turns": 3,
+        "metrics": trajectory_metrics,
+    }
+
+
+def test_compute_metrics_reports_prefix_cache_hits_from_real_rows(tq_init, partition_id, monkeypatch):
+    # The padding row copies the first real trajectory, as upsample_batch_to_divisible_size does.
+    keys = ["a_0_0", "b_0_0", "pad_0"]
+    cached = {"num_prefill_tokens": 400, "num_cached_tokens": 300}
+    unreported = {"num_prefill_tokens": 200, "num_cached_tokens": -1}
+    fields = list_of_dict_to_tensordict([_metric_sample(cached), _metric_sample(unreported), _metric_sample(cached)])
+    tq.kv_batch_put(keys=keys, partition_id=partition_id, fields=fields)
+    versions = {"min_global_steps": 1, "max_global_steps": 1}
+    tags = [versions, versions, {**versions, "is_padding": True}]
+    batch = KVBatchMeta(keys=keys, partition_id=partition_id, tags=tags)
+
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {"use_kl_in_reward": False},
+            "actor_rollout_ref": {"rollout": {"moe_load_balance_metrics_interval": 0}, "model": {}},
+        }
+    )
+    trainer.use_critic = False
+    trainer.global_steps = 2
+    trainer._rollout_moe_lb_metrics_accumulator = None
+    trainer._get_n_gpus_for_throughput = lambda: 1
+    for name in (
+        "compute_moe_lb_metrics",
+        "compute_data_metrics",
+        "compute_timing_metrics",
+        "compute_throughout_metrics",
+        "compute_variance_proxy_metrics",
+    ):
+        monkeypatch.setattr(trainer_module, name, lambda **_kwargs: {})
+
+    metrics = {}
+    trainer._compute_metrics(batch, trainer._fetch_metric_data(batch), metrics, {}, global_steps=2, epoch=None)
+
+    # Real rows only: (400 + 200) / 2 prompt tokens; hits over the one row whose server reported them.
+    assert metrics["agent_loop/num_prefill_tokens/mean"] == pytest.approx(300.0)
+    assert metrics["agent_loop/prefix_cache_hit_rate"] == pytest.approx(0.75)
+
+
 def test_compute_advantage_keeps_loss_mask_in_sync_with_rejection_sampling(tq_init, partition_id):
     """Decoupled rejection sampling filters response_mask. loss_mask, which the engines count for the
     token-mean denominator, must carry the same filter with the sequence offsets unchanged (#9005)."""
