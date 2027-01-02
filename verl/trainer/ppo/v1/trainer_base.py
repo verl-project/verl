@@ -92,6 +92,7 @@ from verl.utils.dataset.dataloader import (
     resolve_gen_batch_size as resolve_custom_gen_batch_size,
 )
 from verl.utils.dataset.rl_dataset import collate_fn
+from verl.utils.distributed.device import CUDA_DEVICE_TYPE, get_vendor
 from verl.utils.logger.metric import reduce_metrics
 from verl.utils.logger.tracking import DapoFilteredRewardTableLogger, Tracking, ValidationGenerationsLogger
 from verl.utils.misc.config import omega_conf_to_dataclass
@@ -328,9 +329,22 @@ class PPOTrainer(ABC):
             if not class_dict:
                 continue
             worker_dict_cls = create_colocated_worker_cls(class_dict=class_dict)
+            # Avoid power-of-two padding of Megatron's persistent pinned copies. Respect explicit allocator settings.
+            worker_env = {}
+            if (
+                resource_pool is actor_rollout_resource_pool
+                and self.config.trainer.device == CUDA_DEVICE_TYPE
+                and get_vendor() == "nvidia"
+                and torch.__version__ >= "2.13"
+                and OmegaConf.select(self.config, "actor_rollout_ref.actor.strategy") == "megatron"
+                and OmegaConf.select(self.config, "actor_rollout_ref.actor.megatron.param_offload")
+                and {"PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF"}.isdisjoint(os.environ)
+            ):
+                worker_env["PYTORCH_ALLOC_CONF"] = "pinned_max_round_threshold_mb:16,pinned_max_cached_size_mb:16"
             wg_dict = RayWorkerGroup(
                 resource_pool=resource_pool,
                 ray_cls_with_init=worker_dict_cls,
+                worker_env=worker_env,
                 **wg_kwargs,
             )
             spawn_wg = wg_dict.spawn(prefix_set=class_dict.keys())
