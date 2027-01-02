@@ -1926,7 +1926,11 @@ class vLLMReplica(RolloutReplica):
 
         # create server actor in each node with node affinity and cuda visible devices
         nnodes, gpus_per_replica_node = self.nnodes, self.gpus_per_replica_node
-        env_vars = {**self._get_server_env_vars(worker_node_ids[::gpus_per_replica_node]), **pool_env}
+        env_vars = {
+            **self._get_server_env_vars(worker_node_ids[::gpus_per_replica_node]),
+            **pool_env,
+            **self.server_env_vars,
+        }
         placement_group = None
         vllm_ek = (self.config.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
         checkpoint_backend = getattr(getattr(self.config, "checkpoint_engine", None), "backend", None)

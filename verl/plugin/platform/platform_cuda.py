@@ -2,17 +2,51 @@
 # Adopted from https://github.com/microsoft/DeepSpeed/blob/master/accelerator/cuda_accelerator.py
 """NVIDIA CUDA platform implementation."""
 
+import copy
 import os
 import shutil
 from contextlib import contextmanager
+from importlib.metadata import PackageNotFoundError, version
 from types import ModuleType
 from typing import Any, Optional
 
 import torch
 import torch.cuda
+import torch.distributed as dist
+from packaging.version import InvalidVersion, Version
 
-from .platform_base import PlatformBase
+from .platform_base import CommSuspendHandle, CommSuspendStats, PlatformBase
 from .platform_manager import PlatformRegistry
+
+try:
+    from torch.distributed import get_backend_impl
+except ImportError:
+    # PyTorch 2.12 expose NCCL suspend before the public backend lookup.
+    def get_backend_impl(pg, *, device):
+        return pg._get_backend(device)
+
+
+def _nccl_memory_enabled() -> bool:
+    return os.getenv("NCCL_CUMEM_ENABLE") != "0" and os.getenv("NCCL_DISABLE_MEM_MANAGER") != "1"
+
+
+class _NCCLCommSuspendHandle:
+    def __init__(self, backend):
+        self._backend = backend
+
+    @property
+    def handle_key(self):
+        return self._backend
+
+    def suspend(self) -> None:
+        self._backend.suspend()
+
+    def resume(self) -> None:
+        self._backend.resume()
+
+    def stats(self) -> CommSuspendStats:
+        stats = self._backend.memory_stats()
+        return CommSuspendStats(suspended=bool(stats["suspended"]), suspendable_bytes=stats["suspend"])
 
 
 @PlatformRegistry.register(platform="nvidia")
@@ -154,6 +188,69 @@ class PlatformCUDA(PlatformBase):
     # ------------------------------------------------------------------
     # Collective communication
     # ------------------------------------------------------------------
+
+    def supports_training_comm_suspend(self) -> bool:
+        # The driver can run without a visible GPU. Check the actual collective on the worker.
+        return self.communication_backend_name() == "nccl" and _nccl_memory_enabled()
+
+    def supports_rollout_comm_suspend(self, rollout_name: str, backend: str) -> bool:
+        return rollout_name == "vllm" and backend in ("naive", "vllm_ipc") and _nccl_memory_enabled()
+
+    def configure_rollout_comm_suspend(self, rollout_config) -> tuple[Any, dict[str, str]]:
+        if rollout_config.name != "vllm" or not _nccl_memory_enabled():
+            return rollout_config, {}
+        options = rollout_config.engine_kwargs.get("vllm") or {}
+        key = "enable_nccl_comm_suspend"
+        alias = "enable-nccl-comm-suspend"
+        # vLLM drops null options. Resolve both spellings before deriving the CLI flag and cuMem setting.
+        enabled = options.get(key)
+        if options.get(alias) is not None:
+            if enabled is not None and enabled != options[alias]:
+                raise ValueError(f"Conflicting vLLM options: {key}={enabled} and {alias}={options[alias]}")
+            enabled = options[alias]
+
+        if enabled is None:
+            try:
+                if Version(version("vllm")) < Version("0.30.0"):
+                    return rollout_config, {}
+            except (PackageNotFoundError, InvalidVersion):
+                return rollout_config, {}
+            enabled = True
+
+        from omegaconf import OmegaConf, open_dict
+
+        result = copy.deepcopy(rollout_config)
+        OmegaConf.update(result, f"engine_kwargs.vllm.{key}", enabled, force_add=True)
+        with open_dict(result.engine_kwargs.vllm):
+            result.engine_kwargs.vllm.pop(alias, None)
+        env = {"NCCL_CUMEM_ENABLE": os.getenv("NCCL_CUMEM_ENABLE", "1")} if enabled else {}
+        return result, env
+
+    def get_comm_suspend_handle(self, pg) -> CommSuspendHandle | None:
+        cls = getattr(dist, "ProcessGroupNCCL", None)
+        if not self.supports_training_comm_suspend() or not all(
+            hasattr(cls, name) for name in ("suspend", "resume", "memory_stats")
+        ):
+            return None
+        # WORLD can have both a Gloo CPU backend and an NCCL device backend.
+        if "cuda:nccl" not in dist.get_backend_config(pg).split(","):
+            return None
+        device = torch.device(self.device_name, self.current_device())
+        backend = get_backend_impl(pg, device=device)
+        if not isinstance(backend, cls):
+            return None
+        handle = _NCCLCommSuspendHandle(backend)
+        try:
+            # Lazy and P2P-only groups have no collective. Never warm them up here.
+            stats = handle.stats()
+        except RuntimeError as exc:
+            unavailable = ("NCCL communicator not initialized", "requires NCCL", "MemStats not supported")
+            if any(msg in str(exc) for msg in unavailable):
+                return None
+            raise
+        if stats.suspended:
+            raise RuntimeError("An idle communicator is already suspended by another owner")
+        return handle if stats.suspendable_bytes else None
 
     def get_collective_module(self) -> Any:
         try:

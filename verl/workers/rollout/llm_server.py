@@ -29,6 +29,7 @@ import numpy as np
 import ray
 from omegaconf import DictConfig, OmegaConf
 
+from verl.plugin.platform import get_platform
 from verl.single_controller.ray.base import RayResourcePool
 from verl.utils import normalize_token_ids
 from verl.utils.distributed.ray_utils import auto_await
@@ -848,6 +849,7 @@ class LLMServerManager:
         self,
         worker_handles: list["ray.actor.ActorHandle"],
         rollout_resource_pool: RayResourcePool = None,
+        suspend_rollout_comms: bool = False,
     ) -> int:
         """Create the hybrid pool on training workers and route requests to it.
 
@@ -871,6 +873,7 @@ class LLMServerManager:
                 be a multiple of the replica world size.
             rollout_resource_pool: Resource pool of the training workers. Only
                 needed by TensorRT-LLM.
+            suspend_rollout_comms: Enable platform-specific communicator suspension for this pool.
 
         Returns:
             The number of replicas created.
@@ -884,6 +887,9 @@ class LLMServerManager:
         """
         async with self._pool_lock:
             rollout_config = self.rollout_config
+            server_env = {}
+            if suspend_rollout_comms:
+                rollout_config, server_env = get_platform().configure_rollout_comm_suspend(rollout_config)
             _apply_kv_cache_pool_address(rollout_config, self.rollout_config)
             self._check_pool_absent(self.HYBRID_POOL)
             self._check_metrics_config(rollout_config)
@@ -917,6 +923,10 @@ class LLMServerManager:
 
             def replica_workers(index: int) -> list["ray.actor.ActorHandle"]:
                 return worker_handles[index * replica_world_size : (index + 1) * replica_world_size]
+
+            if server_env:
+                for replica in replicas:
+                    replica.server_env_vars.update(server_env)
 
             if rollout_config.name == "trtllm":
                 # TODO: unify trtllm to init_hybrid

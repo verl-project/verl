@@ -240,6 +240,7 @@ class RolloutReplica(ABC):
         self._owns_standalone_resource_pool = False
         self.bundle_indices: list[int] = []
 
+        self.server_env_vars: dict[str, str] = {}
         self.servers: list[ActorHandle] = []
         self._server_address: str = None
         self._server_handle: ActorHandle = None

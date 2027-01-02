@@ -245,6 +245,11 @@ class FSDPEngine(BaseEngine):
 
         log_gpu_memory_usage("After offload model/optimizer/grad during init", logger=logger)
 
+    def iter_training_process_groups(self):
+        from verl.utils.distributed.comm_suspend import iter_groups
+
+        yield from iter_groups((self.device_mesh, self.ulysses_device_mesh))
+
     def _init_device_mesh(self):
         world_size = torch.distributed.get_world_size()
         from torch.distributed.device_mesh import init_device_mesh

@@ -58,6 +58,19 @@ class PlatformROCm(PlatformCUDA):
                 return True
         return torch.cuda.is_available()
 
+    # RCCL also exposes ProcessGroupNCCL. Keep suspension disabled until verified on ROCm.
+    def supports_training_comm_suspend(self) -> bool:
+        return False
+
+    def supports_rollout_comm_suspend(self, rollout_name: str, backend: str) -> bool:
+        return False
+
+    def configure_rollout_comm_suspend(self, rollout_config):
+        return rollout_config, {}
+
+    def get_comm_suspend_handle(self, pg) -> None:
+        return None
+
     def rollout_env_vars(self) -> dict[str, str]:
         # Extend CUDA's rollout env vars with ROCm-specific ones. SGLANG_USE_AITER
         # routes SGLang's non-attention kernels (RMSNorm/RoPE/MoE/quant) through AITER.
