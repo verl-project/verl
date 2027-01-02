@@ -19,12 +19,14 @@ from .tokenizer import (
     hf_processor,
     hf_tokenizer,
     normalize_token_ids,
+    register_hf_processor,
     uses_vision_token_expansion,
 )
 
 __all__ = [
     "hf_tokenizer",
     "hf_processor",
+    "register_hf_processor",
     "normalize_token_ids",
     "build_multimodal_processor_inputs",
     "get_processor_token_id",

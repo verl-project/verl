@@ -28,6 +28,7 @@ and is designed to be fully replaceable by other agent frameworks such as:
 """
 
 import asyncio
+import inspect
 import logging
 import os
 import random
@@ -1049,25 +1050,75 @@ class AgentLoopWorker:
         if self.processor is None or not hasattr(self.processor, "get_rope_index"):
             return compute_position_id_with_mask(attention_mask)  # (1, seq_len)
 
+        if multi_modal_inputs is None:
+            multi_modal_inputs = {}
         multi_modal_kwargs = {
             "image_grid_thw": multi_modal_inputs.get("image_grid_thw"),
             "video_grid_thw": multi_modal_inputs.get("video_grid_thw"),
         }
         # For transformers>=5.3.0, mm_token_type_ids is only used to calculate position ids.
-        if multi_modal_inputs.pop("mm_token_type_ids", None) is not None:
-            mm_token_type_ids = torch.zeros_like(input_ids)
-            image_token_id = get_processor_token_id(self.processor, "image")
-            video_token_id = get_processor_token_id(self.processor, "video")
-            if image_token_id is not None:
-                mm_token_type_ids[0][input_ids[0] == image_token_id] = 1
-            if video_token_id is not None:
-                mm_token_type_ids[0][input_ids[0] == video_token_id] = 2
-            multi_modal_kwargs["mm_token_type_ids"] = mm_token_type_ids
+        popped_mm_token_type_ids = multi_modal_inputs.pop("mm_token_type_ids", None)
 
         # Allow model-specific processors to contribute additional RoPE inputs.
         get_rope_index_kwargs = getattr(self.processor, "get_rope_index_kwargs", None)
         if get_rope_index_kwargs is not None:
             multi_modal_kwargs.update(get_rope_index_kwargs(multi_modal_inputs))
+        image_grid_thw = multi_modal_kwargs.get("image_grid_thw")
+        video_grid_thw = multi_modal_kwargs.get("video_grid_thw")
+
+        try:
+            rope_params = inspect.signature(self.processor.get_rope_index).parameters
+        except (TypeError, ValueError):
+            rope_params = {}
+        mm_param = rope_params.get("mm_token_type_ids")
+        explicit_mm_param = mm_param is not None and mm_param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+        accepts_mm_token_type_ids = explicit_mm_param or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in rope_params.values()
+        )
+        requires_mm_token_type_ids = explicit_mm_param and mm_param.default is inspect.Parameter.empty
+        has_images = image_grid_thw is not None and (
+            image_grid_thw.numel() > 0 if hasattr(image_grid_thw, "numel") else len(image_grid_thw) > 0
+        )
+        has_videos = video_grid_thw is not None and (
+            video_grid_thw.numel() > 0 if hasattr(video_grid_thw, "numel") else len(video_grid_thw) > 0
+        )
+        should_inject_mm_token_type_ids = (
+            accepts_mm_token_type_ids and popped_mm_token_type_ids is not None
+        ) or requires_mm_token_type_ids
+        if "mm_token_type_ids" not in multi_modal_kwargs and should_inject_mm_token_type_ids:
+            image_token_id = get_processor_token_id(self.processor, "image")
+            video_token_id = get_processor_token_id(self.processor, "video")
+            missing_required_token_id: bool = (has_images and image_token_id is None) or (
+                has_videos and video_token_id is None
+            )
+            if (
+                popped_mm_token_type_ids is not None
+                and (missing_required_token_id or (image_token_id is None and video_token_id is None))
+                and torch.as_tensor(popped_mm_token_type_ids).shape == input_ids.shape
+            ):
+                mm_token_type_ids = torch.as_tensor(
+                    popped_mm_token_type_ids, dtype=input_ids.dtype, device=input_ids.device
+                )
+            else:
+                if has_images and image_token_id is None:
+                    raise ValueError(
+                        f"Processor {type(self.processor).__name__} received image_grid_thw without a resolvable "
+                        "image_token_id; expose image_token_id/image_token or provide get_rope_index_kwargs."
+                    )
+                if has_videos and video_token_id is None:
+                    raise ValueError(
+                        f"Processor {type(self.processor).__name__} received video_grid_thw without a resolvable "
+                        "video_token_id; expose video_token_id/video_token or provide get_rope_index_kwargs."
+                    )
+                mm_token_type_ids = torch.zeros_like(input_ids)
+                if image_token_id is not None:
+                    mm_token_type_ids[input_ids == image_token_id] = 1
+                if video_token_id is not None:
+                    mm_token_type_ids[input_ids == video_token_id] = 2
+            multi_modal_kwargs["mm_token_type_ids"] = mm_token_type_ids
 
         # Model's get_rope_index has been dynamically bind to the processor.
         vision_position_ids, _ = self.processor.get_rope_index(
@@ -1078,8 +1129,8 @@ class AgentLoopWorker:
         vision_position_ids = vision_position_ids.transpose(0, 1)  # (3, 1, seq_len) => (1, 3, seq_len)
 
         valid_mask = attention_mask[0].bool()
-        text_position_ids = torch.ones((1, len(input_ids[0])), dtype=torch.long)
-        text_position_ids[0, valid_mask] = torch.arange(valid_mask.sum().item())
+        text_position_ids = torch.ones((1, len(input_ids[0])), dtype=torch.long, device=input_ids.device)
+        text_position_ids[0, valid_mask] = torch.arange(valid_mask.sum().item(), device=input_ids.device)
         text_position_ids = text_position_ids.unsqueeze(0)
         position_ids = torch.cat((text_position_ids, vision_position_ids), dim=1)  # (1, 4, seq_length)
         return position_ids
