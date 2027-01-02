@@ -175,27 +175,29 @@ def patch_vlm_for_ulysses_input_slicing(model_class: type) -> None:
                 call_kwargs["visual_pos_masks"] = sliced_visual_mask
 
                 if deepstack_visual_embeds is not None:
+                    rank = get_ulysses_sequence_parallel_rank()
+                    seq_len = original_visual_mask.shape[1]
+                    local_seq_len = seq_len // current_ulysses_sp_size
+                    start_idx = rank * local_seq_len
+                    end_idx = start_idx + local_seq_len
+
+                    # deepstack_visual_embeds is flattened in row-major (batch, seq) order matching
+                    # original_visual_mask; select the entries whose sequence positions fall in this shard.
+                    shard_pos_mask = torch.zeros_like(original_visual_mask, dtype=torch.bool)
+                    shard_pos_mask[:, start_idx:end_idx] = True
+                    embed_keep_mask = shard_pos_mask[original_visual_mask.bool()]
+
                     sliced_embeds = []
-
-                    num_visual_before = original_visual_mask.sum().item()
-                    num_visual_in_shard = sliced_visual_mask.sum().item()
-
-                    if num_visual_in_shard > 0 and num_visual_before > 0:
-                        rank = get_ulysses_sequence_parallel_rank()
-                        seq_len = original_visual_mask.shape[1]
-                        local_seq_len = seq_len // current_ulysses_sp_size
-                        start_idx = rank * local_seq_len
-                        end_idx = start_idx + local_seq_len
-
-                        visual_start = original_visual_mask[:, :start_idx].sum().item() if start_idx > 0 else 0
-                        visual_end = original_visual_mask[:, :end_idx].sum().item()
-
-                        for embed in deepstack_visual_embeds:
-                            sliced_embeds.append(embed[visual_start:visual_end])
-                    else:
-                        # No visual tokens in this shard; keep empty slices to preserve gradient flow
-                        for embed in deepstack_visual_embeds:
+                    for embed in deepstack_visual_embeds:
+                        if embed_keep_mask.numel() == 0:
                             sliced_embeds.append(embed[:0])
+                        else:
+                            keep_mask = (
+                                embed_keep_mask
+                                if embed_keep_mask.device == embed.device
+                                else embed_keep_mask.to(embed.device)
+                            )
+                            sliced_embeds.append(embed[keep_mask])
                     call_kwargs["deepstack_visual_embeds"] = sliced_embeds
 
             self._needs_initial_slice = False

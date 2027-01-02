@@ -373,6 +373,201 @@ def test_ulysses_vlm_input_slicing_handles_none_position_ids():
     assert torch.equal(pos1_cached, torch.tensor([[14, 15, 16, 17], [14, 15, 16, 17]]))
 
 
+def test_ulysses_vlm_input_slicing_deepstack_visual_embeds_batched_row_major():
+    """Batched deepstack_visual_embeds must be sliced in row-major (batch, seq) order per SP shard."""
+
+    class _DummyDeepStackDecoder(torch.nn.Module):
+        def forward(self, inputs_embeds=None, visual_pos_masks=None, deepstack_visual_embeds=None, **kwargs):
+            return inputs_embeds, visual_pos_masks, deepstack_visual_embeds
+
+    patch_vlm_for_ulysses_input_slicing(_DummyDeepStackDecoder)
+    decoder = _DummyDeepStackDecoder()
+
+    def _fake_slice_for_rank(rank: int, sp_size: int = 2):
+        def _slice(tensor, dim, padding=True):
+            assert not padding
+            parts = tensor.size(dim) // sp_size
+            slc = [slice(None)] * tensor.ndim
+            slc[dim] = slice(rank * parts, (rank + 1) * parts)
+            return tensor[tuple(slc)].contiguous()
+
+        return _slice
+
+    # Multi-sample batch (B=2, S=8, sp_size=2) with visual tokens spanning both shards in both rows:
+    # row 0: positions 1, 2 (rank 0) and 5, 6 (rank 1) -> embed indices 0, 1, 2, 3
+    # row 1: positions 0, 3 (rank 0) and 4    (rank 1) -> embed indices 4, 5, 6
+    visual_mask = torch.tensor(
+        [
+            [False, True, True, False, False, True, True, False],
+            [True, False, False, True, True, False, False, False],
+        ],
+        dtype=torch.bool,
+    )
+    hidden_dim = 4
+    num_visual = int(visual_mask.sum().item())
+    embed_l0 = torch.arange(num_visual * hidden_dim, dtype=torch.float32).view(num_visual, hidden_dim).requires_grad_()
+    embed_l1 = (embed_l0.detach() + 100.0).requires_grad_()
+    x = torch.zeros(2, 8, hidden_dim)
+    pos_ids = torch.arange(8).unsqueeze(0).expand(2, -1)
+
+    outputs_by_rank = []
+    for rank in (0, 1):
+        with (
+            patch("verl.workers.engine.fsdp.models.ulysses.get_ulysses_sequence_parallel_world_size", return_value=2),
+            patch("verl.workers.engine.fsdp.models.ulysses.get_ulysses_sequence_parallel_rank", return_value=rank),
+            patch("verl.workers.engine.fsdp.models.ulysses.slice_input_tensor", side_effect=_fake_slice_for_rank(rank)),
+        ):
+            outputs_by_rank.append(
+                decoder(
+                    inputs_embeds=x,
+                    position_ids=pos_ids,
+                    visual_pos_masks=visual_mask,
+                    deepstack_visual_embeds=[embed_l0, embed_l1],
+                )
+            )
+
+    _, mask0, embeds0 = outputs_by_rank[0]
+    _, mask1, embeds1 = outputs_by_rank[1]
+    assert torch.equal(embeds0[0], embed_l0[[0, 1, 4, 5]])
+    assert torch.equal(embeds0[1], embed_l1[[0, 1, 4, 5]])
+    assert torch.equal(embeds1[0], embed_l0[[2, 3, 6]])
+    assert torch.equal(embeds1[1], embed_l1[[2, 3, 6]])
+
+    # Applying DeepStack addition on each shard and stitching back must equal unsharded DeepStack addition.
+    ref = torch.zeros(2, 8, hidden_dim)
+    ref[visual_mask] += embed_l0
+    shard0 = torch.zeros(2, 4, hidden_dim)
+    shard0[mask0] += embeds0[0]
+    shard1 = torch.zeros(2, 4, hidden_dim)
+    shard1[mask1] += embeds1[0]
+    assert torch.equal(torch.cat([shard0, shard1], dim=1), ref)
+
+    # Shard with zero visual tokens must return an empty slice while preserving autograd connectivity.
+    rank0_only_mask = torch.tensor(
+        [
+            [False, True, False, False, False, False, False, False],
+            [True, False, False, False, False, False, False, False],
+        ],
+        dtype=torch.bool,
+    )
+    sparse_embed = torch.randn(2, hidden_dim, requires_grad=True)
+    with (
+        patch("verl.workers.engine.fsdp.models.ulysses.get_ulysses_sequence_parallel_world_size", return_value=2),
+        patch("verl.workers.engine.fsdp.models.ulysses.get_ulysses_sequence_parallel_rank", return_value=1),
+        patch("verl.workers.engine.fsdp.models.ulysses.slice_input_tensor", side_effect=_fake_slice_for_rank(1)),
+    ):
+        _, empty_mask, empty_embeds = decoder(
+            inputs_embeds=x,
+            position_ids=pos_ids,
+            visual_pos_masks=rank0_only_mask,
+            deepstack_visual_embeds=[sparse_embed],
+        )
+    assert int(empty_mask.sum().item()) == 0
+    assert empty_embeds[0].shape == (0, hidden_dim)
+    assert empty_embeds[0].requires_grad
+    (empty_embeds[0].sum() * 0.0).backward()
+    assert sparse_embed.grad is not None
+
+
+def test_qwen3_vl_ulysses_input_slicing_matches_unsharded_deepstack_embeddings():
+    """Real Qwen3-VL multi-sample forward under Ulysses SP must deliver row-major DeepStack features per shard."""
+    spec = VLM_MODEL_SPECS["qwen3_vl"]
+    hf_mod = import_module(spec.module_path)
+    base_cls = getattr(hf_mod, spec.base_model_cls)
+    text_cls = getattr(hf_mod, spec.text_model_cls)
+
+    orig_base_fwd = base_cls.forward
+    orig_get_img = getattr(base_cls, "get_image_features", None)
+    orig_get_vid = getattr(base_cls, "get_video_features", None)
+    orig_text_fwd = text_cls.forward
+
+    def _fake_slice_for_rank(rank: int):
+        def _slice(tensor, dim, padding=True):
+            assert not padding
+            parts = tensor.size(dim) // 2
+            slc = [slice(None)] * tensor.ndim
+            slc[dim] = slice(rank * parts, (rank + 1) * parts)
+            return tensor[tuple(slc)].contiguous()
+
+        return _slice
+
+    try:
+        model = _build_tiny_vlm("qwen3_vl").eval()
+        vc = model.config.vision_config
+        patch_dim = vc.in_channels * vc.temporal_patch_size * vc.patch_size**2
+
+        # B=2, S=16, sp_size=2 -> shard 0 covers [0:8], shard 1 covers [8:16].
+        # Each sample has one 4-token image in shard 0 and one in shard 1 (4 images = 16 visual tokens).
+        input_ids = torch.tensor(
+            [
+                [1, 99, 99, 99, 99, 2, 3, 4, 5, 99, 99, 99, 99, 6, 7, 8],
+                [9, 10, 99, 99, 99, 99, 11, 12, 13, 14, 99, 99, 99, 99, 15, 16],
+            ],
+            dtype=torch.long,
+        )
+        pos_ids = torch.arange(16).view(1, 1, 16).expand(3, 2, 16).clone()
+        pixel_values = torch.randn(4 * 16, patch_dim)
+        image_grid_thw = torch.tensor([[1, 4, 4]] * 4, dtype=torch.long)
+
+        unsharded_embeds: list[torch.Tensor] = []
+
+        def _capture_unsharded(self, *args, **kwargs):
+            unsharded_embeds[:] = [e.detach().clone() for e in kwargs["deepstack_visual_embeds"]]
+            return orig_text_fwd(self, *args, **kwargs)
+
+        text_cls.forward = _capture_unsharded
+        with torch.no_grad():
+            model(
+                input_ids=input_ids,
+                position_ids=pos_ids,
+                pixel_values=pixel_values,
+                image_grid_thw=image_grid_thw,
+            )
+
+        # Restore original text forward, wrap with a spy that records what the Ulysses wrapper hands it,
+        # and then apply patch_vlm_model(..., ulysses_sp_size=2).
+        sharded_embeds: list[list[torch.Tensor]] = []
+
+        def _capture_sharded(self, *args, **kwargs):
+            sharded_embeds.append([e.detach().clone() for e in kwargs["deepstack_visual_embeds"]])
+            return orig_text_fwd(self, *args, **kwargs)
+
+        text_cls.forward = _capture_sharded
+        patch_vlm_model("qwen3_vl", ulysses_sp_size=2)
+
+        for rank in (0, 1):
+            with (
+                torch.no_grad(),
+                patch(
+                    "verl.workers.engine.fsdp.models.ulysses.get_ulysses_sequence_parallel_world_size",
+                    return_value=2,
+                ),
+                patch("verl.workers.engine.fsdp.models.ulysses.get_ulysses_sequence_parallel_rank", return_value=rank),
+                patch(
+                    "verl.workers.engine.fsdp.models.ulysses.slice_input_tensor",
+                    side_effect=_fake_slice_for_rank(rank),
+                ),
+            ):
+                model(
+                    input_ids=input_ids,
+                    position_ids=pos_ids,
+                    pixel_values=pixel_values,
+                    image_grid_thw=image_grid_thw,
+                )
+
+        full_embed = unsharded_embeds[0]
+        # Images 0 (0..3) and 2 (8..11) lie in shard 0; images 1 (4..7) and 3 (12..15) lie in shard 1.
+        expected_rank0 = torch.cat([full_embed[0:4], full_embed[8:12]], dim=0)
+        expected_rank1 = torch.cat([full_embed[4:8], full_embed[12:16]], dim=0)
+        assert torch.allclose(sharded_embeds[0][0], expected_rank0, atol=1e-6)
+        assert torch.allclose(sharded_embeds[1][0], expected_rank1, atol=1e-6)
+    finally:
+        base_cls.forward = orig_base_fwd
+        base_cls.get_image_features = orig_get_img
+        base_cls.get_video_features = orig_get_vid
+        text_cls.forward = orig_text_fwd
+
+
 @pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"])
 @pytest.mark.parametrize("use_fused_kernels", [False, True])
 def test_qwen3_5_apply_monkey_patch_enables_packed_cu_seqlens_and_isolates_sequences(
