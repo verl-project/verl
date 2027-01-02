@@ -1054,7 +1054,18 @@ class FSDPEngine(BaseEngine):
                 )
                 for name, param in params.items()
             )
-            per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
+            # SGLang's Qwen3.5 loader splits gate/up and shards the stacked expert tensors itself.
+            hf_config = self.model_config.hf_config
+            keep_packed = (
+                kwargs.get("keep_packed_moe", False)
+                and hf_config.model_type in ("qwen3_5_moe", "qwen3_5_moe_text")
+                and not _is_peft
+                and self._rollout_weight_quantizer is None
+                and getattr(hf_config, "quantization_config", None) is None
+                and getattr(getattr(hf_config, "text_config", None), "quantization_config", None) is None
+            )
+            if not keep_packed:
+                per_tensor_param = unfuse_moe_params(per_tensor_param, hf_config.model_type)
 
         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
         return per_tensor_param, peft_config_dict
