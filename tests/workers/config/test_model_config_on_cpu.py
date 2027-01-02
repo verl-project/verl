@@ -197,3 +197,107 @@ def test_explicit_fused_kernel_backend_does_not_detect_platform(monkeypatch):
     monkeypatch.setattr(model_config, "get_platform", fail_if_called)
 
     assert model_config._resolve_fused_kernel_backend("liger") == "liger"
+
+
+def test_custom_chat_template_with_load_tokenizer_false(tmp_path):
+    from transformers import Qwen2Config
+
+    Qwen2Config(architectures=["Qwen2ForCausalLM"]).save_pretrained(tmp_path)
+    cfg = HFModelConfig(path=str(tmp_path), load_tokenizer=False, custom_chat_template="custom-tpl")
+
+    assert cfg.tokenizer is None
+    assert cfg.processor is None
+    assert cfg.custom_chat_template == "custom-tpl"
+
+
+def test_custom_chat_template_updates_both_processor_and_tokenizer(monkeypatch, tmp_path):
+    from transformers import Qwen2Config
+
+    Qwen2Config(architectures=["Qwen2ForCausalLM"]).save_pretrained(tmp_path)
+    tokenizer = SimpleNamespace(chat_template="orig-tok", bos_token_id=1, eos_token_id=2, pad_token_id=0)
+    processor = SimpleNamespace(chat_template="orig-proc")
+    monkeypatch.setattr(model_config, "hf_tokenizer", lambda *_a, **_kw: tokenizer)
+    monkeypatch.setattr(model_config, "hf_processor", lambda *_a, **_kw: processor)
+
+    cfg = HFModelConfig(path=str(tmp_path), load_tokenizer=True, custom_chat_template="custom-tpl")
+
+    assert cfg.processor.chat_template == "custom-tpl"
+    assert cfg.tokenizer.chat_template == "custom-tpl"
+
+
+def test_custom_chat_template_text_only_model_updates_tokenizer(monkeypatch, tmp_path):
+    from transformers import Qwen2Config
+
+    Qwen2Config(architectures=["Qwen2ForCausalLM"]).save_pretrained(tmp_path)
+    tokenizer = SimpleNamespace(chat_template="orig-tok", bos_token_id=1, eos_token_id=2, pad_token_id=0)
+    monkeypatch.setattr(model_config, "hf_tokenizer", lambda *_a, **_kw: tokenizer)
+    monkeypatch.setattr(model_config, "hf_processor", lambda *_a, **_kw: None)
+
+    cfg = HFModelConfig(path=str(tmp_path), load_tokenizer=True, custom_chat_template="custom-tpl")
+
+    assert cfg.processor is None
+    assert cfg.tokenizer.chat_template == "custom-tpl"
+
+
+def test_custom_chat_template_overrides_synced_processor_template(monkeypatch, tmp_path):
+    from transformers import Qwen2Config
+
+    Qwen2Config(architectures=["Qwen2ForCausalLM"]).save_pretrained(tmp_path)
+
+    default_tok = SimpleNamespace(chat_template="base-tok", bos_token_id=1, eos_token_id=2, pad_token_id=0)
+    default_proc = SimpleNamespace(chat_template=None)
+    monkeypatch.setattr(model_config, "hf_tokenizer", lambda *_a, **_kw: default_tok)
+    monkeypatch.setattr(model_config, "hf_processor", lambda *_a, **_kw: default_proc)
+    cfg_default = HFModelConfig(path=str(tmp_path), load_tokenizer=True)
+
+    assert cfg_default.processor.chat_template == "base-tok"
+    assert cfg_default.tokenizer.chat_template == "base-tok"
+
+    custom_tok = SimpleNamespace(chat_template="base-tok", bos_token_id=1, eos_token_id=2, pad_token_id=0)
+    custom_proc = SimpleNamespace(chat_template=None)
+    monkeypatch.setattr(model_config, "hf_tokenizer", lambda *_a, **_kw: custom_tok)
+    monkeypatch.setattr(model_config, "hf_processor", lambda *_a, **_kw: custom_proc)
+    cfg_custom = HFModelConfig(path=str(tmp_path), load_tokenizer=True, custom_chat_template="custom-tpl")
+
+    assert cfg_custom.processor.chat_template == "custom-tpl"
+    assert cfg_custom.tokenizer.chat_template == "custom-tpl"
+
+
+def test_custom_chat_template_updates_nested_processor_tokenizer(monkeypatch, tmp_path):
+    from transformers import Qwen2Config
+
+    Qwen2Config(architectures=["Qwen2ForCausalLM"]).save_pretrained(tmp_path)
+    tokenizer = SimpleNamespace(chat_template="orig-tok", bos_token_id=1, eos_token_id=2, pad_token_id=0)
+    nested_tokenizer = SimpleNamespace(chat_template="orig-proc-tok")
+    processor = SimpleNamespace(chat_template="orig-proc", tokenizer=nested_tokenizer)
+    monkeypatch.setattr(model_config, "hf_tokenizer", lambda *_a, **_kw: tokenizer)
+    monkeypatch.setattr(model_config, "hf_processor", lambda *_a, **_kw: processor)
+
+    cfg = HFModelConfig(path=str(tmp_path), load_tokenizer=True, custom_chat_template="custom-tpl")
+
+    assert cfg.processor.tokenizer is not cfg.tokenizer
+    assert cfg.processor.chat_template == "custom-tpl"
+    assert cfg.processor.tokenizer.chat_template == "custom-tpl"
+    assert cfg.tokenizer.chat_template == "custom-tpl"
+
+
+@pytest.mark.parametrize(
+    "processor_kwargs",
+    [
+        {"chat_template": "orig-proc"},
+        {"chat_template": "orig-proc", "tokenizer": None},
+    ],
+)
+def test_custom_chat_template_handles_processor_without_nested_tokenizer(monkeypatch, tmp_path, processor_kwargs):
+    from transformers import Qwen2Config
+
+    Qwen2Config(architectures=["Qwen2ForCausalLM"]).save_pretrained(tmp_path)
+    tokenizer = SimpleNamespace(chat_template="orig-tok", bos_token_id=1, eos_token_id=2, pad_token_id=0)
+    processor = SimpleNamespace(**processor_kwargs)
+    monkeypatch.setattr(model_config, "hf_tokenizer", lambda *_a, **_kw: tokenizer)
+    monkeypatch.setattr(model_config, "hf_processor", lambda *_a, **_kw: processor)
+
+    cfg = HFModelConfig(path=str(tmp_path), load_tokenizer=True, custom_chat_template="custom-tpl")
+
+    assert cfg.processor.chat_template == "custom-tpl"
+    assert cfg.tokenizer.chat_template == "custom-tpl"
