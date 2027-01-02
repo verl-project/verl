@@ -196,14 +196,28 @@ class Tracking:
                 logger_instance.log(data=data, step=step)
 
     def finish(self, exit_code: int = 0):
-        """Flush and finalize every configured backend exactly once."""
+        """Finalize the logging session, including the process-wide W&B service."""
+        self._finish(exit_code, teardown_wandb=True)
+
+    def _finish(self, exit_code: int, *, teardown_wandb: bool):
         if getattr(self, "_finished", False):
             return
         self._finished = True
         loggers = getattr(self, "logger", {})
 
         if "wandb" in loggers:
-            loggers["wandb"].finish(exit_code=exit_code)
+            wandb = loggers["wandb"]
+            wandb.finish(exit_code=exit_code)
+            # Explicit teardown unregisters the SDK's atexit hook before Ray exits.
+            teardown = getattr(wandb, "teardown", None) if teardown_wandb else None
+            if callable(teardown):
+                try:
+                    teardown(exit_code=exit_code)
+                except OSError as exc:
+                    logger.warning("W&B teardown failed after wandb.finish(): %s", exc)
+                except SystemExit as exc:
+                    # W&B calls sys.exit on a nonzero service exit. Preserve the trainer's outcome.
+                    logger.error("W&B service exited with status %s during teardown", exc.code)
         if "swanlab" in loggers:
             loggers["swanlab"].finish()
         if "vemlp_wandb" in loggers:
@@ -222,7 +236,8 @@ class Tracking:
             loggers["rl_insight"].finish()
 
     def __del__(self):
-        self.finish()
+        # Object collection does not imply that the process is done with W&B.
+        self._finish(exit_code=0, teardown_wandb=False)
 
 
 class RLInsightLogger:
