@@ -125,7 +125,7 @@ class PolicyLossConfig(BaseConfig):
 
     Args:
         loss_mode (str): Registered policy loss name. Options: 'vanilla', 'dppo_tv', 'dppo_kl', 'gspo', 'sapo',
-            'gpg', 'clip_cov', 'kl_cov', 'geo_mean', 'dro', 'cispo', 'triage', and 'bypass_mode'.
+            'gpg', 'clip_cov', 'kl_cov', 'geo_mean', 'dro', 'reinforce_k', 'cispo', 'triage', and 'bypass_mode'.
         clip_cov_ratio (float): Ratio of tokens to be clipped for clip-cov loss.
         clip_cov_lb (float): Lower bound for clip-cov loss.
         clip_cov_ub (float): Upper bound for clip-cov loss.
@@ -134,6 +134,7 @@ class PolicyLossConfig(BaseConfig):
         dro_beta (Optional[float]): Quadratic log-ratio penalty for DRO. Required when loss_mode is 'dro'.
         rollout_correction (RolloutCorrectionConfig): Configuration for rollout correction.
         triage (TriageConfig): Gate and Repair settings, used when loss_mode is 'triage'.
+        reinforce_k_beta (float): Non-negative quadratic log-ratio penalty for REINFORCE-K. Zero gives unclipped IS.
     """
 
     loss_mode: str = "vanilla"
@@ -145,6 +146,7 @@ class PolicyLossConfig(BaseConfig):
     dro_beta: Optional[float] = None
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
     triage: TriageConfig = field(default_factory=TriageConfig)
+    reinforce_k_beta: float = 0.0
 
 
 @dataclass

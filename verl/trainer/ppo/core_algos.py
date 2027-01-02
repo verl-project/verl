@@ -2103,6 +2103,52 @@ def compute_policy_loss_dro(
     return pg_loss, pg_metrics
 
 
+@register_policy_loss("reinforce_k")
+def compute_policy_loss_reinforce_k(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_agg_mode: str = "token-mean",
+    config: Optional[ActorConfig] = None,
+    rollout_is_weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """REINFORCE-K with unclipped token ratios and a quadratic reverse-KL estimate (arXiv:2612.27713).
+
+    Differentiating -w * A gives the same policy gradient as -stopgrad(w) * A * log_prob.
+    Both terms use verl's configured reduction. In bypass mode old_log_prob is the rollout log-probability.
+    """
+    assert config is not None
+    beta = config.policy_loss.get("reinforce_k_beta", 0.0)
+    if beta is None or not 0.0 <= beta < float("inf"):
+        raise ValueError("policy_loss.reinforce_k_beta must be finite and non-negative")
+
+    # A boolean mask keeps the denominator in masked_mean from underflowing on empty fp16 masks.
+    response_mask = response_mask.bool()
+    # Mask before exp so even extreme padding cannot produce inf * 0 in backward.
+    log_w = (log_prob - old_log_prob).masked_fill(~response_mask, 0.0)
+    if log_w.dtype in (torch.float16, torch.bfloat16):
+        log_w = log_w.float()
+    quad_kl = 0.5 * log_w.square()
+    pg_losses = -log_w.exp() * advantages + beta * quad_kl
+    if rollout_is_weights is not None:
+        pg_losses = pg_losses * rollout_is_weights
+
+    # Sequence reductions divide by the number of nonempty responses.
+    if loss_agg_mode.startswith("seq-") and not response_mask.any():
+        pg_loss = log_w.sum()
+    else:
+        pg_loss = agg_loss(
+            loss_mat=pg_losses, loss_mask=response_mask, loss_agg_mode=loss_agg_mode, **config.global_batch_info
+        )
+    pg_metrics = {
+        "actor/ppo_kl": verl_F.masked_mean(-log_w, response_mask).detach().item(),
+        "actor/reinforce_k_quad_kl": verl_F.masked_mean(quad_kl, response_mask).detach().item(),
+        "actor/pg_clipfrac": 0.0,
+    }
+    return pg_loss, pg_metrics
+
+
 @register_policy_loss("cispo")
 def compute_policy_loss_cispo(
     old_log_prob: torch.Tensor,
@@ -2547,11 +2593,10 @@ def compute_policy_loss_bypass_mode(
     rollout_is_weights: torch.Tensor | None = None,
     sc_correction: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
-    """Bypass mode policy loss supporting both REINFORCE and PPO-clip.
+    """Bypass mode policy loss supporting REINFORCE, REINFORCE-K and PPO-clip.
 
     This function is the entry point for bypass mode, where old_log_prob = rollout_log_prob.
-    It computes IS weights and rejection masks, then dispatches to either REINFORCE or
-    PPO-clip loss based on the loss_type configuration.
+    It computes IS weights and rejection masks, then dispatches based on loss_type.
 
     IMPORTANT - Bypass mode semantics:
         In bypass mode, the trainer sets old_log_prob = rollout_log_prob.
@@ -2565,6 +2610,7 @@ def compute_policy_loss_bypass_mode(
         - "ppo_clip" (default): PPO clipped objective (compute_policy_loss_vanilla)
             L = -E[min(r*A, clip(r)*A)] where r = π_current / π_rollout
             Note: IS weights are NOT applied (clipping handles the ratio)
+        - "reinforce_k": Unclipped token-level IS with a quadratic log-ratio penalty.
         - "reinforce": REINFORCE-style policy gradient with IS correction
             L = -E[w * log π(a|s) * A] where w = π_current / π_rollout
 
@@ -2584,7 +2630,7 @@ def compute_policy_loss_bypass_mode(
             ``advantages * sc_correction``.
 
     Config options (in config.policy_loss.rollout_correction):
-        loss_type: "ppo_clip" (default) or "reinforce"
+        loss_type: "ppo_clip" (default), "reinforce", or "reinforce_k"
         rollout_is: IS aggregation level ("token", "sequence", or None)
         rollout_is_threshold: Upper threshold for truncating IS weights (default: 2.0)
         rollout_rs: Rejection sampling level (see rollout_corr_helper for supported modes)
@@ -2619,6 +2665,15 @@ def compute_policy_loss_bypass_mode(
 
     # In bypass mode: old_log_prob IS rollout_log_prob
     rollout_log_prob = old_log_prob
+
+    if loss_type == "reinforce_k":
+        # These IS weights are only used for diagnostics. Skip normalization on every rank
+        # so padding-only ranks can return without leaving peers in an all-reduce.
+        rollout_is_batch_normalize = False
+        if not response_mask.any():
+            return compute_policy_loss_reinforce_k(
+                rollout_log_prob, log_prob, advantages, response_mask, loss_agg_mode, config
+            )
 
     # Compute IS weights and rejection mask
     # Note: For PPO-clip, we still compute IS weights for metrics, but don't apply them
@@ -2678,10 +2733,24 @@ def compute_policy_loss_bypass_mode(
             )
             pg_metrics["actor/sc_correction"] = verl_F.masked_mean(sc_correction.detach(), effective_mask).item()
 
-    else:
-        raise ValueError(f"Invalid loss_type: {loss_type}. Must be 'reinforce' or 'ppo_clip'.")
+    elif loss_type == "reinforce_k":
+        # The current/rollout ratio is already in the loss. Applying computed_is_weights would count it twice.
+        pg_loss, pg_metrics = compute_policy_loss_reinforce_k(
+            old_log_prob=rollout_log_prob,
+            log_prob=log_prob,
+            advantages=advantages,
+            response_mask=effective_mask,
+            loss_agg_mode=loss_agg_mode,
+            config=config,
+        )
 
-    # Merge rollout correction metrics
-    pg_metrics.update(rollout_metrics)
+    else:
+        raise ValueError(f"Invalid loss_type: {loss_type}. Must be 'reinforce', 'reinforce_k' or 'ppo_clip'.")
+
+    # Padding-only REINFORCE-K micro-batches omit rollout diagnostics. Average only reported observations.
+    if loss_type == "reinforce_k":
+        pg_metrics.update(Metric.from_dict(rollout_metrics, aggregation=AggregationType.POOLED_MEAN))
+    else:
+        pg_metrics.update(rollout_metrics)
 
     return pg_loss, pg_metrics

@@ -60,6 +60,7 @@ def reduce_metrics(metrics: dict[str, Union["Metric", list[Any]]]) -> dict[str, 
 
 class AggregationType(Enum):
     MEAN = "mean"
+    POOLED_MEAN = "pooled_mean"  # Mean of all observations, even when their counts differ across DP ranks.
     SUM = "sum"
     MIN = "min"
     MAX = "max"
@@ -74,10 +75,10 @@ class Metric:
     A metric aggregator for collecting and aggregating numeric values.
 
     This class accumulates numeric values (int, float, or scalar tensors) and computes
-    an aggregate statistic based on the specified aggregation type (MEAN, SUM, MIN, or MAX).
+    an aggregate statistic based on the specified aggregation type (MEAN, POOLED_MEAN, SUM, MIN, or MAX).
 
     Args:
-        aggregation: The aggregation method to use. Can be a string ("mean", "sum", "min", "max")
+        aggregation: The aggregation method to use. Can be a string ("mean", "pooled_mean", "sum", "min", "max")
             or an AggregationType enum value.
         value: Optional initial value(s) to add. Can be a single numeric value or a list of values.
 
@@ -126,7 +127,7 @@ class Metric:
     @classmethod
     def _aggregate(cls, values: list[Numeric], aggregation: AggregationType) -> float:
         match aggregation:
-            case AggregationType.MEAN:
+            case AggregationType.MEAN | AggregationType.POOLED_MEAN:
                 return np.mean(values)
             case AggregationType.SUM:
                 return np.sum(values)
@@ -139,6 +140,9 @@ class Metric:
     def aggregate_dp(cls, metric_lists: list["Metric"]) -> float:
         if not metric_lists:
             raise ValueError("Cannot aggregate an empty list of metrics.")
+        if metric_lists[0].aggregation == AggregationType.POOLED_MEAN:
+            # Each observation has equal weight, independent of how many its rank contributed.
+            return np.mean([value for metric in metric_lists for value in metric.values])
         value_lists = [ml.values for ml in metric_lists]
         if not all(len(ls) == len(value_lists[0]) for ls in value_lists):
             raise ValueError(
